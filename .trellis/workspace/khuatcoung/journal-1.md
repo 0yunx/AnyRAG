@@ -168,3 +168,36 @@ Implemented mandatory Cohere reranking with configurable candidate limits, disti
 ### Next Steps
 
 - None - task complete
+
+
+## Session 6: Add LangChain agent prompt template
+
+**Date**: 2026-07-16
+**Task**: Add LangChain agent prompt template
+**Branch**: `master`
+
+### Summary
+
+Added the project-owned LangChain ChatPromptTemplate for the grounded Agent, rendered it to a SystemMessage for create_agent, and verified the template path with offline tests.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `fc1f388` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
