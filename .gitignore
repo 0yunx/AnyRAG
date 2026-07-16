@@ -1,0 +1,7 @@
+.agents
+.claude
+.codex
+test
+.env
+data/chroma/
+data/*.sqlite3

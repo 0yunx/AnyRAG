@@ -1,0 +1,35 @@
+# Backend Directory Structure
+
+## MVP layout
+
+The application belongs in src/backend; main.py is a temporary scaffold and must not accumulate application logic.
+
+    src/backend/
+    ├── api/           FastAPI app, routers, API schemas
+    ├── loaders/       Locate/open source documents
+    ├── parsers/       Format parsing; MVP starts with Markdown
+    ├── preprocess/    Pure text cleanup
+    ├── chunkers/      Document-to-chunk transforms
+    ├── embeddings/    Provider-neutral interface and adapters
+    ├── vector_store/  ChromaDB adapter and collections
+    ├── persistence/   SQLite metadata repositories and migrations
+    ├── retrievers/    Retrieval strategies
+    ├── rerankers/     Optional reranking adapters
+    ├── prompts/       Versioned prompt templates
+    ├── workflows/     LlamaIndex ingestion/query orchestration
+    └── agents/        Optional LangChain agents/tools
+    tests/backend/     Mirrors owning module
+
+## Ownership
+
+- api validates HTTP and maps results/errors; it does not call ChromaDB or provider SDKs directly.
+- Loaders return sources; parsers are format-specific future boundaries; the
+  Markdown MVP chunker emits `MarkdownChunk` without cleaning.
+- embeddings owns the OpenAI-compatible provider protocol and the BGE-M3
+  adapter; do not add a vendor-specific SiliconFlow module.
+- Only vector_store imports ChromaDB. Retrievers depend on its interface, not client objects.
+- persistence owns SQLite document/ingestion-attempt metadata; it never imports
+  ChromaDB or an embedding provider.
+- LlamaIndex belongs in workflows. LangChain imports belong in agents unless a design records an exception.
+
+Use lowercase snake_case modules and PascalCase classes. Do not create empty directories solely to match this diagram. Replace this bootstrap layout with real paths after the first feature ships.
