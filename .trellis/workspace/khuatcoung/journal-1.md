@@ -36,3 +36,36 @@ Established backend MVP conventions for FastAPI, LlamaIndex, LangChain agents, C
 ### Next Steps
 
 - None - task complete
+
+
+## Session 2: 完成 AnyRAG MVP 设计契约
+
+**Date**: 2026-07-16
+**Task**: 完成 AnyRAG MVP 设计契约
+**Branch**: `master`
+
+### Summary
+
+完成 LlamaIndex、Markdown 摄取、Embedding/Chroma/SQLite、FastAPI 与应用配置设计；固定 SiliconFlow OpenAI-compatible 接口、BAAI/bge-m3、本地 Chroma 与 SQLite 配置边界；pytest 设计延后。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `ad9f556` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
