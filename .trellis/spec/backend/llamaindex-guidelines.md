@@ -48,3 +48,9 @@ integrations. The MVP index is `VectorStoreIndex`.
 Use fake LLM, embedding, and vector-store adapters. Test the node mapping,
 metadata/source traceability, RAG answer/source DTO, failure modes, and absence
 of global `Settings` mutation. Default tests must not contact external APIs.
+
+> **Testing gotcha:** reading `Settings.embed_model` can itself resolve
+> LlamaIndex's default OpenAI embedding and fail when that optional integration
+> is intentionally absent. Foundation tests must pass an injected fake and
+> assert that the cached global setting was not written, rather than accessing
+> the public default-resolving property.
