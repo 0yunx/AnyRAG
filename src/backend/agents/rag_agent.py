@@ -8,12 +8,8 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import tool
 
 from backend.core.contracts import QueryOptions, RagAnswer
+from backend.prompt import render_agent_system_prompt
 from backend.workflows.rag_answer import AnswerRagWorkflow
-
-_SYSTEM_PROMPT = (
-    "You are AnyRAG's grounded assistant. You must call answer_with_rag before responding. "
-    "Use only the tool result. If it reports no_match, do not use general knowledge."
-)
 
 
 class AgentGroundingError(RuntimeError):
@@ -41,7 +37,11 @@ class LangChainAgentRuntime:
             """Answer a question only from indexed project documentation."""
             return await rag_tool(question)
 
-        agent = create_agent(self._model, tools=[answer_with_rag], system_prompt=_SYSTEM_PROMPT)
+        agent = create_agent(
+            self._model,
+            tools=[answer_with_rag],
+            system_prompt=render_agent_system_prompt(),
+        )
         await agent.ainvoke({"messages": [{"role": "user", "content": question}]})
 
 

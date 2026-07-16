@@ -2,11 +2,15 @@
 
 import asyncio
 from dataclasses import dataclass
+from typing import cast
 
 import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import SystemMessage
 
-from backend.agents.rag_agent import AgentChatWorkflow, AgentGroundingError, RagTool
+from backend.agents.rag_agent import AgentChatWorkflow, AgentGroundingError, LangChainAgentRuntime, RagTool
 from backend.core.contracts import QueryOptions, RagAnswer, RagSource
+from backend.prompt import AGENT_RAG_PROMPT
 
 
 @dataclass
@@ -49,3 +53,29 @@ def test_agent_fails_closed_when_it_does_not_call_the_required_tool() -> None:
 
     with pytest.raises(AgentGroundingError):
         asyncio.run(workflow.answer(question="Where is the guide?", options=QueryOptions(2)))
+
+
+class FakeAgent:
+    async def ainvoke(self, _: object) -> None:
+        return None
+
+
+def test_langchain_runtime_uses_the_project_prompt_template(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_create_agent(_: BaseChatModel, **kwargs: object) -> FakeAgent:
+        captured.update(kwargs)
+        return FakeAgent()
+
+    monkeypatch.setattr("backend.agents.rag_agent.create_agent", fake_create_agent)
+    runtime = LangChainAgentRuntime(cast(BaseChatModel, object()))
+
+    asyncio.run(runtime.run(question="Where is the guide?", rag_tool=lambda _: _tool_result()))
+
+    message = cast(SystemMessage, captured["system_prompt"])
+    assert message.content == AGENT_RAG_PROMPT.format_messages()[0].content
+    assert "must call answer_with_rag" in cast(str, message.content)
+
+
+async def _tool_result() -> dict[str, object]:
+    return {"status": "no_match"}

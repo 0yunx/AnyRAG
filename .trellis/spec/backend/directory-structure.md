@@ -15,7 +15,7 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
     ├── persistence/   SQLite metadata repositories and migrations
     ├── retrievers/    Retrieval strategies
     ├── rerankers/     Optional reranking adapters
-    ├── prompts/       Versioned prompt templates
+    ├── prompt/        LangChain Agent prompt templates
     ├── workflows/     LlamaIndex ingestion/query orchestration
     └── agents/        Optional LangChain agents/tools
     tests/backend/     Mirrors owning module
@@ -30,6 +30,8 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
 - Only vector_store imports ChromaDB. Retrievers depend on its interface, not client objects.
 - persistence owns SQLite document/ingestion-attempt metadata; it never imports
   ChromaDB or an embedding provider.
-- LlamaIndex belongs in workflows. LangChain imports belong in agents unless a design records an exception.
+- LlamaIndex belongs in workflows. LangChain imports belong in agents except
+  `prompt/`, which owns reusable LangChain prompt objects and no Agent loop or
+  provider client.
 
 Use lowercase snake_case modules and PascalCase classes. Do not create empty directories solely to match this diagram. Replace this bootstrap layout with real paths after the first feature ships.

@@ -88,6 +88,10 @@ async def chat_with_agent(*, question: str, options: QueryOptions) -> RagAnswer:
 - The Agent prompt requires that tool before a reply. The workflow returns the
   captured `RagAnswer` and its original citations, not model-invented source
   claims or the unstructured final Agent message.
+- Define that prompt in `src/backend/prompt/` with a LangChain
+  `ChatPromptTemplate`, then render it to the `SystemMessage` accepted by
+  `create_agent`; do not keep an independent hand-written system-prompt string
+  in the Agent runtime.
 - A `no_match` tool result remains `200` with `status: "no_match"`; there is
   no general-knowledge fallback.
 
