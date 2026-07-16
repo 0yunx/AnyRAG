@@ -69,3 +69,36 @@ Established backend MVP conventions for FastAPI, LlamaIndex, LangChain agents, C
 ### Next Steps
 
 - None - task complete
+
+
+## Session 3: Persistent indexing MVP
+
+**Date**: 2026-07-16
+**Task**: Persistent indexing MVP
+**Branch**: `master`
+
+### Summary
+
+Implemented typed configuration and dependency composition, validated OpenAI-compatible BGE-M3 embeddings, persistent Chroma compatibility checks, Alembic-backed SQLite indexing attempts, and retryable LlamaIndex indexing coordination. Added offline tests and updated the backend storage contract.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1ae413f` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
