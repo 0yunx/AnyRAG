@@ -135,3 +135,36 @@ Resumed the LangChain agent chat task, reviewed the Agent-to-RAG boundary, and c
 ### Next Steps
 
 - None - task complete
+
+
+## Session 5: Add Cohere RAG reranking
+
+**Date**: 2026-07-16
+**Task**: Add Cohere RAG reranking
+**Branch**: `master`
+
+### Summary
+
+Implemented mandatory Cohere reranking with configurable candidate limits, distinct network and service errors, safe API validation, offline tests, and synchronized RAG/API contracts.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0794507` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

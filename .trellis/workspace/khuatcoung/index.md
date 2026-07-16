@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 4
+- **Total Sessions**: 5
 - **Last Active**: 2026-07-16
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~137 | Active |
+| `journal-1.md` | ~170 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 5 | 2026-07-16 | Add Cohere RAG reranking | `0794507` | `master` |
 | 4 | 2026-07-16 | Verify LangChain agent chat MVP | `eab855e` | `master` |
 | 3 | 2026-07-16 | Persistent indexing MVP | `1ae413f` | `master` |
 | 2 | 2026-07-16 | 完成 AnyRAG MVP 设计契约 | `ad9f556` | `master` |
