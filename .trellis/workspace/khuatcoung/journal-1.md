@@ -102,3 +102,36 @@ Implemented typed configuration and dependency composition, validated OpenAI-com
 ### Next Steps
 
 - None - task complete
+
+
+## Session 4: Verify LangChain agent chat MVP
+
+**Date**: 2026-07-16
+**Task**: Verify LangChain agent chat MVP
+**Branch**: `master`
+
+### Summary
+
+Resumed the LangChain agent chat task, reviewed the Agent-to-RAG boundary, and completed Ruff, mypy, and offline pytest verification (30 passed).
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `eab855e` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
