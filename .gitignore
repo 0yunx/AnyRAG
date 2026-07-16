@@ -5,6 +5,7 @@ test
 .env
 data/chroma/
 data/*.sqlite3
+data/logs/
 .pytest_cache/
 .ruff_cache/
 __pycache__/

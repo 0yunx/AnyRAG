@@ -9,6 +9,10 @@ Only `src/backend/composition.py` calls `load_dotenv()` and `os.getenv()`. It va
 
 ```python
 @dataclass(frozen=True)
+class InvocationLogSettings:
+    directory: Path
+
+@dataclass(frozen=True)
 class AppSettings:
     # Added composition contract: all runtime endpoints, models, secrets, and paths enter here.
     llm_base_url: str
@@ -21,6 +25,7 @@ class AppSettings:
     chroma_persist_directory: Path
     sqlite_database_url: str
     rerank: RerankSettings
+    invocation_log: InvocationLogSettings
 ```
 
 ## 2. Required `.env` keys
@@ -39,6 +44,7 @@ class AppSettings:
 | `EMBEDDING_BATCH_SIZE` | texts per API request | positive integer; default `32` |
 | `CHROMA_PERSIST_DIRECTORY` | local persistent Chroma location | non-empty relative/absolute writable path; never request input |
 | `SQLITE_DATABASE_URL` | SQLite metadata database location | `sqlite:///...` URL only |
+| `INVOCATION_LOG_DIRECTORY` | local sensitive invocation JSON root | optional non-blank path; default `data/logs`; never request input |
 
 `data/documents/` is intentionally absent: the Markdown source root is a fixed project contract, not deployment configuration. Chroma and SQLite paths are `.env` settings so different local/deployment volumes can be selected without source edits.
 

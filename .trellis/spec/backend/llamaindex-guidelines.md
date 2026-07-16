@@ -27,6 +27,9 @@ and source-node output. LangChain owns Agents only.
   stay in `embeddings/`; LlamaIndex workflows construct neither.
 - RAG workflows own query-engine creation and prompt selection. Convert
   LlamaIndex responses to project DTOs before the API or an Agent sees them.
+- Every query workflow receives an explicit `InvocationContext` and writes one
+  project-level LlamaIndex record.  Do not enable a global callback manager or
+  duplicate LangChain model-call records.
 
 ## Configuration and storage
 

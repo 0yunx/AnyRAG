@@ -24,6 +24,7 @@ from backend.core.contracts import (
     RerankerNetworkError,
     RerankerServiceError,
 )
+from backend.logging import InvocationContext
 from backend.workflows.rag_answer import AnswerRagWorkflow
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -151,7 +152,9 @@ def create_app(services: AppServices | None = None) -> FastAPI:
 
     @app.post("/rag/ask", response_model=RagResponse)
     async def ask_rag(
-        request_body: AskRagRequest, services: Annotated[AppServices, Depends(get_services)]
+        request: Request,
+        request_body: AskRagRequest,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> RagResponse:
         _validate_rerank_limit(
             similarity_top_k=request_body.similarity_top_k,
@@ -161,12 +164,15 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             await services.answer_rag.answer(
                 question=request_body.question,
                 options=QueryOptions(similarity_top_k=request_body.similarity_top_k),
+                context=InvocationContext(request.state.request_id, "/rag/ask"),
             )
         )
 
     @app.post("/agent/chat", response_model=RagResponse)
     async def agent_chat(
-        request_body: AgentChatRequest, services: Annotated[AppServices, Depends(get_services)]
+        request: Request,
+        request_body: AgentChatRequest,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> RagResponse:
         _validate_rerank_limit(
             similarity_top_k=request_body.similarity_top_k,
@@ -176,6 +182,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             await services.chat_agent.answer(
                 question=request_body.question,
                 options=QueryOptions(similarity_top_k=request_body.similarity_top_k),
+                context=InvocationContext(request.state.request_id, "/agent/chat"),
             )
         )
 

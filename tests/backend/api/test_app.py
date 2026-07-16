@@ -14,20 +14,27 @@ from backend.core.contracts import (
     RerankerNetworkError,
     RerankerServiceError,
 )
+from backend.logging import InvocationContext
 
 
 @dataclass
 class FakeAnswerWorkflow:
     result: RagAnswer | Exception
 
-    async def answer(self, *, question: str, options: QueryOptions) -> RagAnswer:
+    async def answer(
+        self, *, question: str, options: QueryOptions, context: InvocationContext
+    ) -> RagAnswer:
+        assert context.trace_id
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
 
 
 class ToolCallingRuntime:
-    async def run(self, *, question: str, rag_tool: RagTool) -> None:
+    async def run(
+        self, *, question: str, rag_tool: RagTool, context: InvocationContext
+    ) -> None:
+        assert context.trace_id
         await rag_tool(question)
 
 

@@ -30,6 +30,7 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert settings.storage.sqlite_database_url == "sqlite:///data/anyrag.sqlite3"
     assert settings.llm.model == "test-chat-model"
     assert settings.rerank.candidate_top_k == 20
+    assert settings.invocation_log.directory.as_posix() == "data/logs"
 
 
 def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
@@ -41,3 +42,5 @@ def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
         load_settings(_environment(LLM_BASE_URL="http://example.test/v1"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(RERANK_CANDIDATE_TOP_K="51"))
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(INVOCATION_LOG_DIRECTORY=" "))

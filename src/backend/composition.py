@@ -63,6 +63,13 @@ class RerankSettings:
 
 
 @dataclass(frozen=True)
+class InvocationLogSettings:
+    """Local invocation-record directory kept outside the source tree."""
+
+    directory: Path
+
+
+@dataclass(frozen=True)
 class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
@@ -70,6 +77,7 @@ class AppSettings:
     storage: StorageSettings
     llm: LlmSettings
     rerank: RerankSettings
+    invocation_log: InvocationLogSettings
 
 
 @dataclass(frozen=True)
@@ -158,11 +166,15 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             environment, name="RERANK_CANDIDATE_TOP_K", maximum=50
         ),
     )
+    invocation_log_value = environment.get("INVOCATION_LOG_DIRECTORY", "data/logs")
+    if not invocation_log_value.strip():
+        raise RagConfigurationError("INVOCATION_LOG_DIRECTORY must not be empty.")
     return AppSettings(
         embedding=embedding,
         storage=StorageSettings(chroma_path, sqlite_database_url),
         llm=llm,
         rerank=rerank,
+        invocation_log=InvocationLogSettings(Path(invocation_log_value)),
     )
 
 
@@ -209,9 +221,13 @@ def build_chat_dependencies() -> ChatDependencies:
     from pydantic import SecretStr
 
     from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
+    from backend.logging import InvocationLogger, JsonInvocationLogSink
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
     indexing = build_indexing_dependencies()
+    invocation_logger = InvocationLogger(
+        JsonInvocationLogSink(indexing.settings.invocation_log.directory)
+    )
     llm = OpenAI(
         model=indexing.settings.llm.model,
         api_key=indexing.settings.llm.api_key,
@@ -231,6 +247,9 @@ def build_chat_dependencies() -> ChatDependencies:
         llm=llm,
         reranker_factory=create_reranker,
         rerank_candidate_top_k=indexing.settings.rerank.candidate_top_k,
+        invocation_logger=invocation_logger,
+        provider="openai_compatible",
+        model=indexing.settings.llm.model,
     )
     chat_model = ChatOpenAI(
         model=indexing.settings.llm.model,
@@ -241,5 +260,13 @@ def build_chat_dependencies() -> ChatDependencies:
     return ChatDependencies(
         indexing=indexing,
         answer_rag=answer_rag,
-        chat_agent=AgentChatWorkflow(answer_rag=answer_rag, runtime=LangChainAgentRuntime(chat_model)),
+        chat_agent=AgentChatWorkflow(
+            answer_rag=answer_rag,
+            runtime=LangChainAgentRuntime(
+                chat_model,
+                invocation_logger=invocation_logger,
+                provider="openai_compatible",
+                model_name=indexing.settings.llm.model,
+            ),
+        ),
     )

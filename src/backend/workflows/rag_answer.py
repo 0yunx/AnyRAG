@@ -18,6 +18,7 @@ from backend.core.contracts import (
     RerankerNetworkError,
     RerankerServiceError,
 )
+from backend.logging import InvocationContext, InvocationLogger
 
 _NO_MATCH_MESSAGE = "No relevant project source was found for this question."
 _MAX_EXCERPT_LENGTH = 500
@@ -26,7 +27,9 @@ _MAX_EXCERPT_LENGTH = 500
 class AnswerRagWorkflow(Protocol):
     """Narrow asynchronous port consumed by API and LangChain Agent layers."""
 
-    async def answer(self, *, question: str, options: QueryOptions) -> RagAnswer: ...
+    async def answer(
+        self, *, question: str, options: QueryOptions, context: InvocationContext
+    ) -> RagAnswer: ...
 
 
 RerankerFactory = Callable[[int], BaseNodePostprocessor]
@@ -42,40 +45,136 @@ class LlamaIndexAnswerWorkflow:
         llm: LLM,
         reranker_factory: RerankerFactory,
         rerank_candidate_top_k: int,
+        invocation_logger: InvocationLogger,
+        provider: str,
+        model: str,
     ) -> None:
         self._index = index
         self._llm = llm
         self._reranker_factory = reranker_factory
         self._rerank_candidate_top_k = rerank_candidate_top_k
+        self._invocation_logger = invocation_logger
+        self._provider = provider
+        self._model = model
 
-    async def answer(self, *, question: str, options: QueryOptions) -> RagAnswer:
+    async def answer(
+        self, *, question: str, options: QueryOptions, context: InvocationContext
+    ) -> RagAnswer:
+        invocation = self._invocation_logger.start(
+            context=context,
+            component="llamaindex",
+            operation="rag_query",
+            provider=self._provider,
+            model=self._model,
+        )
         if not question.strip() or options.similarity_top_k < 1:
+            invocation.fail(
+                stage="validation",
+                code="rag_retrieval_invalid",
+                error_type="RagRetrievalError",
+                retryable=False,
+            )
             raise RagRetrievalError("Question and retrieval limit must be valid.")
+        stage = "query_engine_creation"
         try:
             query_engine = self._index.as_query_engine(
                 llm=self._llm,
                 similarity_top_k=self._rerank_candidate_top_k,
                 node_postprocessors=[self._reranker_factory(options.similarity_top_k)],
             )
+            stage = "query_execution"
             response = await query_engine.aquery(question)
         except TransportError as error:
+            invocation.fail(
+                stage="rerank",
+                code="reranker_network_unavailable",
+                error_type=type(error).__name__,
+                retryable=True,
+            )
             raise RerankerNetworkError("The reranker network request could not complete.") from error
         except ApiError as error:
+            invocation.fail(
+                stage="rerank",
+                code="reranker_service_unavailable",
+                error_type=type(error).__name__,
+                retryable=True,
+            )
             raise RerankerServiceError("The reranker service could not complete the request.") from error
-        except RagRetrievalError:
+        except RagRetrievalError as error:
+            invocation.fail(
+                stage=stage,
+                code="rag_retrieval_failed",
+                error_type=type(error).__name__,
+                retryable=True,
+            )
             raise
         except Exception as error:
+            invocation.fail(
+                stage=stage,
+                code="rag_synthesis_failed",
+                error_type=type(error).__name__,
+                retryable=True,
+            )
             raise RagSynthesisError("The RAG query could not complete.") from error
-        sources = tuple(self._source_from_node(source_node) for source_node in response.source_nodes)
+        try:
+            sources = tuple(self._source_from_node(source_node) for source_node in response.source_nodes)
+        except RagRetrievalError as error:
+            invocation.fail(
+                stage="source_mapping",
+                code="rag_source_mapping_failed",
+                error_type=type(error).__name__,
+                retryable=False,
+            )
+            raise
         if not sources:
-            return RagAnswer(status="no_match", answer=_NO_MATCH_MESSAGE, sources=())
+            no_match_answer = RagAnswer(status="no_match", answer=_NO_MATCH_MESSAGE, sources=())
+            invocation.succeed(
+                stage="completed",
+                result={
+                    "status": no_match_answer.status,
+                    "content": no_match_answer.answer,
+                    "sources": [],
+                    "source_count": 0,
+                },
+            )
+            return no_match_answer
         answer_text = getattr(response, "response", None)
         if not isinstance(answer_text, str):
+            invocation.fail(
+                stage="answer_mapping",
+                code="rag_response_invalid",
+                error_type="RagSynthesisError",
+                retryable=False,
+            )
             raise RagSynthesisError("The RAG query returned an unsupported response type.")
-        answer = answer_text.strip()
-        if not answer:
+        normalized_answer = answer_text.strip()
+        if not normalized_answer:
+            invocation.fail(
+                stage="answer_mapping",
+                code="rag_response_empty",
+                error_type="RagSynthesisError",
+                retryable=False,
+            )
             raise RagSynthesisError("The RAG query returned no answer text.")
-        return RagAnswer(status="answered", answer=answer, sources=sources)
+        result = RagAnswer(status="answered", answer=normalized_answer, sources=sources)
+        invocation.succeed(
+            stage="completed",
+            result={
+                "status": result.status,
+                "content": result.answer,
+                "sources": [
+                    {
+                        "document_id": source.document_id,
+                        "chunk_id": source.chunk_id,
+                        "source_path": source.source_path,
+                        "score": source.score,
+                    }
+                    for source in result.sources
+                ],
+                "source_count": len(result.sources),
+            },
+        )
+        return result
 
     @staticmethod
     def _source_from_node(source_node: object) -> RagSource:

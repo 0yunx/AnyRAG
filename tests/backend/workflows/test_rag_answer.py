@@ -1,6 +1,8 @@
 """Offline response mapping tests for the LlamaIndex-owned query workflow."""
 
 import asyncio
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import cast
 
@@ -12,6 +14,7 @@ from llama_index.core.postprocessor.types import BaseNodePostprocessor
 import pytest
 
 from backend.core.contracts import QueryOptions, RerankerNetworkError, RerankerServiceError
+from backend.logging import InvocationContext, InvocationLogger
 from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
 
@@ -68,18 +71,42 @@ class FakeRerankerFactory:
         return cast(BaseNodePostprocessor, object())
 
 
-def test_query_workflow_maps_safe_answer_and_source() -> None:
-    source = FakeSourceNode(FakeNode("chunk-1", {"document_id": "doc-1", "source_path": "guide.md"}, "source text"), 0.8)
-    index = FakeIndex(FakeResponse("Grounded answer", [source]))
+class MemorySink:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def write(self, record: Mapping[str, object]) -> None:
+        self.records.append(deepcopy(cast(dict[str, object], record)))
+
+
+_CONTEXT = InvocationContext("request-1", "/rag/ask")
+
+
+def _workflow(
+    response: FakeResponse | Exception,
+) -> tuple[LlamaIndexAnswerWorkflow, FakeIndex, MemorySink, FakeRerankerFactory]:
+    index = FakeIndex(response)
+    sink = MemorySink()
     reranker_factory = FakeRerankerFactory()
     workflow = LlamaIndexAnswerWorkflow(
         index=cast(VectorStoreIndex, index),
         llm=cast(LLM, object()),
         reranker_factory=reranker_factory,
         rerank_candidate_top_k=20,
+        invocation_logger=InvocationLogger(sink),
+        provider="openai_compatible",
+        model="test-model",
     )
+    return workflow, index, sink, reranker_factory
 
-    result = asyncio.run(workflow.answer(question="What is AnyRAG?", options=QueryOptions(3)))
+
+def test_query_workflow_maps_safe_answer_and_source() -> None:
+    source = FakeSourceNode(FakeNode("chunk-1", {"document_id": "doc-1", "source_path": "guide.md"}, "source text"), 0.8)
+    workflow, index, sink, reranker_factory = _workflow(FakeResponse("Grounded answer", [source]))
+
+    result = asyncio.run(
+        workflow.answer(question="What is AnyRAG?", options=QueryOptions(3), context=_CONTEXT)
+    )
 
     assert result.status == "answered"
     assert result.answer == "Grounded answer"
@@ -87,18 +114,20 @@ def test_query_workflow_maps_safe_answer_and_source() -> None:
     assert index.top_k == 20
     assert reranker_factory.top_n == 3
     assert index.postprocessors is not None
+    final = sink.records[-1]
+    assert final["trace_id"] == "request-1"
+    assert final["component"] == "llamaindex"
+    assert final["outcome"] == "succeeded"
+    assert "What is AnyRAG?" not in str(final)
+    assert "source text" not in str(final)
 
 
 def test_query_workflow_returns_explicit_no_match() -> None:
-    index = FakeIndex(FakeResponse("Ignored model text", []))
-    workflow = LlamaIndexAnswerWorkflow(
-        index=cast(VectorStoreIndex, index),
-        llm=cast(LLM, object()),
-        reranker_factory=FakeRerankerFactory(),
-        rerank_candidate_top_k=20,
-    )
+    workflow, _, _, _ = _workflow(FakeResponse("Ignored model text", []))
 
-    result = asyncio.run(workflow.answer(question="Unknown", options=QueryOptions()))
+    result = asyncio.run(
+        workflow.answer(question="Unknown", options=QueryOptions(), context=_CONTEXT)
+    )
 
     assert result.status == "no_match"
     assert result.sources == ()
@@ -109,12 +138,13 @@ def test_query_workflow_maps_network_and_service_reranker_failures() -> None:
         (ConnectError("network unavailable"), RerankerNetworkError),
         (ApiError(status_code=429, body={"detail": "private"}), RerankerServiceError),
     ):
-        workflow = LlamaIndexAnswerWorkflow(
-            index=cast(VectorStoreIndex, FakeIndex(failure)),
-            llm=cast(LLM, object()),
-            reranker_factory=FakeRerankerFactory(),
-            rerank_candidate_top_k=20,
-        )
+        workflow, _, sink, _ = _workflow(failure)
 
         with pytest.raises(expected):
-            asyncio.run(workflow.answer(question="What is AnyRAG?", options=QueryOptions(3)))
+            asyncio.run(
+                workflow.answer(
+                    question="What is AnyRAG?", options=QueryOptions(3), context=_CONTEXT
+                )
+            )
+        assert sink.records[-1]["stage"] == "rerank"
+        assert sink.records[-1]["outcome"] == "failed"
