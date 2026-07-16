@@ -4,12 +4,11 @@ import re
 from dataclasses import dataclass
 from typing import Protocol, Sequence
 
-from backend.core.contracts import MarkdownChunk
+from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
 from backend.loaders.markdown_source import MarkdownDocument
 
 DEFAULT_MAX_CHUNK_TOKENS = 800
 DEFAULT_CHUNK_OVERLAP_TOKENS = 100
-CHUNKING_POLICY_VERSION = "markdown-heading-character-v1"
 _HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
 
 

@@ -2,6 +2,10 @@
 
 from dataclasses import dataclass
 
+MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
+EMBEDDING_DIMENSION = 1024
+CHUNKING_POLICY_VERSION = "markdown-heading-character-v1"
+
 
 class RagIngestionError(ValueError):
     """Raised when a project chunk cannot safely become a LlamaIndex node."""

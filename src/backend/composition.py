@@ -1,0 +1,143 @@
+"""
+The sole runtime boundary that reads `.env` and constructs infrastructure settings.
+这个模块负责读取 `.env` 文件并构建基础设施设置。
+"""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Mapping
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+
+from backend.core.contracts import MVP_EMBEDDING_MODEL
+
+if TYPE_CHECKING:
+    from llama_index.core import VectorStoreIndex
+
+    from backend.persistence.repository import DocumentRepository
+    from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+
+
+class RagConfigurationError(ValueError):
+    """Raised before serving when required runtime configuration is invalid."""
+
+
+@dataclass(frozen=True)
+class EmbeddingSettings:
+    """Added OpenAI-compatible embedding configuration; secrets never leave composition."""
+
+    api_key: str
+    base_url: str
+    model: str
+    batch_size: int
+
+
+@dataclass(frozen=True)
+class StorageSettings:
+    """Added local persistence paths supplied by deployment configuration."""
+
+    chroma_persist_directory: Path
+    sqlite_database_url: str
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    """Validated settings passed from composition into infrastructure factories."""
+
+    embedding: EmbeddingSettings
+    storage: StorageSettings
+
+
+@dataclass(frozen=True)
+class IndexingDependencies:
+    """Concrete infrastructure assembled once at the composition boundary."""
+
+    settings: AppSettings
+    identity: "CollectionIdentity"
+    repository: "DocumentRepository"
+    vector_store: "ChromaDocumentStore"
+    index: "VectorStoreIndex"
+
+
+def _required(environment: Mapping[str, str], name: str) -> str:
+    value = environment.get(name)
+    if not value:
+        raise RagConfigurationError(f"Missing required configuration: {name}.")
+    return value
+
+
+def _validate_base_url(value: str) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise RagConfigurationError("EMBEDDING_BASE_URL must be an absolute HTTPS URL.")
+    return value
+
+
+def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
+    """Load `.env` once and return all typed MVP runtime settings.
+
+    Tests pass a mapping so they never consult a developer's environment.
+    """
+    if environment is None:
+        load_dotenv()
+        environment = os.environ
+    raw_batch_size = environment.get("EMBEDDING_BATCH_SIZE", "32")
+    try:
+        batch_size = int(raw_batch_size)
+    except ValueError as error:
+        raise RagConfigurationError("EMBEDDING_BATCH_SIZE must be an integer.") from error
+    if batch_size <= 0:
+        raise RagConfigurationError("EMBEDDING_BATCH_SIZE must be positive.")
+    model = _required(environment, "EMBEDDING_MODEL")
+    if model != MVP_EMBEDDING_MODEL:
+        raise RagConfigurationError("The MVP embedding model must be BAAI/bge-m3.")
+    embedding = EmbeddingSettings(
+        api_key=_required(environment, "EMBEDDING_API_KEY"),
+        base_url=_validate_base_url(_required(environment, "EMBEDDING_BASE_URL")),
+        model=model,
+        batch_size=batch_size,
+    )
+    chroma_path = Path(_required(environment, "CHROMA_PERSIST_DIRECTORY"))
+    if not str(chroma_path):
+        raise RagConfigurationError("CHROMA_PERSIST_DIRECTORY must not be empty.")
+    sqlite_database_url = _required(environment, "SQLITE_DATABASE_URL")
+    if not sqlite_database_url.startswith("sqlite:///"):
+        raise RagConfigurationError("SQLITE_DATABASE_URL must use the sqlite:/// scheme.")
+    return AppSettings(embedding=embedding, storage=StorageSettings(chroma_path, sqlite_database_url))
+
+
+def load_embedding_settings() -> EmbeddingSettings:
+    """Compatibility helper for consumers that only need embedding settings."""
+    return load_settings().embedding
+
+
+def load_storage_settings() -> StorageSettings:
+    """Load local Chroma and SQLite locations; request paths cannot override either."""
+    return load_settings().storage
+
+
+def build_indexing_dependencies() -> IndexingDependencies:
+    """Construct the explicit persistent-indexing graph without global LlamaIndex state."""
+    from backend.embeddings.openai_compatible import build_llamaindex_embedding
+    from backend.persistence.repository import DocumentRepository
+    from backend.vector_store.chroma_store import CollectionIdentity, build_chroma_store
+    from backend.workflows.llamaindex_index import create_storage_context, create_vector_index
+
+    settings = load_settings()
+    identity = CollectionIdentity(embedding_model=settings.embedding.model)
+    vector_store = build_chroma_store(
+        embedding=settings.embedding, storage=settings.storage, identity=identity
+    )
+    index = create_vector_index(
+        storage_context=create_storage_context(vector_store=vector_store.as_llamaindex_store()),
+        embed_model=build_llamaindex_embedding(settings.embedding),
+    )
+    return IndexingDependencies(
+        settings=settings,
+        identity=identity,
+        repository=DocumentRepository(settings.storage.sqlite_database_url),
+        vector_store=vector_store,
+        index=index,
+    )

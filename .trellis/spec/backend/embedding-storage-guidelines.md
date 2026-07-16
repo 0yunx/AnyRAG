@@ -80,3 +80,76 @@ collection.upsert(ids=[chunk_id], embeddings=[vector])
 vector_store.delete_document(document_id=document.document_id)
 index.insert_nodes(nodes)
 ```
+
+## 8. Scenario: Explicit persistent-indexing implementation
+
+### 1. Scope / Trigger
+
+Use this convention when changing the configuration, Chroma adapter, SQLite
+repository, or synchronous `index_document` flow. These layers share one
+compatibility identity and must stay independently testable without a provider
+request.
+
+### 2. Signatures
+
+```python
+def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings: ...
+def build_chroma_store(*, embedding: EmbeddingSettings, storage: StorageSettings,
+                       identity: CollectionIdentity) -> ChromaDocumentStore: ...
+def index_document(*, document: MarkdownDocument, chunks: Sequence[MarkdownChunk],
+                   identity: CollectionIdentity, repository: IngestionRepository,
+                   vector_store: ChromaDocumentStore,
+                   index: VectorStoreIndex) -> IndexDocumentResult: ...
+```
+
+Apply the schema with `alembic upgrade head`; `DocumentRepository.__init__`
+must never call `create_all()` or otherwise mutate schema.
+
+### 3. Contracts
+
+- `load_settings` accepts a mapping for tests and only invokes `load_dotenv()`
+  when no mapping is provided.
+- `CollectionIdentity` contains protocol, model, dimension, and chunk policy;
+  its metadata must equal the existing collection metadata exactly.
+- Repository attempts retain an in-process document lock from `begin_attempt`
+  through exactly one terminal call: `mark_unchanged`, `mark_indexed`, or
+  `mark_failed`.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| Non-HTTPS embedding endpoint, wrong model, invalid batch/SQLite URL | `RagConfigurationError` before dependencies are built |
+| Missing/mismatched/non-finite 1024D response vector | `EmbeddingResponseError` |
+| Existing collection metadata differs | `CollectionCompatibilityError` |
+| Same document has an active local lease | `DocumentBusyError` |
+| Chroma or LlamaIndex write fails | persist `failed` attempt with a safe exception-code string, then re-raise |
+
+### 5. Good / Base / Bad Cases
+
+- Good: changed content deletes vectors through `ChromaDocumentStore`, writes
+  `TextNode`s through `VectorStoreIndex`, then marks SQLite indexed.
+- Base: identical indexed content and identity records an `unchanged` attempt
+  without accessing Chroma or an embedding provider.
+- Bad: a workflow calls `collection.upsert()` directly, or a repository creates
+  tables implicitly; both bypass durable boundaries and are forbidden.
+
+### 6. Tests Required
+
+- Settings tests pass a mapping, not the developer environment.
+- Embedding tests assert count, finite values, and exactly 1024 dimensions.
+- Workflow fakes assert delete → insert → metadata ordering, no-op behavior,
+  failure recording, and busy-document behavior.
+- Repository tests apply the Alembic revision to a temporary SQLite database,
+  then prove failed work can retry.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: workflow owns a raw Chroma client and calls upsert itself.
+chroma.collection.upsert(ids=ids, embeddings=vectors)
+
+# Correct: workflow only coordinates its injected ports.
+vector_store.delete_document(document_id=document.document_id)
+index.insert_nodes(nodes)
+```
