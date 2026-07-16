@@ -201,3 +201,36 @@ Added the project-owned LangChain ChatPromptTemplate for the grounded Agent, ren
 ### Next Steps
 
 - None - task complete
+
+
+## Session 7: Add local RAG invocation tracing
+
+**Date**: 2026-07-16
+**Task**: Add local RAG invocation tracing
+**Branch**: `master`
+
+### Summary
+
+Added local JSON invocation records for LangChain model calls and LlamaIndex RAG workflow stages, explicit request correlation, streaming aggregation, configuration, documentation, and offline tests.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0b72e13` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
