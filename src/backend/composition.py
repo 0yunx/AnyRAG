@@ -16,8 +16,10 @@ from backend.core.contracts import MVP_EMBEDDING_MODEL
 if TYPE_CHECKING:
     from llama_index.core import VectorStoreIndex
 
+    from backend.agents.rag_agent import AgentChatWorkflow
     from backend.persistence.repository import DocumentRepository
     from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+    from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
 
 class RagConfigurationError(ValueError):
@@ -43,11 +45,21 @@ class StorageSettings:
 
 
 @dataclass(frozen=True)
+class LlmSettings:
+    """OpenAI-compatible synthesis and Agent model settings kept at composition."""
+
+    api_key: str
+    base_url: str
+    model: str
+
+
+@dataclass(frozen=True)
 class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
     embedding: EmbeddingSettings
     storage: StorageSettings
+    llm: LlmSettings
 
 
 @dataclass(frozen=True)
@@ -61,6 +73,15 @@ class IndexingDependencies:
     index: "VectorStoreIndex"
 
 
+@dataclass(frozen=True)
+class ChatDependencies:
+    """Complete stateless RAG and Agent workflow graph for API construction."""
+
+    indexing: IndexingDependencies
+    answer_rag: "LlamaIndexAnswerWorkflow"
+    chat_agent: "AgentChatWorkflow"
+
+
 def _required(environment: Mapping[str, str], name: str) -> str:
     value = environment.get(name)
     if not value:
@@ -68,10 +89,10 @@ def _required(environment: Mapping[str, str], name: str) -> str:
     return value
 
 
-def _validate_base_url(value: str) -> str:
+def _validate_base_url(value: str, *, name: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme != "https" or not parsed.netloc:
-        raise RagConfigurationError("EMBEDDING_BASE_URL must be an absolute HTTPS URL.")
+        raise RagConfigurationError(f"{name} must be an absolute HTTPS URL.")
     return value
 
 
@@ -95,7 +116,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         raise RagConfigurationError("The MVP embedding model must be BAAI/bge-m3.")
     embedding = EmbeddingSettings(
         api_key=_required(environment, "EMBEDDING_API_KEY"),
-        base_url=_validate_base_url(_required(environment, "EMBEDDING_BASE_URL")),
+        base_url=_validate_base_url(_required(environment, "EMBEDDING_BASE_URL"), name="EMBEDDING_BASE_URL"),
         model=model,
         batch_size=batch_size,
     )
@@ -105,7 +126,12 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     sqlite_database_url = _required(environment, "SQLITE_DATABASE_URL")
     if not sqlite_database_url.startswith("sqlite:///"):
         raise RagConfigurationError("SQLITE_DATABASE_URL must use the sqlite:/// scheme.")
-    return AppSettings(embedding=embedding, storage=StorageSettings(chroma_path, sqlite_database_url))
+    llm = LlmSettings(
+        api_key=_required(environment, "LLM_API_KEY"),
+        base_url=_validate_base_url(_required(environment, "LLM_BASE_URL"), name="LLM_BASE_URL"),
+        model=_required(environment, "LLM_MODEL"),
+    )
+    return AppSettings(embedding=embedding, storage=StorageSettings(chroma_path, sqlite_database_url), llm=llm)
 
 
 def load_embedding_settings() -> EmbeddingSettings:
@@ -140,4 +166,33 @@ def build_indexing_dependencies() -> IndexingDependencies:
         repository=DocumentRepository(settings.storage.sqlite_database_url),
         vector_store=vector_store,
         index=index,
+    )
+
+
+def build_chat_dependencies() -> ChatDependencies:
+    """Assemble LlamaIndex answer synthesis and the single-tool LangChain Agent."""
+    from langchain_openai import ChatOpenAI
+    from llama_index.llms.openai import OpenAI
+    from pydantic import SecretStr
+
+    from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
+    from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
+
+    indexing = build_indexing_dependencies()
+    llm = OpenAI(
+        model=indexing.settings.llm.model,
+        api_key=indexing.settings.llm.api_key,
+        api_base=indexing.settings.llm.base_url,
+    )
+    answer_rag = LlamaIndexAnswerWorkflow(index=indexing.index, llm=llm)
+    chat_model = ChatOpenAI(
+        model=indexing.settings.llm.model,
+        api_key=SecretStr(indexing.settings.llm.api_key),
+        base_url=indexing.settings.llm.base_url,
+        temperature=0,
+    )
+    return ChatDependencies(
+        indexing=indexing,
+        answer_rag=answer_rag,
+        chat_agent=AgentChatWorkflow(answer_rag=answer_rag, runtime=LangChainAgentRuntime(chat_model)),
     )

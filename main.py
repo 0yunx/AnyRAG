@@ -1,6 +1,5 @@
-def main():
-    print("Hello from anyrag!")
+"""ASGI entry point; run with `uv run uvicorn main:app`."""
 
+from backend.api.app import create_app
 
-if __name__ == "__main__":
-    main()
+app = create_app()

@@ -1,6 +1,7 @@
 """Small, framework-neutral values crossing the chunker → RAG boundary."""
 
 from dataclasses import dataclass
+from typing import Literal, Sequence
 
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
@@ -22,3 +23,38 @@ class MarkdownChunk:
     source_path: str
     content_hash: str
     chunking_policy_version: str
+
+
+@dataclass(frozen=True)
+class QueryOptions:
+    """Explicit retrieval limits shared by direct RAG and Agent callers."""
+
+    similarity_top_k: int = 5
+
+
+@dataclass(frozen=True)
+class RagSource:
+    """Safe provenance returned outside the LlamaIndex workflow boundary."""
+
+    document_id: str
+    chunk_id: str
+    source_path: str
+    score: float | None
+    text: str
+
+
+@dataclass(frozen=True)
+class RagAnswer:
+    """Grounded answer or explicit no-match outcome."""
+
+    status: Literal["answered", "no_match"]
+    answer: str
+    sources: Sequence[RagSource]
+
+
+class RagRetrievalError(RuntimeError):
+    """Raised when a vector query cannot safely complete."""
+
+
+class RagSynthesisError(RuntimeError):
+    """Raised when grounded answer synthesis cannot safely complete."""

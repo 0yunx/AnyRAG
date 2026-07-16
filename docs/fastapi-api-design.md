@@ -10,8 +10,9 @@
 | `GET` | `/health` | confirm local dependency construction | `200` |
 | `POST` | `/documents/index` | synchronously index one filename in `data/documents/` | `200` |
 | `POST` | `/rag/ask` | produce a non-streaming RAG answer with safe sources | `200` |
+| `POST` | `/agent/chat` | run the stateless LangChain Agent with the single typed RAG tool | `200` |
 
-No upload, arbitrary path, streaming/SSE, authentication, background-job, polling, pagination, Agent, reranker, or CORS-policy endpoint is part of the MVP. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
+No upload, arbitrary path, streaming/SSE, authentication, background-job, polling, pagination, multi-agent orchestration, arbitrary Agent tools, reranker, or CORS-policy endpoint is part of the MVP. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
 
 ## 1. Application construction and injection
 
@@ -137,6 +138,29 @@ async def ask_rag_route(
 | top-k | explicit bounded input; no accidental framework default |
 
 `RagAnswer` therefore carries an `answered` / `no_match` status. The API is a projection of that DTO; it does not run its own retrieval or prompt logic.
+
+## 5.1 Agent chat route
+
+```python
+class AgentChatRequest(AskRagRequest):
+    """One stateless grounded Agent turn."""
+
+
+@router.post("/agent/chat", response_model=AskRagResponse)
+async def agent_chat_route(
+    request_body: AgentChatRequest,
+    services: AppServices = Depends(get_services),
+) -> AskRagResponse:
+    """Delegate to the injected LangChain Agent workflow."""
+```
+
+The Agent has exactly one injected tool: the typed RAG answer workflow. It has
+no conversation ID/history, filesystem access, provider key, Chroma client, or
+LlamaIndex index. Its final free-form text never supplies citations: the
+workflow returns the `RagAnswer` captured from the required tool call. If no
+source matches, it returns the normal `200` no-match response and must not use
+general LLM knowledge as a fallback. An Agent that omits its required tool is
+unavailable (`503`), rather than permitted to fabricate an answer.
 
 ## 6. Error mapping
 

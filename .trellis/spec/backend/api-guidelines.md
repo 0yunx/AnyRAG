@@ -4,7 +4,7 @@ Source of truth: [FastAPI MVP interface contract](../../../docs/fastapi-api-desi
 
 ## 1. Scope / Trigger
 
-Read before adding or changing a FastAPI route, DTO, lifespan dependency, or HTTP error handler. The MVP surface is only `GET /health`, `POST /documents/index`, and `POST /rag/ask`.
+Read before adding or changing a FastAPI route, DTO, lifespan dependency, or HTTP error handler. The MVP surface is `GET /health`, `POST /documents/index`, `POST /rag/ask`, and stateless `POST /agent/chat`.
 
 ## 2. Signatures
 
@@ -60,4 +60,71 @@ client = chromadb.PersistentClient()
 ```python
 # Correct: API invokes the injected workflow through the application container.
 result = await services.answer_rag(request_body.question, request_body.similarity_top_k)
+```
+
+## 8. Scenario: Stateless LangChain Agent chat
+
+### 1. Scope / Trigger
+
+Use this contract when adding an Agent-backed endpoint. The MVP supports only
+`POST /agent/chat`; it is a single request/response turn with no history,
+memory, arbitrary tools, streaming, or direct infrastructure access.
+
+### 2. Signatures
+
+```python
+class AgentChatRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=4_000)
+    similarity_top_k: int = Field(default=5, ge=1, le=50)
+
+async def chat_with_agent(*, question: str, options: QueryOptions) -> RagAnswer: ...
+```
+
+### 3. Contracts
+
+- `agents/` registers exactly one LangChain tool: the injected typed RAG
+  answer port. It cannot receive an index, Chroma client, SQLite repository,
+  environment mapping, or provider key.
+- The Agent prompt requires that tool before a reply. The workflow returns the
+  captured `RagAnswer` and its original citations, not model-invented source
+  claims or the unstructured final Agent message.
+- A `no_match` tool result remains `200` with `status: "no_match"`; there is
+  no general-knowledge fallback.
+
+### 4. Validation & Error Matrix
+
+| Condition | HTTP / code |
+| --- | --- |
+| blank/oversized question or invalid top-k | `422` / `validation_error` |
+| Agent fails to call exactly one RAG tool | `503` / `rag_unavailable` |
+| typed retrieval or synthesis failure | `503` / `rag_unavailable` |
+| RAG no-match | `200` / `no_match` with no sources |
+
+### 5. Good / Base / Bad Cases
+
+- Good: `/agent/chat` → Agent → one RAG tool → captured `RagAnswer` → safe
+  HTTP DTO.
+- Base: the only tool returns `no_match`; the endpoint returns the same typed
+  outcome without asking the base model for general knowledge.
+- Bad: route or Agent directly constructs `ChatOpenAI`, `VectorStoreIndex`, or
+  Chroma; or trusts citations emitted in free-form Agent text.
+
+### 6. Tests Required
+
+- Fake Agent runtime calls the injected tool once and the response preserves
+  the tool's original `RagAnswer`/source IDs.
+- Tool-skipping runtime raises a typed grounding error.
+- API tests prove `/agent/chat` validates input, returns a request ID, maps
+  unavailable failures safely, and make no provider request.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: accepts source claims from the Agent's unstructured final message.
+return RagAnswer(status="answered", answer=agent_text, sources=agent_sources)
+
+# Correct: return only the typed result captured when the required tool ran.
+if len(captured) != 1:
+    raise AgentGroundingError()
+return captured[0]
 ```
