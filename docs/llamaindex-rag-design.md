@@ -72,7 +72,6 @@ class RagDependencies:
 @dataclass(frozen=True)
 class QueryOptions:
     similarity_top_k: int
-    enable_rerank: bool = False
 
 
 @dataclass(frozen=True)
@@ -250,7 +249,7 @@ async def answer_rag(
 | Input | Validation / ownership |
 | --- | --- |
 | `question` | non-empty API-validated text |
-| `options.similarity_top_k` | explicit positive bounded value; never framework default by accident |
+| `options.similarity_top_k` | explicit final-source count; it must not exceed configured reranking candidates |
 | prompt template | selected from `prompts/`; workflow passes it to query-engine construction |
 | `dependencies.llm` | factory-created LLM for response synthesis |
 
@@ -259,15 +258,19 @@ Allowed external calls, in this order:
 ```python
 query_engine = index.as_query_engine(
     llm=dependencies.llm,
-    similarity_top_k=options.similarity_top_k,
+    similarity_top_k=rerank_candidate_top_k,
+    node_postprocessors=[reranker_factory(options.similarity_top_k)],
     # approved prompt template / response-synthesis options
 )
 response = await query_engine.aquery(question)
 ```
 
 The adapter maps `response.response` and `response.source_nodes` to `RagAnswer`.
-No match, provider failure, vector-store failure, and synthesis failure are
-distinct typed outcomes; none becomes a silent empty answer.
+For every request it retrieves M configured candidates, applies the injected
+Cohere postprocessor to retain N requested nodes, then synthesizes. No match,
+reranker transport failure, reranker service failure, provider failure,
+vector-store failure, and synthesis failure are distinct typed outcomes; none
+becomes a silent empty answer or vector-order fallback.
 
 ## 7. API and Agent interfaces
 

@@ -15,7 +15,15 @@ from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
 from backend.agents.rag_agent import AgentChatWorkflow, AgentGroundingError
-from backend.core.contracts import QueryOptions, RagAnswer, RagRetrievalError, RagSynthesisError
+from backend.core.contracts import (
+    QueryOptions,
+    RagAnswer,
+    RagRetrievalError,
+    RagSynthesisError,
+    RerankCandidateLimitError,
+    RerankerNetworkError,
+    RerankerServiceError,
+)
 from backend.workflows.rag_answer import AnswerRagWorkflow
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -28,6 +36,7 @@ class AppServices:
 
     answer_rag: AnswerRagWorkflow
     chat_agent: AgentChatWorkflow
+    rerank_candidate_top_k: int
 
 
 class AskRagRequest(BaseModel):
@@ -79,6 +88,11 @@ def get_services(request: Request) -> AppServices:
     return cast(AppServices, request.app.state.services)
 
 
+def _validate_rerank_limit(*, similarity_top_k: int, services: AppServices) -> None:
+    if similarity_top_k > services.rerank_candidate_top_k:
+        raise RerankCandidateLimitError("The requested result count exceeds the reranking candidate pool.")
+
+
 def create_app(services: AppServices | None = None) -> FastAPI:
     """Create routes from injected workflows; no route constructs infrastructure clients."""
     @asynccontextmanager
@@ -90,6 +104,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             app.state.services = AppServices(
                 answer_rag=dependencies.answer_rag,
                 chat_agent=dependencies.chat_agent,
+                rerank_candidate_top_k=dependencies.indexing.settings.rerank.candidate_top_k,
             )
         else:
             app.state.services = services
@@ -119,10 +134,29 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         _logger.warning("rag request unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
         return _error("rag_unavailable", "The grounded answer service is unavailable.", 503)
 
+    @app.exception_handler(RerankCandidateLimitError)
+    async def rerank_limit_error(request: Request, error: RerankCandidateLimitError) -> JSONResponse:
+        _logger.warning("rerank limit rejected: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        return _error("rerank_candidate_limit_exceeded", "Requested result count exceeds the reranking limit.", 422)
+
+    @app.exception_handler(RerankerNetworkError)
+    async def reranker_network_error(request: Request, error: RerankerNetworkError) -> JSONResponse:
+        _logger.warning("reranker unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        return _error("reranker_network_unavailable", "The reranker network is unavailable.", 503)
+
+    @app.exception_handler(RerankerServiceError)
+    async def reranker_service_error(request: Request, error: RerankerServiceError) -> JSONResponse:
+        _logger.warning("reranker unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        return _error("reranker_service_unavailable", "The reranker service is unavailable.", 503)
+
     @app.post("/rag/ask", response_model=RagResponse)
     async def ask_rag(
         request_body: AskRagRequest, services: Annotated[AppServices, Depends(get_services)]
     ) -> RagResponse:
+        _validate_rerank_limit(
+            similarity_top_k=request_body.similarity_top_k,
+            services=services,
+        )
         return _response(
             await services.answer_rag.answer(
                 question=request_body.question,
@@ -134,6 +168,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     async def agent_chat(
         request_body: AgentChatRequest, services: Annotated[AppServices, Depends(get_services)]
     ) -> RagResponse:
+        _validate_rerank_limit(
+            similarity_top_k=request_body.similarity_top_k,
+            services=services,
+        )
         return _response(
             await services.chat_agent.answer(
                 question=request_body.question,

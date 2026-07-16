@@ -12,7 +12,7 @@
 | `POST` | `/rag/ask` | produce a non-streaming RAG answer with safe sources | `200` |
 | `POST` | `/agent/chat` | run the stateless LangChain Agent with the single typed RAG tool | `200` |
 
-No upload, arbitrary path, streaming/SSE, authentication, background-job, polling, pagination, multi-agent orchestration, arbitrary Agent tools, reranker, or CORS-policy endpoint is part of the MVP. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
+No upload, arbitrary path, streaming/SSE, authentication, background-job, polling, pagination, multi-agent orchestration, arbitrary Agent tools, or CORS-policy endpoint is part of the MVP. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
 
 ## 1. Application construction and injection
 
@@ -28,6 +28,7 @@ class AppServices:
     # Added application container: routes receive workflows, never infrastructure clients.
     index_document: IndexDocumentWorkflow
     answer_rag: AnswerRagWorkflow
+    rerank_candidate_top_k: int
 
 
 def create_app() -> FastAPI:
@@ -135,7 +136,7 @@ async def ask_rag_route(
 | grounded answer | `200`, `status: "answered"`, non-empty answer, safe citations |
 | no relevant source | `200`, `status: "no_match"`, safe non-empty explanation, `sources: []`; never a silent empty answer |
 | excerpt | workflow truncates exact Markdown text to at most 500 Unicode characters before DTO construction |
-| top-k | explicit bounded input; no accidental framework default |
+| top-k | explicit bounded input; it must not exceed configured `RERANK_CANDIDATE_TOP_K` |
 
 `RagAnswer` therefore carries an `answered` / `no_match` status. The API is a projection of that DTO; it does not run its own retrieval or prompt logic.
 
@@ -173,6 +174,9 @@ Framework validation is converted to the standard error envelope; field-level de
 | duplicate document indexing lease | 409 | `document_indexing_in_progress` |
 | embedding, Chroma, or SQLite unavailable | 503 | `embedding_unavailable`, `vector_store_unavailable`, `metadata_store_unavailable` |
 | collection/config incompatibility | 503 | `rag_configuration_unavailable` |
+| requested final top-k exceeds reranking candidates | 422 | `rerank_candidate_limit_exceeded` |
+| Cohere transport failure | 503 | `reranker_network_unavailable` |
+| Cohere API, service, or rate-limit failure | 503 | `reranker_service_unavailable` |
 | retrieval or synthesis failure | 503 | `rag_retrieval_unavailable`, `rag_synthesis_unavailable` |
 | unhandled failure | 500 | `internal_error` |
 

@@ -16,6 +16,9 @@ def _environment(**overrides: str) -> dict[str, str]:
         "LLM_API_KEY": "test-key",
         "LLM_BASE_URL": "https://example.test/v1",
         "LLM_MODEL": "test-chat-model",
+        "COHERE_API_KEY": "test-cohere-key",
+        "COHERE_RERANK_MODEL": "rerank-test-model",
+        "RERANK_CANDIDATE_TOP_K": "20",
     }
     values.update(overrides)
     return values
@@ -26,6 +29,7 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert settings.embedding.batch_size == 8
     assert settings.storage.sqlite_database_url == "sqlite:///data/anyrag.sqlite3"
     assert settings.llm.model == "test-chat-model"
+    assert settings.rerank.candidate_top_k == 20
 
 
 def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
@@ -35,3 +39,5 @@ def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
         load_settings(_environment(EMBEDDING_BASE_URL="http://example.test/v1"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(LLM_BASE_URL="http://example.test/v1"))
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(RERANK_CANDIDATE_TOP_K="51"))

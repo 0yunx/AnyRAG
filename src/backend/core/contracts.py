@@ -58,3 +58,15 @@ class RagRetrievalError(RuntimeError):
 
 class RagSynthesisError(RuntimeError):
     """Raised when grounded answer synthesis cannot safely complete."""
+
+
+class RerankerNetworkError(RuntimeError):
+    """Raised when the Cohere reranker cannot be reached over the network."""
+
+
+class RerankerServiceError(RuntimeError):
+    """Raised when Cohere rejects or cannot serve a reranking request."""
+
+
+class RerankCandidateLimitError(ValueError):
+    """Raised when the requested final count exceeds the configured candidate pool."""

@@ -54,12 +54,22 @@ class LlmSettings:
 
 
 @dataclass(frozen=True)
+class RerankSettings:
+    """Cohere reranking configuration retained only at the composition boundary."""
+
+    api_key: str
+    model: str
+    candidate_top_k: int
+
+
+@dataclass(frozen=True)
 class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
     embedding: EmbeddingSettings
     storage: StorageSettings
     llm: LlmSettings
+    rerank: RerankSettings
 
 
 @dataclass(frozen=True)
@@ -93,6 +103,16 @@ def _validate_base_url(value: str, *, name: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme != "https" or not parsed.netloc:
         raise RagConfigurationError(f"{name} must be an absolute HTTPS URL.")
+    return value
+
+
+def _bounded_positive_int(environment: Mapping[str, str], *, name: str, maximum: int) -> int:
+    try:
+        value = int(_required(environment, name))
+    except ValueError as error:
+        raise RagConfigurationError(f"{name} must be an integer.") from error
+    if not 1 <= value <= maximum:
+        raise RagConfigurationError(f"{name} must be between 1 and {maximum}.")
     return value
 
 
@@ -131,7 +151,19 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         base_url=_validate_base_url(_required(environment, "LLM_BASE_URL"), name="LLM_BASE_URL"),
         model=_required(environment, "LLM_MODEL"),
     )
-    return AppSettings(embedding=embedding, storage=StorageSettings(chroma_path, sqlite_database_url), llm=llm)
+    rerank = RerankSettings(
+        api_key=_required(environment, "COHERE_API_KEY"),
+        model=_required(environment, "COHERE_RERANK_MODEL"),
+        candidate_top_k=_bounded_positive_int(
+            environment, name="RERANK_CANDIDATE_TOP_K", maximum=50
+        ),
+    )
+    return AppSettings(
+        embedding=embedding,
+        storage=StorageSettings(chroma_path, sqlite_database_url),
+        llm=llm,
+        rerank=rerank,
+    )
 
 
 def load_embedding_settings() -> EmbeddingSettings:
@@ -173,6 +205,7 @@ def build_chat_dependencies() -> ChatDependencies:
     """Assemble LlamaIndex answer synthesis and the single-tool LangChain Agent."""
     from langchain_openai import ChatOpenAI
     from llama_index.llms.openai import OpenAI
+    from llama_index.postprocessor.cohere_rerank import CohereRerank
     from pydantic import SecretStr
 
     from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
@@ -184,7 +217,21 @@ def build_chat_dependencies() -> ChatDependencies:
         api_key=indexing.settings.llm.api_key,
         api_base=indexing.settings.llm.base_url,
     )
-    answer_rag = LlamaIndexAnswerWorkflow(index=indexing.index, llm=llm)
+
+    def create_reranker(top_n: int) -> CohereRerank:
+        return CohereRerank(
+            top_n=top_n,
+            model=indexing.settings.rerank.model,
+            api_key=indexing.settings.rerank.api_key,
+            max_retries=1,
+        )
+
+    answer_rag = LlamaIndexAnswerWorkflow(
+        index=indexing.index,
+        llm=llm,
+        reranker_factory=create_reranker,
+        rerank_candidate_top_k=indexing.settings.rerank.candidate_top_k,
+    )
     chat_model = ChatOpenAI(
         model=indexing.settings.llm.model,
         api_key=SecretStr(indexing.settings.llm.api_key),

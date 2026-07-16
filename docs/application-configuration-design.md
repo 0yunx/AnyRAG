@@ -20,6 +20,7 @@ class AppSettings:
     embedding_batch_size: int
     chroma_persist_directory: Path
     sqlite_database_url: str
+    rerank: RerankSettings
 ```
 
 ## 2. Required `.env` keys
@@ -29,6 +30,9 @@ class AppSettings:
 | `LLM_BASE_URL` | OpenAI-compatible chat-completions base URL | absolute HTTPS URL (or explicit local-dev exception) |
 | `LLM_API_KEY` | secret for the LLM endpoint | non-empty; never log/return |
 | `LLM_MODEL` | LLM model identifier | non-empty |
+| `COHERE_API_KEY` | secret for Cohere reranking | non-empty; never log/return |
+| `COHERE_RERANK_MODEL` | Cohere model selected by the deployment | non-empty; do not hard-code a paid-only model |
+| `RERANK_CANDIDATE_TOP_K` | vector candidates sent to Cohere before final selection | integer from 1 to 50 |
 | `EMBEDDING_BASE_URL` | OpenAI-compatible embeddings base URL; SiliconFlow is one value | absolute HTTPS URL (or local-dev exception) |
 | `EMBEDDING_API_KEY` | embedding endpoint secret | non-empty; never log/return |
 | `EMBEDDING_MODEL` | embedding model | exactly `BAAI/bge-m3` for MVP |
@@ -44,7 +48,12 @@ The checked-in [.env.example](../.env.example) shows keys and non-secret placeho
 
 ## 4. Failure contract
 
-Missing/invalid values, invalid path scheme, unsupported embedding model, or incompatible Chroma collection raise `RagConfigurationError` during lifespan startup. The process serves no ready API. Changing embedding model, returned vector dimension, or chunk policy requires a new compatible Chroma collection and re-index; configuration must never silently reuse an incompatible collection.
+Missing/invalid values, invalid path scheme, unsupported embedding model, invalid
+reranking configuration, or incompatible Chroma collection raise
+`RagConfigurationError` during lifespan startup. The process serves no ready
+API. Changing embedding model, returned vector dimension, or chunk policy
+requires a new compatible Chroma collection and re-index; configuration must
+never silently reuse an incompatible collection.
 
 ## 5. Test boundary and deferred test design
 

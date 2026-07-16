@@ -128,3 +128,59 @@ if len(captured) != 1:
     raise AgentGroundingError()
 return captured[0]
 ```
+
+## 9. Scenario: Cohere reranking
+
+### 1. Scope / Trigger
+
+Use this contract when RAG answers must rerank vector candidates with Cohere.
+It applies equally to `/rag/ask` and the Agent's typed RAG tool.
+
+### 2. Signatures
+
+```python
+class AppServices:
+    rerank_candidate_top_k: int
+
+async def answer(*, question: str, options: QueryOptions) -> RagAnswer: ...
+```
+
+### 3. Contracts
+
+- Composition alone reads `COHERE_API_KEY`, `COHERE_RERANK_MODEL`, and
+  `RERANK_CANDIDATE_TOP_K` (1–50).
+- A query retrieves M configured candidates, Cohere reranks them, then returns
+  N requested sources. N is `similarity_top_k` and must be no greater than M.
+- The route/Agent never receives a Cohere client, model, key, or raw result.
+
+### 4. Validation & Error Matrix
+
+| Condition | HTTP / code |
+| --- | --- |
+| N > M | `422` / `rerank_candidate_limit_exceeded` |
+| Cohere transport failure | `503` / `reranker_network_unavailable` |
+| Cohere API, service, or rate-limit failure | `503` / `reranker_service_unavailable` |
+
+### 5. Good / Base / Bad Cases
+
+- Good: a route validates N before invoking the typed RAG workflow.
+- Base: no retrieved candidates remains a typed `no_match` response.
+- Bad: silently returning vector-order results when Cohere fails, or exposing
+  provider bodies, API keys, questions, or raw chunks.
+
+### 6. Tests Required
+
+- Fake query-engine tests assert M is used for retrieval and N builds the
+  reranker postprocessor.
+- API tests assert both routes reject N > M and map network/service failures
+  to their separate safe envelopes without any provider request.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: bypasses the agreed quality path after a reranker failure.
+return vector_results[:options.similarity_top_k]
+
+# Correct: preserve the typed failure for API translation.
+raise RerankerServiceError() from error
+```
