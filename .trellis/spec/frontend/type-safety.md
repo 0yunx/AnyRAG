@@ -1,5 +1,9 @@
 # Frontend Type Safety
 
-No TypeScript setup exists. The HTTP API is nevertheless the client contract: request bodies, successful responses, and the error object in ../backend/error-handling.md must be documented and versioned before integration.
+`src/frontend/src/api/schemas.ts` is the sole network decoder. `client.ts` parses every successful payload with Zod and maps failures through the standard `{error:{code,message}}` envelope to `ApiError`.
 
-When TypeScript is selected, document where generated/handwritten API types live and how runtime validation occurs at the network boundary. Do not use any or blind assertions to bypass an incomplete API contract.
+```ts
+const data = schema.parse(await response.json())
+```
+
+Components consume inferred DTOs. Do not use `any`, blind `as` assertions, or repeat raw field extraction in features. When FastAPI changes a field, update the owning Zod schema and its client test in the same change.

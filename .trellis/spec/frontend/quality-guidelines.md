@@ -1,5 +1,14 @@
 # Frontend Quality Guidelines
 
-There is no frontend build or test toolchain in the MVP. A frontend task is incomplete until it adds reproducible formatting, linting, type checking, component/integration tests, and accessibility checks to project configuration and records the commands here.
+Run from `src/frontend`:
 
-Review must verify that the client uses the public FastAPI contract, handles the standard error shape, keeps paths and credentials out of the browser, and does not duplicate backend RAG orchestration.
+```powershell
+pnpm install --frozen-lockfile
+pnpm format:check
+pnpm lint
+pnpm typecheck
+pnpm test --run
+pnpm build
+```
+
+Tests must cover API decoding/error envelopes and changed user workflows. UI checks verify desktop/mobile layout, keyboard focus, reduced motion, loading/empty/error states, and axe results. The app is local-only: Vite binds `127.0.0.1`, proxies `/api`, and no client code contains credentials or absolute local paths.

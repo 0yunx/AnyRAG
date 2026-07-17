@@ -1,7 +1,17 @@
 # Frontend Component Guidelines
 
-No component framework has been selected and no components exist. Therefore no component naming, props, styling, or composition convention is established.
+React 19 components use TypeScript and Tailwind CSS v4. Pages live under `src/frontend/src/features/<feature>` and consume only decoded API values from `src/frontend/src/api`.
 
-The first frontend task must choose the framework and document real component/test paths here. Until then, do not infer React, Tailwind, or a component library from the backend requirements.
+- Use semantic HTML, visible focus, stable control dimensions, and lucide-react icons.
+- Keep server loading/error/empty state explicit; never render Mock success data.
+- Keep local form/selection state in the owning component. Do not create global state for it.
+- Use cards only for repeated records or framed inspectors; page structure uses continuous panels and dividers.
+- Tests use Testing Library by role/name and axe for accessibility.
 
-Any future component may consume only documented FastAPI schemas. It must not know ChromaDB, SQLite, embedding providers, or filesystem implementation details.
+```tsx
+// Correct: a page receives a decoded DTO through the API client.
+const documents = useQuery({ queryKey: ["documents"], queryFn: api.documents })
+
+// Wrong: a component reads SQLite/Chroma-shaped raw fields or casts JSON.
+const rows = (await response.json()) as DatabaseDocument[]
+```

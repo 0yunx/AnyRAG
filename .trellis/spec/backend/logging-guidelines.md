@@ -49,8 +49,9 @@ workflow ports receive it explicitly; do not introduce request-global state.
 - LangChain records retain complete serialized `AIMessage` output, raw and
   parsed tool arguments, response metadata, invalid tool calls, and usage.
 - Streaming keeps one aggregate plus chunk count; never persist a chunk list.
-- LlamaIndex records retain final answer/status and safe source IDs/relative
-  paths/scores, but no question, prompt, retrieved excerpt, or provider body.
+- LlamaIndex records for the local console retain the question, final answer,
+  safe source IDs/relative paths/scores/excerpts, and measured stages. These
+  remain ignored local sensitive data and are never ordinary operational logs.
 - Model content and tool arguments may exist only in the ignored invocation
   directory.  Never copy them into ordinary logs, API errors, commits, or
   remote telemetry.
@@ -85,6 +86,8 @@ workflow ports receive it explicitly; do not introduce request-global state.
   no question or retrieved text.
 - API/Agent: request ID reaches both orchestration owners without changing HTTP
   DTOs or making a network request.
+- Trace reader: corrupt/unknown JSON is isolated; the public projection renames
+  safe errors and omits raw exception types, provider bodies, paths, and keys.
 
 ### 7. Wrong vs Correct
 

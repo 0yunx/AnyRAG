@@ -2,25 +2,23 @@
 
 ## Current status
 
-The frontend is intentionally deferred. There is no src/frontend app, UI framework, state library, styling system, or TypeScript configuration. Do not add frontend code as part of the backend MVP without a separate task selecting those choices and defining API integration.
-
-These pages state only the established boundary conditions; revise them with real source/test references when the first frontend ships.
+The local debug console is a React 19 + Vite 8 + Tailwind CSS v4 TypeScript application in `src/frontend`. React Router owns navigation, TanStack Query owns server state, and Zod validates the FastAPI boundary.
 
 | Guide | Current use |
 | --- | --- |
-| [Directory structure](./directory-structure.md) | Reserved boundary |
-| [Components](./component-guidelines.md) | Framework deferred |
-| [Hooks](./hook-guidelines.md) | Framework deferred |
-| [State](./state-management.md) | Server-state boundary |
-| [Type safety](./type-safety.md) | HTTP contract |
-| [Quality](./quality-guidelines.md) | First frontend task requirements |
+| [Directory structure](./directory-structure.md) | Feature-first React layout |
+| [Components](./component-guidelines.md) | Semantic operational UI |
+| [Hooks](./hook-guidelines.md) | Query and local-state boundaries |
+| [State](./state-management.md) | URL/local/server ownership |
+| [Type safety](./type-safety.md) | Zod HTTP boundary |
+| [Quality](./quality-guidelines.md) | Reproducible commands |
 
 ## Pre-Development Checklist
 
-- Create a frontend task and select framework, build tool, style system, state/data-fetching library, and test runner.
-- Define FastAPI request/response schemas before building screens.
-- Replace all deferred guidance with real implementation and test paths.
+- Read API schemas before changing a feature payload.
+- Keep remote state in TanStack Query and interaction state local.
+- Run the frontend quality commands before review.
 
 ## Quality Check
 
-No frontend commands exist. The first frontend task must add and document formatting, linting, type checks, tests, and accessibility checks.
+Run the commands in `quality-guidelines.md` and inspect desktop/mobile layouts for overlap.

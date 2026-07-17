@@ -1,5 +1,9 @@
 # Frontend State Management
 
-No frontend state library is selected. The established boundary is that retrieval, ingestion status, and document metadata are server-owned data exposed by FastAPI. A future client must not reimplement RAG, vector-store, or database state in the browser.
+| State kind | Owner |
+| --- | --- |
+| Documents, traces, answers | FastAPI + TanStack Query |
+| Current page | React Router |
+| Selected row, form values, panel mode | Local React state |
 
-The first frontend task must choose how to separate local UI state, URL state, and cached server state, and model failed/in-progress ingestion from the backend API rather than guessing from client-only state.
+Do not copy retrieval, indexing, trace aggregation, or document status transitions into browser state. After uploads/index/delete, invalidate server data and render the returned state instead of guessing success locally.

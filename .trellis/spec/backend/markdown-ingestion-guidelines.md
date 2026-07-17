@@ -6,7 +6,8 @@ before changing any MVP source-to-index path.
 ## Required interface boundaries
 
 - Accept one relative `.md` filename under fixed `data/documents/`; never accept
-  arbitrary paths or scan a directory.
+  arbitrary paths. The local document library may enumerate direct `.md` files
+  for its UI list, but must not recurse into directories.
 - Read raw UTF-8 text, then perform heading-first chunking with explicit
   `800`-token maximum and `100`-token overlap defaults.
 - Emit `MarkdownChunk`, not `CleanChunk`. Do not clean, extract, normalize,
@@ -27,3 +28,8 @@ No LangExtract, PDF/HTML reader, LlamaIndex reader, `NodeParser`,
 `IngestionPipeline`, directory recursion, object storage, Redis, or API router
 file reads. Code must include concise comments that explain added interfaces or
 refactored logic for version-by-version review.
+
+Browser upload uses a raw UTF-8 body capped at 2 MiB and `X-File-Name` validated
+by the same loader filename policy. Upload may atomically create one file;
+delete resolves one registered document ID and calls `Path.unlink()` once.
+Directory, wildcard, recursive, and batch deletion are forbidden.

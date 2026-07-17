@@ -188,3 +188,46 @@ return vector_results[:options.similarity_top_k]
 # Correct: preserve the typed failure for API translation.
 raise RerankerServiceError() from error
 ```
+
+## 10. Scenario: Local debug-console API
+
+### 1. Scope / Trigger
+
+Use for the single-user local React console that manages Markdown sources and reads invocation traces.
+
+### 2. Signatures
+
+`GET/POST /api/documents`, `GET/DELETE /api/documents/{document_id}`, `POST /api/documents/{document_id}/index`, `GET /api/traces`, and `GET /api/traces/{trace_id}`. `/api/rag/ask` and `/api/agent/chat` share handlers with their legacy paths.
+
+### 3. Contracts
+
+Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at most 2 MiB. Document DTOs expose relative names, safe state, counts, hashes, timestamps, and chunks. Trace DTOs expose question, answer, source excerpts, model, safe error category, and measured stage durations. The console is local-only and static assets are served only when `src/frontend/dist` exists.
+
+### 4. Validation & Error Matrix
+
+| Condition | HTTP / code |
+| --- | --- |
+| unsafe/non-Markdown/invalid UTF-8/oversized upload | 422 / `invalid_document` |
+| missing document or trace | 404 / stable not-found code |
+| duplicate file or busy document | 409 / `document_conflict` |
+| SQLite or Chroma failure | 503 / `document_service_unavailable` |
+
+### 5. Good / Base / Bad Cases
+
+- Good: route validates HTTP values and invokes an injected document/trace service.
+- Base: empty document/trace lists return `[]`; absent frontend build does not prevent API startup.
+- Bad: route opens paths, parses raw log files, calls Chroma, or accepts a directory/list delete.
+
+### 6. Tests Required
+
+Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, static SPA fallback, and standard error envelopes.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: request-controlled filesystem access in a route.
+Path(request.file_name).unlink()
+
+# Correct: the route calls a service with a validated stable identifier.
+services.documents.delete(document_id)
+```

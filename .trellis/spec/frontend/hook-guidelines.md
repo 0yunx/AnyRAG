@@ -1,5 +1,5 @@
 # Frontend Hook Guidelines
 
-Custom hooks are not applicable yet because the project has no frontend framework or source tree. Do not create use* utilities, data-fetching abstractions, or framework packages during the backend MVP.
+TanStack Query owns remote cache and mutations. React Router owns page URL state. `useState` owns short-lived form, tab, and selection state.
 
-When a framework is selected, document its hook/data-fetching pattern with real implementation and test paths. Keep HTTP transport, cached server data, and display state separate.
+Prefer direct `useQuery`/`useMutation` use in one feature. Add a custom hook only when the same query policy or derived behavior is reused; never wrap a hook solely to rename it. Mutation success invalidates the narrow owning key such as `["documents"]`.
