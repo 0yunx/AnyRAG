@@ -6,7 +6,7 @@ from threading import Lock
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, create_engine, select
+from sqlalchemy import DateTime, ForeignKey, Integer, String, create_engine, delete, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -71,6 +71,21 @@ class IndexState:
     embedding_model: str | None
     embedding_dimension: int | None
     status: Literal["indexing", "indexed", "failed"] | None
+
+
+@dataclass(frozen=True)
+class DocumentRecord:
+    document_id: str
+    source_path: str
+    content_hash: str | None
+    chunking_policy_version: str | None
+    collection_name: str | None
+    embedding_model: str | None
+    embedding_dimension: int | None
+    chunk_count: int
+    status: str
+    error_code: str | None
+    updated_at: datetime
 
 
 class IngestionRepository(Protocol):
@@ -221,3 +236,41 @@ class DocumentRepository:
                 return self._snapshot(session.scalar(select(DocumentState).where(DocumentState.document_id == document_id)), document_id)
         except Exception as error:
             raise MetadataStoreError("SQLite could not read document state.") from error
+
+    @staticmethod
+    def _record(row: DocumentState) -> DocumentRecord:
+        return DocumentRecord(
+            row.document_id, row.source_path, row.current_content_hash,
+            row.chunking_policy_version, row.collection_name, row.embedding_model,
+            row.embedding_dimension, row.chunk_count, row.status,
+            row.last_error_code, row.updated_at,
+        )
+
+    def list_documents(self) -> list[DocumentRecord]:
+        try:
+            with Session(self._engine) as session:
+                rows = session.scalars(select(DocumentState).order_by(DocumentState.updated_at.desc())).all()
+                return [self._record(row) for row in rows]
+        except Exception as error:
+            raise MetadataStoreError("SQLite could not list document state.") from error
+
+    def get_record(self, document_id: str) -> DocumentRecord | None:
+        try:
+            with Session(self._engine) as session:
+                row = session.get(DocumentState, document_id)
+                return self._record(row) if row is not None else None
+        except Exception as error:
+            raise MetadataStoreError("SQLite could not read document metadata.") from error
+
+    def delete_document(self, document_id: str) -> None:
+        lock = self._lock_for(document_id)
+        if not lock.acquire(blocking=False):
+            raise DocumentBusyError("Document indexing is already in progress.")
+        try:
+            with Session(self._engine) as session, session.begin():
+                session.execute(delete(IngestionAttempt).where(IngestionAttempt.document_id == document_id))
+                session.execute(delete(DocumentState).where(DocumentState.document_id == document_id))
+        except Exception as error:
+            raise MetadataStoreError("SQLite could not delete document metadata.") from error
+        finally:
+            lock.release()

@@ -118,8 +118,11 @@ def test_query_workflow_maps_safe_answer_and_source() -> None:
     assert final["trace_id"] == "request-1"
     assert final["component"] == "llamaindex"
     assert final["outcome"] == "succeeded"
-    assert "What is AnyRAG?" not in str(final)
-    assert "source text" not in str(final)
+    assert final["message"]["question"] == "What is AnyRAG?"
+    assert [stage["name"] for stage in final["result"]["stages"]] == [
+        "question_processing", "answer_generation", "citation_mapping",
+    ]
+    assert final["result"]["sources"][0]["excerpt"] == "source text"
 
 
 def test_query_workflow_returns_explicit_no_match() -> None:

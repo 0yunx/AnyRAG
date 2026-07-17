@@ -38,3 +38,14 @@ def test_repository_records_retryable_failure_and_releases_document_lease(reposi
     repository.mark_indexed(attempt_id=retry_id, chunk_count=2)
     indexed_state = repository.get("doc")
     assert indexed_state is not None and indexed_state.status == "indexed"
+
+
+def test_repository_lists_and_deletes_one_document(repository: DocumentRepository) -> None:
+    attempt_id, _ = repository.begin_attempt(
+        document_id="doc", source_path="guide.md", content_hash="hash", identity=CollectionIdentity()
+    )
+    repository.mark_indexed(attempt_id=attempt_id, chunk_count=2)
+
+    assert [record.source_path for record in repository.list_documents()] == ["guide.md"]
+    repository.delete_document("doc")
+    assert repository.list_documents() == []

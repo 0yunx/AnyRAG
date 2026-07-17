@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 MVP_DOCUMENT_DIRECTORY = Path("data/documents")
+MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
 
 
 class DocumentNameError(ValueError):
@@ -38,9 +39,8 @@ class MarkdownDocument:
     text: str
 
 
-def resolve_markdown_path(*, file_name: str) -> Path:
-    """Resolve one existing regular Markdown file under data/documents only."""
-    # Reject separators before joining: this is a filename boundary, never a path API.
+def validate_markdown_name(file_name: str) -> str:
+    """Validate one browser-supplied filename without resolving a path."""
     if not file_name or not file_name.strip() or "/" in file_name or "\\" in file_name:
         raise DocumentNameError("A single Markdown filename is required.")
     supplied = Path(file_name)
@@ -48,6 +48,13 @@ def resolve_markdown_path(*, file_name: str) -> Path:
         raise DocumentNameError("A relative Markdown filename is required.")
     if supplied.suffix.lower() != ".md":
         raise UnsupportedDocumentTypeError("Only Markdown documents are supported in the MVP.")
+    return file_name
+
+
+def resolve_markdown_path(*, file_name: str) -> Path:
+    """Resolve one existing regular Markdown file under data/documents only."""
+    # Reject separators before joining: this is a filename boundary, never a path API.
+    validate_markdown_name(file_name)
     root = MVP_DOCUMENT_DIRECTORY.resolve()
     try:
         resolved = (root / file_name).resolve(strict=True)

@@ -1,6 +1,7 @@
 """LlamaIndex query orchestration mapped to project-owned answer DTOs."""
 
 from collections.abc import Callable
+from time import perf_counter
 from typing import Protocol
 
 from cohere.core.api_error import ApiError
@@ -67,12 +68,15 @@ class LlamaIndexAnswerWorkflow:
             provider=self._provider,
             model=self._model,
         )
+        started = perf_counter()
+        stages: list[dict[str, object]] = []
         if not question.strip() or options.similarity_top_k < 1:
             invocation.fail(
                 stage="validation",
                 code="rag_retrieval_invalid",
                 error_type="RagRetrievalError",
                 retryable=False,
+                message={"question": question, "stages": stages},
             )
             raise RagRetrievalError("Question and retrieval limit must be valid.")
         stage = "query_engine_creation"
@@ -82,14 +86,19 @@ class LlamaIndexAnswerWorkflow:
                 similarity_top_k=self._rerank_candidate_top_k,
                 node_postprocessors=[self._reranker_factory(options.similarity_top_k)],
             )
+            query_started = perf_counter()
+            stages.append({"name": "question_processing", "duration_ms": round((query_started - started) * 1000)})
             stage = "query_execution"
             response = await query_engine.aquery(question)
+            mapping_started = perf_counter()
+            stages.append({"name": "answer_generation", "duration_ms": round((mapping_started - query_started) * 1000)})
         except TransportError as error:
             invocation.fail(
                 stage="rerank",
                 code="reranker_network_unavailable",
                 error_type=type(error).__name__,
                 retryable=True,
+                message={"question": question, "stages": stages},
             )
             raise RerankerNetworkError("The reranker network request could not complete.") from error
         except ApiError as error:
@@ -98,6 +107,7 @@ class LlamaIndexAnswerWorkflow:
                 code="reranker_service_unavailable",
                 error_type=type(error).__name__,
                 retryable=True,
+                message={"question": question, "stages": stages},
             )
             raise RerankerServiceError("The reranker service could not complete the request.") from error
         except RagRetrievalError as error:
@@ -106,6 +116,7 @@ class LlamaIndexAnswerWorkflow:
                 code="rag_retrieval_failed",
                 error_type=type(error).__name__,
                 retryable=True,
+                message={"question": question, "stages": stages},
             )
             raise
         except Exception as error:
@@ -114,27 +125,32 @@ class LlamaIndexAnswerWorkflow:
                 code="rag_synthesis_failed",
                 error_type=type(error).__name__,
                 retryable=True,
+                message={"question": question, "stages": stages},
             )
             raise RagSynthesisError("The RAG query could not complete.") from error
         try:
             sources = tuple(self._source_from_node(source_node) for source_node in response.source_nodes)
+            stages.append({"name": "citation_mapping", "duration_ms": round((perf_counter() - mapping_started) * 1000)})
         except RagRetrievalError as error:
             invocation.fail(
                 stage="source_mapping",
                 code="rag_source_mapping_failed",
                 error_type=type(error).__name__,
                 retryable=False,
+                message={"question": question, "stages": stages},
             )
             raise
         if not sources:
             no_match_answer = RagAnswer(status="no_match", answer=_NO_MATCH_MESSAGE, sources=())
             invocation.succeed(
                 stage="completed",
+                message={"question": question},
                 result={
                     "status": no_match_answer.status,
                     "content": no_match_answer.answer,
                     "sources": [],
                     "source_count": 0,
+                    "stages": stages,
                 },
             )
             return no_match_answer
@@ -145,6 +161,7 @@ class LlamaIndexAnswerWorkflow:
                 code="rag_response_invalid",
                 error_type="RagSynthesisError",
                 retryable=False,
+                message={"question": question, "stages": stages},
             )
             raise RagSynthesisError("The RAG query returned an unsupported response type.")
         normalized_answer = answer_text.strip()
@@ -154,11 +171,13 @@ class LlamaIndexAnswerWorkflow:
                 code="rag_response_empty",
                 error_type="RagSynthesisError",
                 retryable=False,
+                message={"question": question, "stages": stages},
             )
             raise RagSynthesisError("The RAG query returned no answer text.")
         result = RagAnswer(status="answered", answer=normalized_answer, sources=sources)
         invocation.succeed(
             stage="completed",
+            message={"question": question},
             result={
                 "status": result.status,
                 "content": result.answer,
@@ -168,10 +187,12 @@ class LlamaIndexAnswerWorkflow:
                         "chunk_id": source.chunk_id,
                         "source_path": source.source_path,
                         "score": source.score,
+                        "excerpt": source.text,
                     }
                     for source in result.sources
                 ],
                 "source_count": len(result.sources),
+                "stages": stages,
             },
         )
         return result
