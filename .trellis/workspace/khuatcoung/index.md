@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 7
-- **Last Active**: 2026-07-16
+- **Total Sessions**: 8
+- **Last Active**: 2026-07-17
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~236 | Active |
+| `journal-1.md` | ~271 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 8 | 2026-07-17 | Build local RAG debug console | `68c171f`, `a75e080`, `03b2e17` | `master` |
 | 7 | 2026-07-16 | Add local RAG invocation tracing | `0b72e13` | `master` |
 | 6 | 2026-07-16 | Add LangChain agent prompt template | `fc1f388` | `master` |
 | 5 | 2026-07-16 | Add Cohere RAG reranking | `0794507` | `master` |

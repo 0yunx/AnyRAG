@@ -234,3 +234,38 @@ Added local JSON invocation records for LangChain model calls and LlamaIndex RAG
 ### Next Steps
 
 - None - task complete
+
+
+## Session 8: Build local RAG debug console
+
+**Date**: 2026-07-17
+**Task**: Build local RAG debug console
+**Branch**: `master`
+
+### Summary
+
+Added local document and trace APIs, a React/Tailwind debug console, responsive browser-tested layouts, and synchronized project specifications.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `68c171f` | (see git log) |
+| `a75e080` | (see git log) |
+| `03b2e17` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
