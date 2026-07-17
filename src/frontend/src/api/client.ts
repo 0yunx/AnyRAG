@@ -1,0 +1,82 @@
+import { z } from "zod"
+import {
+  documentDetailSchema,
+  documentSummarySchema,
+  ragResponseSchema,
+  traceDetailSchema,
+  traceSummarySchema,
+} from "./schemas"
+
+const errorSchema = z.object({
+  error: z.object({ code: z.string(), message: z.string() }),
+})
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+async function request<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init?: RequestInit,
+) {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    const parsed = errorSchema.safeParse(
+      await response.json().catch(() => null),
+    )
+    throw new ApiError(
+      parsed.success ? parsed.data.error.message : "请求未能完成。",
+      parsed.success ? parsed.data.error.code : "unknown_error",
+      response.status,
+    )
+  }
+  const data = schema.parse(await response.json())
+  return { data, requestId: response.headers.get("X-Request-ID") }
+}
+
+export const api = {
+  ask(mode: "rag" | "agent", question: string, similarityTopK: number) {
+    return request(
+      `/api/${mode === "rag" ? "rag/ask" : "agent/chat"}`,
+      ragResponseSchema,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question, similarity_top_k: similarityTopK }),
+      },
+    )
+  },
+  documents: () => request("/api/documents", z.array(documentSummarySchema)),
+  document: (id: string) =>
+    request(`/api/documents/${id}`, documentDetailSchema),
+  upload(file: File) {
+    return request("/api/documents", documentSummarySchema, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/markdown",
+        "X-File-Name": encodeURIComponent(file.name),
+      },
+      body: file,
+    })
+  },
+  index: (id: string) =>
+    request(
+      `/api/documents/${id}/index`,
+      z.object({ status: z.string(), chunk_count: z.number() }),
+      { method: "POST" },
+    ),
+  async delete(id: string) {
+    const response = await fetch(`/api/documents/${id}`, { method: "DELETE" })
+    if (!response.ok)
+      throw new ApiError("删除未能完成。", "delete_failed", response.status)
+  },
+  traces: () => request("/api/traces", z.array(traceSummarySchema)),
+  trace: (id: string) => request(`/api/traces/${id}`, traceDetailSchema),
+}

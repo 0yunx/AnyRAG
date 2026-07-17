@@ -1,0 +1,129 @@
+import { useQuery } from "@tanstack/react-query"
+import { Activity, Clock, Quote } from "lucide-react"
+import { useState } from "react"
+import { api } from "../../api/client"
+
+const stageNames: Record<string, string> = {
+  question_processing: "问题处理",
+  answer_generation: "回答生成",
+  citation_mapping: "引用处理",
+}
+
+export function TracePage() {
+  const [selected, setSelected] = useState<string | null>(null)
+  const traces = useQuery({
+    queryKey: ["traces"],
+    queryFn: api.traces,
+    refetchInterval: 5_000,
+  })
+  const detail = useQuery({
+    queryKey: ["trace", selected],
+    queryFn: () => api.trace(selected!),
+    enabled: Boolean(selected),
+  })
+  return (
+    <section className="page">
+      <header className="page-header">
+        <div>
+          <p className="eyebrow">Invocation history</p>
+          <h1>调用记录</h1>
+          <p>按请求检查问题、回答、引用、模型和各阶段耗时。</p>
+        </div>
+      </header>
+      <div className="split-view traces-view">
+        <div className="trace-list" aria-label="调用记录列表">
+          {traces.data?.data.map((trace) => (
+            <button
+              key={trace.trace_id}
+              className={
+                selected === trace.trace_id ? "trace-row selected" : "trace-row"
+              }
+              onClick={() => setSelected(trace.trace_id)}
+            >
+              <span className={`outcome ${trace.outcome}`} />
+              <span>
+                <strong>{trace.route ?? "local invocation"}</strong>
+                <code>{trace.trace_id.slice(0, 12)}</code>
+              </span>
+              <span>
+                <time>{new Date(trace.started_at).toLocaleString()}</time>
+                <code>{trace.duration_ms ?? "--"} ms</code>
+              </span>
+            </button>
+          ))}
+          {!traces.isLoading && !traces.data?.data.length ? (
+            <div className="empty-state compact">
+              <Activity />
+              <strong>还没有调用记录</strong>
+              <span>运行查询后，记录会出现在这里。</span>
+            </div>
+          ) : null}
+        </div>
+        <aside className="trace-detail">
+          {detail.data ? (
+            <>
+              <div className="trace-meta">
+                <div>
+                  <span>模型</span>
+                  <code>{detail.data.data.model}</code>
+                </div>
+                <div>
+                  <span>总耗时</span>
+                  <strong>{detail.data.data.duration_ms ?? "--"} ms</strong>
+                </div>
+              </div>
+              {detail.data.data.error_category ? (
+                <div className="notice error">
+                  {detail.data.data.error_category}
+                </div>
+              ) : null}
+              <section className="trace-section">
+                <h2>
+                  <Quote />
+                  用户问题
+                </h2>
+                <p>{detail.data.data.question ?? "未记录"}</p>
+              </section>
+              <section className="trace-section">
+                <h2>
+                  <Activity />
+                  模型回答
+                </h2>
+                <p>{detail.data.data.answer ?? "调用未产生回答"}</p>
+              </section>
+              <section className="trace-section">
+                <h2>
+                  <Clock />
+                  阶段耗时
+                </h2>
+                <div className="timing-list">
+                  {detail.data.data.stages.map((stage) => (
+                    <div key={stage.name}>
+                      <span>{stageNames[stage.name] ?? stage.name}</span>
+                      <strong>{stage.duration_ms} ms</strong>
+                    </div>
+                  ))}
+                </div>
+              </section>
+              <section className="trace-section">
+                <h2>引用内容</h2>
+                {detail.data.data.sources.map((source) => (
+                  <blockquote key={source.chunk_id}>
+                    <strong>{source.source_path}</strong>
+                    <p>{source.excerpt ?? "此历史记录没有保存摘录。"}</p>
+                  </blockquote>
+                ))}
+              </section>
+            </>
+          ) : (
+            <div className="empty-state compact">
+              <Activity />
+              <strong>选择一条调用</strong>
+              <span>查看安全投影后的完整执行详情。</span>
+            </div>
+          )}
+        </aside>
+      </div>
+    </section>
+  )
+}

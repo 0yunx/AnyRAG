@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+overrides:
+  optionator: 0.9.3
+minimumReleaseAgeExclude:
+  - lucide-react@1.25.0

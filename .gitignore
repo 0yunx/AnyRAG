@@ -10,3 +10,8 @@ data/logs/
 .ruff_cache/
 __pycache__/
 .mypy_cache/
+docs/draw/
+src/frontend/node_modules/
+src/frontend/dist/
+src/frontend/*.tsbuildinfo
+docs/frontend
