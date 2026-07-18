@@ -19,10 +19,11 @@ export function DocumentPage() {
   const upload = useMutation({ mutationFn: api.upload, onSuccess: refresh })
   const index = useMutation({ mutationFn: api.index, onSuccess: refresh })
   const remove = useMutation({
-    mutationFn: api.delete,
-    onSuccess: () => {
-      setSelected(null)
-      refresh()
+    mutationFn: (documentId: string) => api.delete(documentId),
+    onSuccess: (_, documentId) => {
+      setSelected((current) => (current === documentId ? null : current))
+      client.removeQueries({ queryKey: ["document", documentId], exact: true })
+      return refresh()
     },
   })
 
@@ -72,54 +73,63 @@ export function DocumentPage() {
               </tr>
             </thead>
             <tbody>
-              {documents.data?.data.map((document) => (
-                <tr
-                  key={document.document_id}
-                  className={
-                    selected === document.document_id ? "selected-row" : ""
-                  }
-                >
-                  <td>
-                    <button
-                      className="text-button document-name"
-                      onClick={() => setSelected(document.document_id)}
-                    >
-                      <FileText />
-                      {document.file_name}
-                    </button>
-                  </td>
-                  <td>
-                    <span className={`status ${document.status}`}>
-                      {document.status}
-                    </span>
-                  </td>
-                  <td>{document.chunk_count}</td>
-                  <td>
-                    {document.updated_at
-                      ? new Date(document.updated_at).toLocaleString()
-                      : "尚未索引"}
-                  </td>
-                  <td className="row-actions">
-                    <button
-                      title="索引文档"
-                      onClick={() => index.mutate(document.document_id)}
-                    >
-                      <RefreshCw />
-                    </button>
-                    <button
-                      title="删除文档"
-                      className="danger-icon"
-                      onClick={() =>
-                        window.confirm(
-                          `删除 ${document.file_name}？此操作会同时清理索引。`,
-                        ) && remove.mutate(document.document_id)
-                      }
-                    >
-                      <Trash2 />
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {documents.data?.data.map((document) => {
+                const isDeleting =
+                  remove.isPending && remove.variables === document.document_id
+                return (
+                  <tr
+                    key={document.document_id}
+                    className={
+                      selected === document.document_id ? "selected-row" : ""
+                    }
+                  >
+                    <td>
+                      <button
+                        className="text-button document-name"
+                        onClick={() => setSelected(document.document_id)}
+                      >
+                        <FileText />
+                        {document.file_name}
+                      </button>
+                    </td>
+                    <td>
+                      <span className={`status ${document.status}`}>
+                        {document.status}
+                      </span>
+                    </td>
+                    <td>{document.chunk_count}</td>
+                    <td>
+                      {document.updated_at
+                        ? new Date(document.updated_at).toLocaleString()
+                        : "尚未索引"}
+                    </td>
+                    <td className="row-actions">
+                      <button
+                        type="button"
+                        title="索引文档"
+                        onClick={() => index.mutate(document.document_id)}
+                      >
+                        <RefreshCw aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`删除 ${document.file_name}`}
+                        aria-busy={isDeleting}
+                        className="danger-action"
+                        disabled={isDeleting}
+                        onClick={() =>
+                          window.confirm(
+                            `删除 ${document.file_name}？此操作会同时清理索引。`,
+                          ) && remove.mutate(document.document_id)
+                        }
+                      >
+                        <Trash2 aria-hidden="true" />
+                        <span>{isDeleting ? "删除中" : "删除"}</span>
+                      </button>
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
           {!documents.isLoading && !documents.data?.data.length ? (

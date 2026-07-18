@@ -41,7 +41,7 @@ class ToolCallingRuntime:
 
 class FakeDocumentLibrary(DocumentLibrary):
     def __init__(self) -> None:
-        pass
+        self.deleted: list[str] = []
 
     def list(self) -> list[DocumentSummary]:
         return [
@@ -55,6 +55,9 @@ class FakeDocumentLibrary(DocumentLibrary):
                 error_code=None,
             )
         ]
+
+    def delete(self, document_id: str) -> None:
+        self.deleted.append(document_id)
 
 
 def _answer() -> RagAnswer:
@@ -139,3 +142,13 @@ def test_document_collection_api_remains_available() -> None:
 
     assert response.status_code == 200
     assert response.json()[0]["file_name"] == "guide.md"
+
+
+def test_document_delete_returns_no_content_and_delegates_once() -> None:
+    documents = FakeDocumentLibrary()
+
+    response = _client(_answer(), documents=documents).delete("/api/documents/doc-1")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    assert documents.deleted == ["doc-1"]
