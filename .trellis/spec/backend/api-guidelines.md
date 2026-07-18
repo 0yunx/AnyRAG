@@ -221,7 +221,7 @@ Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at m
 
 ### 6. Tests Required
 
-Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, standard error envelopes, and the API-only boundary. The boundary test must assert that `/`, a frontend route, and an asset path return 404 JSON while `GET /api/documents` still reaches its handler.
+Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, standard error envelopes, and the API-only boundary. A successful delete test must assert HTTP 204 with an empty body and exactly one workflow delegation for the requested document ID; workflow coverage must prove one explicit Markdown file plus its vector and SQLite records are removed. The boundary test must assert that `/`, a frontend route, and an asset path return 404 JSON while `GET /api/documents` still reaches its handler.
 
 ### 7. Wrong vs Correct
 
