@@ -6,12 +6,12 @@ Local RAG development service with a React inspection console.
 
 ```powershell
 uv sync --frozen
-uv run alembic upgrade head
 $env:PYTHONPATH = "src"
+uv run alembic upgrade head
 uv run uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-The production frontend build is served by FastAPI when `src/frontend/dist` exists.
+Open `http://127.0.0.1:8000/docs` for the API documentation. The backend is API-only and does not serve the frontend build.
 
 ## Frontend development
 
@@ -21,7 +21,7 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend. This console can upload and delete Markdown documents and display sensitive local invocation content; do not expose it to a network.
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend on port 8000. This console can upload and delete Markdown documents and display sensitive local invocation content; do not expose it to a network.
 
 ## Checks
 

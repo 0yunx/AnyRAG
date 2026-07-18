@@ -15,6 +15,7 @@ from backend.core.contracts import (
     RerankerServiceError,
 )
 from backend.logging import InvocationContext
+from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 
 
 @dataclass
@@ -38,15 +39,42 @@ class ToolCallingRuntime:
         await rag_tool(question)
 
 
+class FakeDocumentLibrary(DocumentLibrary):
+    def __init__(self) -> None:
+        pass
+
+    def list(self) -> list[DocumentSummary]:
+        return [
+            DocumentSummary(
+                document_id="doc-1",
+                file_name="guide.md",
+                status="indexed",
+                chunk_count=2,
+                updated_at=None,
+                content_hash="hash",
+                error_code=None,
+            )
+        ]
+
+
 def _answer() -> RagAnswer:
     return RagAnswer("answered", "Grounded answer", [RagSource("doc", "chunk", "guide.md", 0.7, "excerpt")])
 
 
-def _client(answer: RagAnswer | Exception) -> TestClient:
+def _client(
+    answer: RagAnswer | Exception, *, documents: DocumentLibrary | None = None
+) -> TestClient:
     rag = FakeAnswerWorkflow(answer)
     agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
     return TestClient(
-        create_app(AppServices(answer_rag=rag, chat_agent=agent, rerank_candidate_top_k=20))
+        create_app(
+            AppServices(
+                answer_rag=rag,
+                chat_agent=agent,
+                rerank_candidate_top_k=20,
+                documents=documents,
+            )
+        )
     )
 
 
@@ -93,3 +121,21 @@ def test_routes_map_distinct_reranker_failures_without_exposing_details() -> Non
     assert service.status_code == 503
     assert service.json()["error"]["code"] == "reranker_service_unavailable"
     assert "private" not in service.text
+
+
+def test_backend_does_not_serve_frontend_routes_or_assets() -> None:
+    client = _client(_answer())
+
+    for path in ("/", "/documents", "/assets/index.js", "/unknown"):
+        response = client.get(path)
+
+        assert response.status_code == 404
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json() == {"detail": "Not Found"}
+
+
+def test_document_collection_api_remains_available() -> None:
+    response = _client(_answer(), documents=FakeDocumentLibrary()).get("/api/documents")
+
+    assert response.status_code == 200
+    assert response.json()[0]["file_name"] == "guide.md"

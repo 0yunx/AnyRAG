@@ -4,7 +4,6 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import Annotated, AsyncIterator, Literal, cast
 from urllib.parse import unquote
 from uuid import uuid4
@@ -12,8 +11,6 @@ from uuid import uuid4
 from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
@@ -316,16 +313,5 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         if detail is None:
             return _error("trace_not_found", "The requested trace does not exist.", 404)
         return detail
-
-    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    assets = frontend_dist / "assets"
-    if (frontend_dist / "index.html").is_file() and assets.is_dir():
-        app.mount("/assets", StaticFiles(directory=assets), name="frontend-assets")
-
-        @app.get("/{full_path:path}", include_in_schema=False, response_model=None)
-        async def frontend_fallback(full_path: str) -> Response:
-            if full_path.startswith("api/"):
-                return _error("not_found", "The requested API route does not exist.", 404)
-            return FileResponse(frontend_dist / "index.html")
 
     return app
