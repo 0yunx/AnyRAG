@@ -303,3 +303,37 @@ Removed FastAPI frontend static hosting and SPA fallback, added API-only route r
 ### Next Steps
 
 - None - task complete
+
+
+## Session 10: Make document deletion explicit
+
+**Date**: 2026-07-18
+**Task**: Make document deletion explicit
+**Branch**: `master`
+
+### Summary
+
+Made Markdown deletion discoverable with row-scoped pending state and responsive action layout, added frontend interaction tests plus backend route/workflow deletion coverage, and synchronized project specs.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `84364ed` | (see git log) |
+| `2229fdc` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

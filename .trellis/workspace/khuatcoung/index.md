@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 9
+- **Total Sessions**: 10
 - **Last Active**: 2026-07-18
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~305 | Active |
+| `journal-1.md` | ~339 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 10 | 2026-07-18 | Make document deletion explicit | `84364ed`, `2229fdc` | `master` |
 | 9 | 2026-07-18 | Separate backend and frontend hosting | `315e0f8`, `b5d1e5e` | `master` |
 | 8 | 2026-07-17 | Build local RAG debug console | `68c171f`, `a75e080`, `03b2e17` | `master` |
 | 7 | 2026-07-16 | Add local RAG invocation tracing | `0b72e13` | `master` |
