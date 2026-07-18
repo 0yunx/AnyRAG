@@ -201,7 +201,7 @@ Use for the single-user local React console that manages Markdown sources and re
 
 ### 3. Contracts
 
-Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at most 2 MiB. Document DTOs expose relative names, safe state, counts, hashes, timestamps, and chunks. Trace DTOs expose question, answer, source excerpts, model, safe error category, and measured stage durations. The console is local-only and static assets are served only when `src/frontend/dist` exists.
+Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at most 2 MiB. Document DTOs expose relative names, safe state, counts, hashes, timestamps, and chunks. Trace DTOs expose question, answer, source excerpts, model, safe error category, and measured stage durations. The console is local-only. FastAPI is API-only: it never mounts `src/frontend/dist`, serves browser assets, or returns the SPA for an unmatched path. Vite serves the development frontend on port 5173 and proxies `/api` to FastAPI on port 8000.
 
 ### 4. Validation & Error Matrix
 
@@ -209,25 +209,30 @@ Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at m
 | --- | --- |
 | unsafe/non-Markdown/invalid UTF-8/oversized upload | 422 / `invalid_document` |
 | missing document or trace | 404 / stable not-found code |
+| unmatched backend path, including frontend routes/assets | 404 / FastAPI JSON `Not Found` |
 | duplicate file or busy document | 409 / `document_conflict` |
 | SQLite or Chroma failure | 503 / `document_service_unavailable` |
 
 ### 5. Good / Base / Bad Cases
 
 - Good: route validates HTTP values and invokes an injected document/trace service.
-- Base: empty document/trace lists return `[]`; absent frontend build does not prevent API startup.
-- Bad: route opens paths, parses raw log files, calls Chroma, or accepts a directory/list delete.
+- Base: empty document/trace lists return `[]`; `/`, `/documents`, and `/assets/*` return JSON 404 responses.
+- Bad: route opens paths, parses raw log files, calls Chroma, accepts a directory/list delete, or adds a catch-all route that returns frontend HTML.
 
 ### 6. Tests Required
 
-Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, static SPA fallback, and standard error envelopes.
+Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, standard error envelopes, and the API-only boundary. The boundary test must assert that `/`, a frontend route, and an asset path return 404 JSON while `GET /api/documents` still reaches its handler.
 
 ### 7. Wrong vs Correct
 
 ```python
-# Wrong: request-controlled filesystem access in a route.
-Path(request.file_name).unlink()
+# Wrong: backend catch-all turns misspelled API URLs into successful HTML responses.
+@app.get("/{full_path:path}")
+async def frontend_fallback(full_path: str) -> Response:
+    return FileResponse(frontend_dist / "index.html")
 
-# Correct: the route calls a service with a validated stable identifier.
-services.documents.delete(document_id)
+# Correct: register only explicit API routes and let FastAPI return JSON 404.
+@app.get("/api/documents")
+def list_documents(...) -> list[DocumentSummaryResponse]:
+    ...
 ```

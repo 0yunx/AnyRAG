@@ -12,4 +12,4 @@ src/frontend/src/
 └── test/      shared test setup and declarations
 ```
 
-Use feature-local components until a UI element has real cross-feature reuse. Build output is `src/frontend/dist`; FastAPI may serve it, but source ownership remains in the frontend package.
+Use feature-local components until a UI element has real cross-feature reuse. Vite serves the development frontend on port 5173 and proxies `/api` to FastAPI on port 8000. Build output is `src/frontend/dist`; deploy it through a frontend/static host when needed. FastAPI remains API-only and never serves this directory.
