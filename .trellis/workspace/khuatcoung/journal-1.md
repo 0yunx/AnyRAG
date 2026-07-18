@@ -269,3 +269,37 @@ Added local document and trace APIs, a React/Tailwind debug console, responsive 
 ### Next Steps
 
 - None - task complete
+
+
+## Session 9: Separate backend and frontend hosting
+
+**Date**: 2026-07-18
+**Task**: Separate backend and frontend hosting
+**Branch**: `master`
+
+### Summary
+
+Removed FastAPI frontend static hosting and SPA fallback, added API-only route regression coverage, corrected startup documentation, and synchronized backend/frontend specs.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `315e0f8` | (see git log) |
+| `b5d1e5e` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

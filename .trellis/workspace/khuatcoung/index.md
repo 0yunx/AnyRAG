@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 8
-- **Last Active**: 2026-07-17
+- **Total Sessions**: 9
+- **Last Active**: 2026-07-18
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~271 | Active |
+| `journal-1.md` | ~305 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 9 | 2026-07-18 | Separate backend and frontend hosting | `315e0f8`, `b5d1e5e` | `master` |
 | 8 | 2026-07-17 | Build local RAG debug console | `68c171f`, `a75e080`, `03b2e17` | `master` |
 | 7 | 2026-07-16 | Add local RAG invocation tracing | `0b72e13` | `master` |
 | 6 | 2026-07-16 | Add LangChain agent prompt template | `fc1f388` | `master` |
