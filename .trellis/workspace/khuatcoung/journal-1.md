@@ -404,3 +404,36 @@ Completed and verified workspace-scoped async persistence, generation GC recover
 ### Next Steps
 
 - None - task complete
+
+
+## Session 13: Health admin and resumable reindex
+
+**Date**: 2026-07-19
+**Task**: Health admin and resumable reindex
+**Branch**: `master`
+
+### Summary
+
+Added complete dependency readiness, authorized recovery/GC/rebuild/reindex APIs, portable SQL-fenced resumable reindex workers, and the operations console with offline and responsive verification.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `03005d6` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
