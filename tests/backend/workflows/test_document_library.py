@@ -33,6 +33,34 @@ class FakeVectorStore:
         self.deleted.append(document_id)
 
 
+def test_document_ids_are_stable_and_workspace_scoped() -> None:
+    default_id = DocumentLibrary._document_id("guide.md")
+
+    assert default_id == DocumentLibrary._document_id("guide.md", "default")
+    assert DocumentLibrary._document_id("guide.md", "tenant") != default_id
+    assert DocumentLibrary._document_id("guide.md", "tenant") == DocumentLibrary._document_id(
+        "guide.md", "tenant"
+    )
+
+
+def test_non_default_workspace_uses_an_isolated_source_directory(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    library = DocumentLibrary(
+        repository=cast(DocumentRepository, FakeRepository()),
+        vector_store=cast(ChromaDocumentStore, FakeVectorStore()),
+        identity=CollectionIdentity(),
+        index=cast(VectorStoreIndex, object()),
+        workspace_id="tenant",
+    )
+
+    library.upload(file_name="guide.md", content=b"# Tenant")
+
+    assert not (tmp_path / "guide.md").exists()
+    assert (library._document_root() / "guide.md").read_text(encoding="utf-8") == "# Tenant"
+
+
 def test_delete_removes_vector_metadata_and_one_markdown_file(
     tmp_path: Path, monkeypatch,
 ) -> None:

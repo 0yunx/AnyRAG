@@ -49,3 +49,32 @@ def test_repository_lists_and_deletes_one_document(repository: DocumentRepositor
     assert [record.source_path for record in repository.list_documents()] == ["guide.md"]
     repository.delete_document("doc")
     assert repository.list_documents() == []
+
+
+def test_repository_scopes_source_identity_and_delete_by_workspace(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'workspace.sqlite3'}"
+    config = Config("alembic.ini")
+    config.set_main_option("sqlalchemy.url", database_url)
+    command.upgrade(config, "head")
+    default = DocumentRepository(database_url, workspace_id="default")
+    tenant = DocumentRepository(database_url, workspace_id="tenant")
+
+    default_attempt, _ = default.begin_attempt(
+        document_id="shared-doc",
+        source_path="guide.md",
+        content_hash="default-hash",
+        identity=CollectionIdentity(),
+    )
+    default.mark_indexed(attempt_id=default_attempt, chunk_count=1)
+    tenant_attempt, _ = tenant.begin_attempt(
+        document_id="shared-doc",
+        source_path="guide.md",
+        content_hash="tenant-hash",
+        identity=CollectionIdentity(),
+    )
+    tenant.mark_indexed(attempt_id=tenant_attempt, chunk_count=2)
+
+    assert [record.document_id for record in default.list_documents()] == ["shared-doc"]
+    assert [record.document_id for record in tenant.list_documents()] == ["shared-doc"]
+    default.delete_document("shared-doc")
+    assert [record.document_id for record in tenant.list_documents()] == ["shared-doc"]

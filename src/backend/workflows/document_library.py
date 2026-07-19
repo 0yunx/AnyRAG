@@ -2,16 +2,19 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from typing import List
 
 from llama_index.core import VectorStoreIndex
 
 from backend.chunkers.markdown_chunker import chunk_markdown
 from backend.core.contracts import MarkdownChunk
+from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders import markdown_source
 from backend.loaders.markdown_source import MAX_MARKDOWN_BYTES, MarkdownDocument
+from backend.persistence.graph_repository import AsyncDocumentRecord, AsyncGraphRepository
 from backend.persistence.repository import DocumentRecord, DocumentRepository
 from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
 from backend.workflows.document_indexing import IndexDocumentResult, index_document
@@ -52,21 +55,38 @@ class DocumentLibrary:
         self, *, repository: DocumentRepository, vector_store: ChromaDocumentStore,
         identity: CollectionIdentity, index: VectorStoreIndex,
         graph_indexer: GraphIndexer | None = None,
+        async_repository: AsyncGraphRepository | None = None,
+        workspace_id: str = DEFAULT_WORKSPACE_ID,
     ) -> None:
         self._repository = repository
         self._vector_store = vector_store
         self._identity = identity
         self._index = index
         self._graph_indexer = graph_indexer
+        self._async_repository = async_repository
+        self._workspace_id = workspace_id
 
     @staticmethod
-    def _document_id(file_name: str) -> str:
-        return sha256(file_name.encode("utf-8")).hexdigest()
+    def _document_id(
+        file_name: str, workspace_id: str = DEFAULT_WORKSPACE_ID
+    ) -> str:
+        seed = file_name if workspace_id == DEFAULT_WORKSPACE_ID else f"{workspace_id}\0{file_name}"
+        return sha256(seed.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _summary(file_name: str, record: DocumentRecord | None) -> DocumentSummary:
+    def _summary(
+        self,
+        file_name: str,
+        record: DocumentRecord | AsyncDocumentRecord | None,
+    ) -> DocumentSummary:
         return DocumentSummary(
-            document_id=DocumentLibrary._document_id(file_name),
+            document_id=(
+                record.document_id
+                if record is not None
+                else self._document_id(
+                    file_name,
+                    getattr(self, "_workspace_id", DEFAULT_WORKSPACE_ID),
+                )
+            ),
             file_name=file_name,
             status=record.status if record else "not_indexed",
             chunk_count=record.chunk_count if record else 0,
@@ -75,12 +95,43 @@ class DocumentLibrary:
             error_code=record.error_code if record else None,
         )
 
-    def list(self) -> list[DocumentSummary]:
+    def _document_root(self) -> Path:
         root = markdown_source.MVP_DOCUMENT_DIRECTORY
+        if self._workspace_id == DEFAULT_WORKSPACE_ID:
+            return root
+        return root / sha256(self._workspace_id.encode("utf-8")).hexdigest()[:16]
+
+    def list(self) -> List[DocumentSummary]:
+        root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
         records = {record.source_path: record for record in self._repository.list_documents()}
         names = sorted(path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md")
+        if self._workspace_id != DEFAULT_WORKSPACE_ID:
+            names = [name for name in names if name in records]
         return [self._summary(name, records.get(name)) for name in names]
+
+    async def list_async(self) -> List[DocumentSummary]:
+        async_repository = getattr(self, "_async_repository", None)
+        if async_repository is None:
+            return await asyncio.to_thread(self.list)
+        root = self._document_root()
+        root.mkdir(parents=True, exist_ok=True)
+        records = {
+            record.source_path: record
+            for record in await async_repository.list_documents()
+        }
+        names = sorted(
+            path.name
+            for path in root.iterdir()
+            if path.is_file() and path.suffix.lower() == ".md"
+        )
+        return [
+            self._summary(
+                name,
+                records.get(name),
+            )
+            for name in names
+        ]
 
     def upload(self, *, file_name: str, content: bytes) -> DocumentSummary:
         markdown_source.validate_markdown_name(file_name)
@@ -90,7 +141,7 @@ class DocumentLibrary:
             text = content.decode("utf-8")
         except UnicodeDecodeError as error:
             raise markdown_source.DocumentEncodingError("The document must be valid UTF-8.") from error
-        root = markdown_source.MVP_DOCUMENT_DIRECTORY
+        root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
         target = root / file_name
         if target.exists():
@@ -108,7 +159,9 @@ class DocumentLibrary:
 
     def detail(self, document_id: str) -> DocumentDetail:
         file_name = self._file_name(document_id)
-        document = markdown_source.read_markdown_document(file_name=file_name)
+        document = markdown_source.read_markdown_document(
+            file_name=file_name, root=self._document_root()
+        )
         chunks = tuple(
             {"chunk_id": chunk.chunk_id, "chunk_index": chunk.chunk_index, "text": chunk.text}
             for chunk in chunk_markdown(document=document)
@@ -119,7 +172,9 @@ class DocumentLibrary:
 
     def index_document(self, document_id: str) -> IndexDocumentResult:
         file_name = self._file_name(document_id)
-        document = markdown_source.read_markdown_document(file_name=file_name)
+        document = markdown_source.read_markdown_document(
+            file_name=file_name, root=self._document_root()
+        )
         return index_document(
             document=document, chunks=chunk_markdown(document=document), identity=self._identity,
             repository=self._repository, vector_store=self._vector_store, index=self._index,
@@ -132,17 +187,44 @@ class DocumentLibrary:
         graph_indexer = getattr(self, "_graph_indexer", None)
         if graph_indexer is None:
             return await asyncio.to_thread(self.index_document, document_id)
-        file_name = self._file_name(document_id)
-        document = markdown_source.read_markdown_document(file_name=file_name)
+        file_name = await self._file_name_async(document_id)
+        document = markdown_source.read_markdown_document(
+            file_name=file_name, root=self._document_root()
+        )
+        document = replace(document, document_id=document_id)
         chunks = chunk_markdown(document=document)
         return await graph_indexer(document, chunks, False)
 
     def delete(self, document_id: str) -> None:
         file_name = self._file_name(document_id)
-        path: Path = markdown_source.resolve_markdown_path(file_name=file_name)
+        path: Path = markdown_source.resolve_markdown_path(
+            file_name=file_name, root=self._document_root()
+        )
         self._vector_store.delete_document(document_id=document_id)
         self._repository.delete_document(document_id)
         path.unlink()
+
+    async def detail_async(self, document_id: str) -> DocumentDetail:
+        async_repository = getattr(self, "_async_repository", None)
+        if async_repository is None:
+            return await asyncio.to_thread(self.detail, document_id)
+        file_name = await self._file_name_async(document_id)
+        document = markdown_source.read_markdown_document(
+            file_name=file_name, root=self._document_root()
+        )
+        document = replace(document, document_id=document_id)
+        chunks = tuple(
+            {"chunk_id": chunk.chunk_id, "chunk_index": chunk.chunk_index, "text": chunk.text}
+            for chunk in chunk_markdown(document=document)
+        )
+        record = await async_repository.get_document_record(document_id)
+        return DocumentDetail(self._summary(file_name, record), chunks)
+
+    async def _file_name_async(self, document_id: str) -> str:
+        for summary in await self.list_async():
+            if summary.document_id == document_id:
+                return summary.file_name
+        raise markdown_source.DocumentNotFoundError("The requested document does not exist.")
 
     async def delete_async(self, document_id: str) -> None:
         """Publish a tombstone before removing the one explicit source file."""
@@ -150,8 +232,13 @@ class DocumentLibrary:
         if graph_indexer is None:
             await asyncio.to_thread(self.delete, document_id)
             return
-        file_name = self._file_name(document_id)
-        document = markdown_source.read_markdown_document(file_name=file_name)
+        file_name = await self._file_name_async(document_id)
+        document = markdown_source.read_markdown_document(
+            file_name=file_name, root=self._document_root()
+        )
+        document = replace(document, document_id=document_id)
         await graph_indexer(document, (), True)
-        path: Path = markdown_source.resolve_markdown_path(file_name=file_name)
+        path: Path = markdown_source.resolve_markdown_path(
+            file_name=file_name, root=self._document_root()
+        )
         path.unlink()

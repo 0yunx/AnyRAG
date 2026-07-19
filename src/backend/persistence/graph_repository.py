@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from sqlalchemy import delete, or_, select, update
@@ -28,6 +28,7 @@ from backend.persistence.models import (
     EntityRecord,
     EntityRevision,
     ExtractionCache as ExtractionCacheRecord,
+    GcLease,
     GcJob,
     RelationChunkEvidence,
     RelationRecord,
@@ -54,6 +55,10 @@ class DocumentLeaseConflictError(GraphMetadataStoreError):
     """Raised when another live worker owns a document lease."""
 
 
+class GcLeaseConflictError(GraphMetadataStoreError):
+    """Raised when another live worker owns the workspace GC lease."""
+
+
 class StaleFencingTokenError(GraphMetadataStoreError):
     """Raised when a stale worker attempts a generation state mutation."""
 
@@ -68,6 +73,24 @@ class LeaseGrant:
     owner_id: str
     fencing_token: int
     expires_at: datetime
+
+
+@dataclass(frozen=True)
+class GcLeaseGrant:
+    lease_name: str
+    owner_id: str
+    fencing_token: int
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class GcJobClaim:
+    job_id: str
+    workspace_id: str
+    vector_kind: VectorKind
+    logical_id: str
+    physical_id: str
+    retry_count: int
 
 
 @dataclass(frozen=True)
@@ -94,6 +117,21 @@ class ActiveDocumentState:
     chunking_policy_version: str | None
     collection_identity: str | None
     status: str | None
+
+
+@dataclass(frozen=True)
+class AsyncDocumentRecord:
+    document_id: str
+    source_path: str
+    content_hash: str | None
+    chunking_policy_version: str | None
+    collection_name: str | None
+    embedding_model: str | None
+    embedding_dimension: int | None
+    chunk_count: int
+    status: str
+    error_code: str | None
+    updated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -199,7 +237,12 @@ class AsyncGraphRepository:
     async def current_document_state(self, document_id: str) -> ActiveDocumentState:
         try:
             async with self._sessions() as session:
-                row = await session.get(DocumentState, document_id)
+                row = await session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
                 if row is None or row.workspace_id != self.workspace_id:
                     return ActiveDocumentState(None, None, None, None)
                 return ActiveDocumentState(
@@ -210,6 +253,49 @@ class AsyncGraphRepository:
                 )
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read document state.") from error
+
+    async def list_documents(self) -> tuple[AsyncDocumentRecord, ...]:
+        try:
+            async with self._sessions() as session:
+                rows = (
+                    await session.execute(
+                        select(DocumentState)
+                        .where(DocumentState.workspace_id == self.workspace_id)
+                        .order_by(DocumentState.updated_at.desc())
+                    )
+                ).scalars().all()
+                return tuple(self._document_record(row) for row in rows)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not list document state.") from error
+
+    async def get_document_record(self, document_id: str) -> AsyncDocumentRecord | None:
+        try:
+            async with self._sessions() as session:
+                row = await session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
+                return self._document_record(row) if row is not None else None
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read document metadata.") from error
+
+    @staticmethod
+    def _document_record(row: DocumentState) -> AsyncDocumentRecord:
+        return AsyncDocumentRecord(
+            row.document_id,
+            row.source_path,
+            row.current_content_hash,
+            row.chunking_policy_version,
+            row.collection_name,
+            row.embedding_model,
+            row.embedding_dimension,
+            row.chunk_count,
+            row.status,
+            row.last_error_code,
+            row.updated_at,
+        )
 
     async def read_extraction_cache(self, cache_key: str) -> str | None:
         try:
@@ -335,7 +421,12 @@ class AsyncGraphRepository:
         try:
             async with self._sessions.begin() as session:
                 await self._assert_lease(session, grant, now)
-                document = await session.get(DocumentState, grant.document_id)
+                document = await session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == grant.document_id,
+                    )
+                )
                 if document is None:
                     document = DocumentState(
                         document_id=grant.document_id,
@@ -672,8 +763,13 @@ class AsyncGraphRepository:
                     raise GenerationStateConflictError(
                         "Only VECTOR_WRITTEN generations may be published."
                     )
-                document = await session.get(DocumentState, generation.document_id)
-                if document is None or document.workspace_id != self.workspace_id:
+                document = await session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == generation.document_id,
+                    )
+                )
+                if document is None:
                     raise GraphMetadataStoreError("The generation document is unavailable.")
                 for pointer in pointers:
                     await self._publish_pointer(
@@ -738,7 +834,12 @@ class AsyncGraphRepository:
                 )
                 if _rowcount(result) != 1:
                     raise StaleFencingTokenError("The stale generation cannot be failed.")
-                document = await session.get(DocumentState, generation.document_id)
+                document = await session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == generation.document_id,
+                    )
+                )
                 if (
                     document is not None
                     and document.workspace_id == self.workspace_id
@@ -783,7 +884,12 @@ class AsyncGraphRepository:
                     row.state = "FAILED"
                     row.error_code = "abandoned_generation"
                     row.updated_at = now
-                    document = await session.get(DocumentState, row.document_id)
+                    document = await session.scalar(
+                        select(DocumentState).where(
+                            DocumentState.workspace_id == self.workspace_id,
+                            DocumentState.document_id == row.document_id,
+                        )
+                    )
                     if (
                         document is not None
                         and document.workspace_id == self.workspace_id
@@ -795,6 +901,233 @@ class AsyncGraphRepository:
                 return len(rows)
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not recover abandoned generations.") from error
+
+    async def acquire_gc_lease(
+        self,
+        *,
+        owner_id: str,
+        ttl: timedelta = timedelta(minutes=2),
+    ) -> GcLeaseGrant:
+        if not owner_id or ttl <= timedelta(0):
+            raise ValueError("GC lease owner and TTL must be valid.")
+        now = datetime.now(timezone.utc)
+        expires_at = now + ttl
+        lease_name = f"graph-gc:{self.workspace_id}"
+        try:
+            async with self._sessions.begin() as session:
+                row = await session.scalar(
+                    select(GcLease)
+                    .where(
+                        GcLease.lease_name == lease_name,
+                        GcLease.workspace_id == self.workspace_id,
+                    )
+                    .with_for_update()
+                )
+                if row is not None and _utc(row.expires_at) > now and row.owner_id != owner_id:
+                    raise GcLeaseConflictError("The workspace GC lease is owned by another worker.")
+                fencing_token = 1 if row is None else row.fencing_token + 1
+                if row is None:
+                    session.add(
+                        GcLease(
+                            lease_name=lease_name,
+                            workspace_id=self.workspace_id,
+                            owner_id=owner_id,
+                            fencing_token=fencing_token,
+                            expires_at=expires_at,
+                            renewed_at=now,
+                        )
+                    )
+                else:
+                    row.owner_id = owner_id
+                    row.fencing_token = fencing_token
+                    row.expires_at = expires_at
+                    row.renewed_at = now
+            return GcLeaseGrant(lease_name, owner_id, fencing_token, expires_at)
+        except GcLeaseConflictError:
+            raise
+        except IntegrityError as error:
+            raise GcLeaseConflictError("The workspace GC lease changed concurrently.") from error
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not acquire the GC lease.") from error
+
+    async def release_gc_lease(self, grant: GcLeaseGrant) -> bool:
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    delete(GcLease).where(
+                        GcLease.lease_name == grant.lease_name,
+                        GcLease.workspace_id == self.workspace_id,
+                        GcLease.owner_id == grant.owner_id,
+                        GcLease.fencing_token == grant.fencing_token,
+                    )
+                )
+                return bool(_rowcount(result))
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not release the GC lease.") from error
+
+    async def claim_gc_jobs(
+        self,
+        *,
+        grant: GcLeaseGrant,
+        limit: int = 25,
+        retention_versions: int = 2,
+    ) -> tuple[GcJobClaim, ...]:
+        if limit < 1 or retention_versions < 2:
+            raise ValueError("GC limits must be positive and retain at least two versions.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_gc_lease(session, grant, now)
+                await session.execute(
+                    update(GcJob)
+                    .where(
+                        GcJob.workspace_id == self.workspace_id,
+                        GcJob.state == "GC_RUNNING",
+                        GcJob.updated_at <= now - timedelta(minutes=2),
+                    )
+                    .values(state="GC_PENDING", next_retry_at=None, updated_at=now)
+                )
+                candidates = (
+                    await session.execute(
+                        select(GcJob)
+                        .where(
+                            GcJob.workspace_id == self.workspace_id,
+                            GcJob.state.in_(("GC_PENDING", "GC_FAILED")),
+                        )
+                        .order_by(GcJob.created_at.desc())
+                    )
+                ).scalars().all()
+                grouped: dict[tuple[str, str], list[GcJob]] = {}
+                for job in candidates:
+                    grouped.setdefault((job.vector_kind, job.logical_id), []).append(job)
+                active_pointers: dict[tuple[str, str], VectorPointer | None] = {}
+                for key in grouped:
+                    active_pointers[key] = await session.scalar(
+                        select(VectorPointer).where(
+                            VectorPointer.workspace_id == self.workspace_id,
+                            VectorPointer.vector_kind == key[0],
+                            VectorPointer.logical_id == key[1],
+                        )
+                    )
+                for key, jobs in grouped.items():
+                    keep_old = retention_versions - (1 if active_pointers[key] else 0)
+                    for index, job in enumerate(jobs):
+                        job.rollback_protected = index < keep_old
+                claims: list[GcJobClaim] = []
+                for job in sorted(candidates, key=lambda item: item.created_at):
+                    if (
+                        len(claims) >= limit
+                        or job.rollback_protected
+                        or _utc(job.eligible_at) > now
+                        or (
+                            job.next_retry_at is not None
+                            and _utc(job.next_retry_at) > now
+                        )
+                    ):
+                        continue
+                    pointer = active_pointers[(job.vector_kind, job.logical_id)]
+                    if pointer is not None and pointer.physical_id == job.physical_id:
+                        job.state = "GC_SKIPPED"
+                        job.updated_at = now
+                        continue
+                    job.state = "GC_RUNNING"
+                    job.updated_at = now
+                    claims.append(
+                        GcJobClaim(
+                            job.job_id,
+                            job.workspace_id,
+                            cast(VectorKind, job.vector_kind),
+                            job.logical_id,
+                            job.physical_id,
+                            job.retry_count,
+                        )
+                    )
+                return tuple(claims)
+        except (GcLeaseConflictError, StaleFencingTokenError):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not claim GC jobs.") from error
+
+    async def gc_job_ready_for_delete(
+        self, *, grant: GcLeaseGrant, job_id: str
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_gc_lease(session, grant, now)
+                job = await session.scalar(
+                    select(GcJob)
+                    .where(
+                        GcJob.workspace_id == self.workspace_id,
+                        GcJob.job_id == job_id,
+                        GcJob.state == "GC_RUNNING",
+                    )
+                    .with_for_update()
+                )
+                if job is None or job.rollback_protected:
+                    return False
+                pointer = await session.scalar(
+                    select(VectorPointer).where(
+                        VectorPointer.workspace_id == self.workspace_id,
+                        VectorPointer.vector_kind == job.vector_kind,
+                        VectorPointer.logical_id == job.logical_id,
+                    )
+                )
+                return pointer is None or pointer.physical_id != job.physical_id
+        except (GcLeaseConflictError, StaleFencingTokenError):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not recheck the GC job.") from error
+
+    async def mark_gc_job_succeeded(
+        self, *, grant: GcLeaseGrant, job_id: str
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_gc_lease(session, grant, now)
+                result = await session.execute(
+                    update(GcJob)
+                    .where(
+                        GcJob.workspace_id == self.workspace_id,
+                        GcJob.job_id == job_id,
+                        GcJob.state == "GC_RUNNING",
+                    )
+                    .values(state="GC_COMPLETE", error_code=None, next_retry_at=None, updated_at=now)
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError("The GC job is no longer owned by this worker.")
+        except (StaleFencingTokenError, GcLeaseConflictError):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not complete the GC job.") from error
+
+    async def mark_gc_job_failed(
+        self, *, grant: GcLeaseGrant, job_id: str, error_code: str
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_gc_lease(session, grant, now)
+                job = await session.scalar(
+                    select(GcJob).where(
+                        GcJob.workspace_id == self.workspace_id,
+                        GcJob.job_id == job_id,
+                        GcJob.state == "GC_RUNNING",
+                    )
+                )
+                if job is None:
+                    raise StaleFencingTokenError("The GC job is no longer owned by this worker.")
+                job.retry_count += 1
+                delay_seconds = min(3600, 2 ** min(job.retry_count, 10))
+                job.state = "GC_FAILED"
+                job.error_code = error_code[:128]
+                job.next_retry_at = now + timedelta(seconds=delay_seconds)
+                job.updated_at = now
+        except (StaleFencingTokenError, GcLeaseConflictError):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not record the GC failure.") from error
 
     async def get_active_chunks(self, chunk_ids: Sequence[str]) -> Sequence[AuthoritativeChunk]:
         if not chunk_ids:
@@ -1098,6 +1431,26 @@ class AsyncGraphRepository:
             or _utc(row.expires_at) <= now
         ):
             raise StaleFencingTokenError("The document lease is absent, stale, or expired.")
+        return row
+
+    async def _assert_gc_lease(
+        self, session: AsyncSession, grant: GcLeaseGrant, now: datetime
+    ) -> GcLease:
+        row = await session.scalar(
+            select(GcLease)
+            .where(
+                GcLease.lease_name == grant.lease_name,
+                GcLease.workspace_id == self.workspace_id,
+            )
+            .with_for_update()
+        )
+        if (
+            row is None
+            or row.owner_id != grant.owner_id
+            or row.fencing_token != grant.fencing_token
+            or _utc(row.expires_at) <= now
+        ):
+            raise StaleFencingTokenError("The GC lease is absent, stale, or expired.")
         return row
 
     async def _generation_for_update(

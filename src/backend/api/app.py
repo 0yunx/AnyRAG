@@ -44,6 +44,7 @@ from backend.retrievers.mixed_retriever import RetrievalRouteUnavailableError
 from backend.embeddings.openai_compatible import EmbeddingError
 from backend.workflows.extraction_runtime import GraphExtractionError
 from backend.workflows.graph_indexing import GraphIndexingError
+from backend.workflows.gc_runtime import GcRunResult
 from backend.vector_store.chroma_store import VectorStoreError
 from backend.vector_store.contracts import AsyncVectorStoreError
 from backend.workflows.document_library import (
@@ -70,6 +71,7 @@ class AppServices:
     health: HealthService | None = None
     admin_token: str | None = None
     recover_graph: Callable[[], Awaitable[int]] | None = None
+    collect_graph: Callable[[], Awaitable[GcRunResult]] | None = None
 
 
 class AskRagRequest(BaseModel):
@@ -251,6 +253,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     identity=dependencies.indexing.identity,
                     index=dependencies.indexing.index,
                     graph_indexer=dependencies.graph.index_document,
+                    async_repository=dependencies.graph.repository,
+                    workspace_id=dependencies.graph.repository.workspace_id,
                 ),
                 traces=TraceReader(dependencies.indexing.settings.invocation_log.directory),
                 health=HealthService(
@@ -263,6 +267,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 recover_graph=lambda: dependencies.graph.repository.recover_abandoned_generations(
                     limit=100
                 ),
+                collect_graph=dependencies.graph.gc_runner.run_once,
             )
             await graph_repository.recover_abandoned_generations(limit=100)
 
@@ -271,6 +276,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     await asyncio.sleep(60)
                     try:
                         await graph_repository.recover_abandoned_generations(limit=100)
+                        await dependencies.graph.gc_runner.run_once()
                     except Exception as error:
                         _logger.warning(
                             "graph recovery scan failed: cause=%s", type(error).__name__
@@ -412,6 +418,24 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         recovered = await services.recover_graph()
         return JSONResponse(status_code=200, content={"recovered": recovered})
 
+    @app.post("/admin/gc")
+    async def run_gc(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(
+            supplied=admin_token, configured=services.admin_token
+        ):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        if services.collect_graph is None:
+            return _error("admin_unavailable", "Graph GC is unavailable.", 503)
+        try:
+            result = await services.collect_graph()
+        except Exception as error:
+            _logger.warning("manual graph GC failed: cause=%s", type(error).__name__)
+            return _error("gc_unavailable", "Graph GC is unavailable.", 503)
+        return JSONResponse(status_code=200, content=asdict(result))
+
     @app.post("/api/rag/ask", response_model=RagResponse)
     @app.post("/rag/ask", response_model=RagResponse)
     async def ask_rag(
@@ -457,10 +481,13 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         )
 
     @app.get("/api/documents", response_model=list[DocumentSummaryResponse])
-    def list_documents(
+    async def list_documents(
         services: Annotated[AppServices, Depends(get_services)],
     ) -> list[dict[str, object]]:
-        return [asdict(item) for item in _required_service(services.documents).list()]
+        return [
+            asdict(item)
+            for item in await _required_service(services.documents).list_async()
+        ]
 
     @app.post("/api/documents", response_model=DocumentSummaryResponse, status_code=201)
     def upload_document(
@@ -475,10 +502,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         )
 
     @app.get("/api/documents/{document_id}", response_model=DocumentDetailResponse)
-    def document_detail(
+    async def document_detail(
         document_id: str, services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object]:
-        return asdict(_required_service(services.documents).detail(document_id))
+        return asdict(await _required_service(services.documents).detail_async(document_id))
 
     @app.post("/api/documents/{document_id}/index")
     async def index_document_route(

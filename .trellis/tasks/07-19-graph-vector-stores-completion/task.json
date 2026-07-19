@@ -1,0 +1,33 @@
+{
+  "id": "graph-vector-stores-completion",
+  "name": "graph-vector-stores-completion",
+  "title": "Complete graph vector store roadmap",
+  "description": "",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "khuatcoung",
+  "assignee": "khuatcoung",
+  "createdAt": "2026-07-19",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "07-19-async-persistence-workspace",
+    "07-19-generation-gc-recovery",
+    "07-19-llm-processing-reliability",
+    "07-19-secure-local-reranker",
+    "07-19-health-admin-reindex",
+    "07-19-recovery-live-verification"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

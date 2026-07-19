@@ -1,0 +1,2 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Verify GC lease, pointer checks, retention, and backoff state."}
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Verify offline failure tests and boundary ownership."}

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from backend.vector_store.async_chroma import AsyncChromaVectorStore
     from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
+    from backend.workflows.gc_runtime import GraphGcRunner
     from backend.workflows.document_library import GraphIndexer
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
@@ -153,6 +154,7 @@ class GraphDependencies:
     extractor: "RetryingCachedGraphExtractor"
     summarize: "OpenAICompatibleDescriptionSummarizer"
     index_document: "GraphIndexer"
+    gc_runner: "GraphGcRunner"
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -343,7 +345,10 @@ def build_indexing_dependencies() -> IndexingDependencies:
     return IndexingDependencies(
         settings=settings,
         identity=identity,
-        repository=DocumentRepository(settings.storage.sqlite_database_url),
+        repository=DocumentRepository(
+            settings.storage.sqlite_database_url,
+            workspace_id=settings.graph.workspace_id,
+        ),
         vector_store=vector_store,
         index=index,
     )
@@ -434,6 +439,16 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         identity=VectorCollectionIdentity(settings.graph.relation_collection, "relation"),
         **store_kwargs,  # type: ignore[arg-type]
     )
+    gc_runner = GraphGcRunner(
+        repository=repository,
+        stores={
+            "chunk": chunk_store,
+            "entity": entity_store,
+            "relation": relation_store,
+        },
+        owner_id=uuid4().hex,
+        retention_versions=settings.graph.gc_retention_versions,
+    )
     extraction = RetryingCachedGraphExtractor(
         client=OpenAICompatibleGraphExtractionModel(settings.llm),
         model=settings.llm.model,
@@ -522,4 +537,5 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         extractor=extraction,
         summarize=summarizer,
         index_document=graph_indexer,
+        gc_runner=gc_runner,
     )

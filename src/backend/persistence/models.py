@@ -7,7 +7,17 @@ same metadata can be upgraded to a future MySQL deployment.
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from backend.core.graph import DEFAULT_WORKSPACE_ID
@@ -21,11 +31,15 @@ class DocumentState(Base):
     """Current safe state for one stable source document."""
 
     __tablename__ = "documents"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "source_path", name="uq_document_workspace_source"),
+        Index("ix_documents_workspace", "workspace_id", "document_id"),
+    )
 
     document_id: Mapped[str] = mapped_column(String(255), primary_key=True)
-    source_path: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
+    source_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     workspace_id: Mapped[str] = mapped_column(
-        String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
+        String(128), primary_key=True, default=DEFAULT_WORKSPACE_ID
     )
     active_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     current_content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -43,12 +57,19 @@ class IngestionAttempt(Base):
     """Immutable audit record for one indexing attempt."""
 
     __tablename__ = "ingestion_attempts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["workspace_id", "document_id"],
+            ["documents.workspace_id", "documents.document_id"],
+            name="fk_attempt_workspace_document",
+        ),
+    )
 
     attempt_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(
         String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
     )
-    document_id: Mapped[str] = mapped_column(ForeignKey("documents.document_id"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
     requested_content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     chunking_policy_version: Mapped[str] = mapped_column(String(128), nullable=False)
     collection_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -71,11 +92,16 @@ class DocumentGeneration(Base):
     __table_args__ = (
         UniqueConstraint("workspace_id", "document_id", "generation_id", name="uq_generation_document"),
         Index("ix_generation_state", "workspace_id", "state"),
+        ForeignKeyConstraint(
+            ["workspace_id", "document_id"],
+            ["documents.workspace_id", "documents.document_id"],
+            name="fk_generation_workspace_document",
+        ),
     )
 
     generation_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    document_id: Mapped[str] = mapped_column(ForeignKey("documents.document_id"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
     state: Mapped[str] = mapped_column(String(32), nullable=False)
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -255,6 +281,9 @@ class GcLease(Base):
     __tablename__ = "gc_leases"
 
     lease_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
+    )
     owner_id: Mapped[str] = mapped_column(String(255), nullable=False)
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

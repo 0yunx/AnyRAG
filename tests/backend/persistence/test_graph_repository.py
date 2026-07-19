@@ -2,7 +2,9 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
@@ -12,9 +14,11 @@ from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
 from backend.persistence.graph_repository import (
     AsyncGraphRepository,
     DocumentLeaseConflictError,
+    GcLeaseConflictError,
     StaleFencingTokenError,
     VectorPointerUpdate,
 )
+from backend.persistence.models import GcJob
 
 
 def _upgrade(database_url: str) -> None:
@@ -97,6 +101,52 @@ def test_live_lease_and_stale_fencing_are_rejected(tmp_path: Path) -> None:
                     expected_state="PREPARING",
                     next_state="VECTOR_WRITTEN",
                 )
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_gc_lease_fences_jobs_and_retains_recent_versions(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'gc.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        try:
+            now = datetime.now(timezone.utc)
+            async with repository._sessions.begin() as session:
+                for index in range(3):
+                    session.add(
+                        GcJob(
+                            job_id=uuid4().hex,
+                            workspace_id="default",
+                            vector_kind="chunk",
+                            logical_id="logical-1",
+                            physical_id=f"physical-{index}",
+                            state="GC_RUNNING" if index == 2 else "GC_PENDING",
+                            retry_count=0,
+                            next_retry_at=None,
+                            error_code=None,
+                            eligible_at=now - timedelta(hours=25),
+                            rollback_protected=True,
+                            created_at=now - timedelta(hours=index + 1),
+                            updated_at=(
+                                now - timedelta(minutes=3) if index == 2 else now
+                            ),
+                        )
+                    )
+            grant = await repository.acquire_gc_lease(owner_id="gc-a")
+            with pytest.raises(GcLeaseConflictError):
+                await repository.acquire_gc_lease(owner_id="gc-b")
+            claims = await repository.claim_gc_jobs(grant=grant, retention_versions=2)
+            assert len(claims) == 1
+            assert claims[0].physical_id == "physical-2"
+            assert await repository.gc_job_ready_for_delete(
+                grant=grant, job_id=claims[0].job_id
+            )
+            await repository.mark_gc_job_succeeded(grant=grant, job_id=claims[0].job_id)
+            assert await repository.release_gc_lease(grant)
         finally:
             await repository.close()
 

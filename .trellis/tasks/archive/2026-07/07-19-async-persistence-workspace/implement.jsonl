@@ -1,0 +1,3 @@
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Apply portable async SQLAlchemy, transaction, and migration rules."}
+{"file":".trellis/spec/backend/api-guidelines.md","reason":"Keep FastAPI routes on injected async workflows and preserve response contracts."}
+{"file":".trellis/spec/backend/markdown-ingestion-guidelines.md","reason":"Preserve stable document identity and indexing behavior."}

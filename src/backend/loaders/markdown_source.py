@@ -51,11 +51,11 @@ def validate_markdown_name(file_name: str) -> str:
     return file_name
 
 
-def resolve_markdown_path(*, file_name: str) -> Path:
+def resolve_markdown_path(*, file_name: str, root: Path | None = None) -> Path:
     """Resolve one existing regular Markdown file under data/documents only."""
     # Reject separators before joining: this is a filename boundary, never a path API.
     validate_markdown_name(file_name)
-    root = MVP_DOCUMENT_DIRECTORY.resolve()
+    root = (root or MVP_DOCUMENT_DIRECTORY).resolve()
     try:
         resolved = (root / file_name).resolve(strict=True)
     except FileNotFoundError as error:
@@ -65,9 +65,11 @@ def resolve_markdown_path(*, file_name: str) -> Path:
     return resolved
 
 
-def read_markdown_document(*, file_name: str) -> MarkdownDocument:
+def read_markdown_document(
+    *, file_name: str, root: Path | None = None
+) -> MarkdownDocument:
     """Read raw UTF-8 text and derive path/content hashes without normalization."""
-    path = resolve_markdown_path(file_name=file_name)
+    path = resolve_markdown_path(file_name=file_name, root=root)
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:

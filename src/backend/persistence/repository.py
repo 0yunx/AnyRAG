@@ -11,6 +11,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from backend.core.contracts import CollectionIdentity
+from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.persistence.models import Base as ModelBase
 from backend.persistence.models import DocumentState, IngestionAttempt
 
@@ -70,8 +71,11 @@ class IngestionRepository(Protocol):
 class DocumentRepository:
     """SQLAlchemy implementation with per-document process leases and durable attempt state."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, workspace_id: str = DEFAULT_WORKSPACE_ID) -> None:
+        if not workspace_id.strip():
+            raise ValueError("workspace_id must not be blank.")
         self._engine: Engine = create_engine(database_url)
+        self.workspace_id = workspace_id
         self._lock_guard = Lock()
         self._document_locks: dict[str, Lock] = {}
         self._attempt_locks: dict[str, Lock] = {}
@@ -105,7 +109,12 @@ class DocumentRepository:
         now = datetime.now(timezone.utc)
         try:
             with Session(self._engine) as session, session.begin():
-                row = session.get(DocumentState, document_id)
+                row = session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
                 if row is not None and row.status == "indexing":
                     raise DocumentBusyError("Document indexing is already in progress.")
                 previous = self._snapshot(row, document_id)
@@ -113,6 +122,7 @@ class DocumentRepository:
                     row = DocumentState(
                         document_id=document_id,
                         source_path=source_path,
+                        workspace_id=self.workspace_id,
                         current_content_hash=content_hash,
                         chunking_policy_version=identity.chunking_policy_version,
                         collection_name=identity.name,
@@ -137,6 +147,7 @@ class DocumentRepository:
                 session.add(
                     IngestionAttempt(
                         attempt_id=attempt_id,
+                        workspace_id=self.workspace_id,
                         document_id=document_id,
                         requested_content_hash=content_hash,
                         chunking_policy_version=identity.chunking_policy_version,
@@ -161,10 +172,20 @@ class DocumentRepository:
         now = datetime.now(timezone.utc)
         try:
             with Session(self._engine) as session, session.begin():
-                attempt = session.get(IngestionAttempt, attempt_id)
+                attempt = session.scalar(
+                    select(IngestionAttempt).where(
+                        IngestionAttempt.workspace_id == self.workspace_id,
+                        IngestionAttempt.attempt_id == attempt_id,
+                    )
+                )
                 if attempt is None:
                     raise MetadataStoreError("The indexing attempt does not exist.")
-                document = session.get(DocumentState, attempt.document_id)
+                document = session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == attempt.document_id,
+                    )
+                )
                 if document is None:
                     raise MetadataStoreError("The indexing document does not exist.")
                 attempt.status = status
@@ -198,7 +219,13 @@ class DocumentRepository:
         """Return safe current state for tests and future API/read-model composition."""
         try:
             with Session(self._engine) as session:
-                return self._snapshot(session.scalar(select(DocumentState).where(DocumentState.document_id == document_id)), document_id)
+                row = session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
+                return self._snapshot(row, document_id)
         except Exception as error:
             raise MetadataStoreError("SQLite could not read document state.") from error
 
@@ -214,7 +241,11 @@ class DocumentRepository:
     def list_documents(self) -> list[DocumentRecord]:
         try:
             with Session(self._engine) as session:
-                rows = session.scalars(select(DocumentState).order_by(DocumentState.updated_at.desc())).all()
+                rows = session.scalars(
+                    select(DocumentState)
+                    .where(DocumentState.workspace_id == self.workspace_id)
+                    .order_by(DocumentState.updated_at.desc())
+                ).all()
                 return [self._record(row) for row in rows]
         except Exception as error:
             raise MetadataStoreError("SQLite could not list document state.") from error
@@ -222,7 +253,12 @@ class DocumentRepository:
     def get_record(self, document_id: str) -> DocumentRecord | None:
         try:
             with Session(self._engine) as session:
-                row = session.get(DocumentState, document_id)
+                row = session.scalar(
+                    select(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
                 return self._record(row) if row is not None else None
         except Exception as error:
             raise MetadataStoreError("SQLite could not read document metadata.") from error
@@ -233,8 +269,18 @@ class DocumentRepository:
             raise DocumentBusyError("Document indexing is already in progress.")
         try:
             with Session(self._engine) as session, session.begin():
-                session.execute(delete(IngestionAttempt).where(IngestionAttempt.document_id == document_id))
-                session.execute(delete(DocumentState).where(DocumentState.document_id == document_id))
+                session.execute(
+                    delete(IngestionAttempt).where(
+                        IngestionAttempt.workspace_id == self.workspace_id,
+                        IngestionAttempt.document_id == document_id,
+                    )
+                )
+                session.execute(
+                    delete(DocumentState).where(
+                        DocumentState.workspace_id == self.workspace_id,
+                        DocumentState.document_id == document_id,
+                    )
+                )
         except Exception as error:
             raise MetadataStoreError("SQLite could not delete document metadata.") from error
         finally:
