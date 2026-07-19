@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 11
+- **Total Sessions**: 12
 - **Last Active**: 2026-07-19
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~372 | Active |
+| `journal-1.md` | ~406 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 12 | 2026-07-19 | Complete persistence and LLM reliability subtasks | `869ecd8`, `859f33f` | `master` |
 | 11 | 2026-07-19 | Entity relation graph indexing | `11ffc05` | `master` |
 | 10 | 2026-07-18 | Make document deletion explicit | `84364ed`, `2229fdc` | `master` |
 | 9 | 2026-07-18 | Separate backend and frontend hosting | `315e0f8`, `b5d1e5e` | `master` |

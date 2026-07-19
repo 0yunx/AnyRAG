@@ -370,3 +370,37 @@ Implemented workspace-scoped async SQL graph persistence, independent Chroma chu
 ### Next Steps
 
 - None - task complete
+
+
+## Session 12: Complete persistence and LLM reliability subtasks
+
+**Date**: 2026-07-19
+**Task**: Complete persistence and LLM reliability subtasks
+**Branch**: `master`
+
+### Summary
+
+Completed and verified workspace-scoped async persistence, generation GC recovery, and classified retry with validated content-addressed caching for extraction, summaries, and keywords.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `869ecd8` | (see git log) |
+| `859f33f` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
