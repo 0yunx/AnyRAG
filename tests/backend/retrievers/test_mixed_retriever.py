@@ -52,6 +52,12 @@ class FakeKeywordModel:
         return '{"low_level_keywords":["Azure"],"high_level_keywords":["cloud authentication"]}'
 
 
+class FailingKeywordModel:
+    async def extract_keywords(self, question: str) -> str:
+        del question
+        raise RuntimeError("provider unavailable")
+
+
 def test_mix_uses_one_keyword_call_one_ordered_embedding_batch_and_all_routes() -> None:
     async def scenario() -> None:
         embedding, keyword_model = FakeEmbedding(), FakeKeywordModel()
@@ -80,3 +86,23 @@ def test_mix_uses_one_keyword_call_one_ordered_embedding_batch_and_all_routes() 
 
     asyncio.run(scenario())
 
+
+def test_mix_keyword_failure_degrades_to_direct_with_diagnostics() -> None:
+    async def scenario() -> None:
+        embedding = FakeEmbedding()
+        retriever = MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=FakeStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
+            embedding=embedding,
+            keyword_model=FailingKeywordModel(),
+            settings=RetrievalSettings(candidate_top_k=1, oversample_factor=1, candidate_cap=1),
+        )
+        result = await retriever.retrieve(question="question", mode="mix")
+        assert result.diagnostics.degraded
+        assert result.diagnostics.effective_routes == ("direct",)
+        assert result.diagnostics.reasons == ("keyword_model:RuntimeError",)
+        assert embedding.calls == [("question",)]
+
+    asyncio.run(scenario())

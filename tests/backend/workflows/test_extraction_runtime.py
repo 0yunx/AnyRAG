@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 
 from backend.workflows.extraction_runtime import (
+    GraphExtractionPermanentError,
     GraphExtractionTransientError,
     RetryingCachedGraphExtractor,
 )
@@ -75,3 +76,36 @@ def test_transient_retry_single_repair_and_revalidated_cache() -> None:
 
     asyncio.run(scenario())
 
+
+def test_permanent_extraction_failure_is_not_retried_or_cached() -> None:
+    class PermanentClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def extract_json(
+            self, *, text: str, repair_payload: Mapping[str, object] | None = None
+        ) -> Mapping[str, object]:
+            del text, repair_payload
+            self.calls += 1
+            raise GraphExtractionPermanentError("permanent")
+
+    async def scenario() -> None:
+        cache = MemoryCache()
+        client = PermanentClient()
+        extractor = RetryingCachedGraphExtractor(
+            client=client,
+            model="model",
+            prompt_version="prompt-v1",
+            schema_version="schema-v1",
+            cache=cache,
+        )
+        try:
+            await extractor.extract(chunk_id="chunk", text="content")
+        except GraphExtractionPermanentError:
+            pass
+        else:
+            raise AssertionError("Permanent failure must propagate.")
+        assert client.calls == 1
+        assert cache.values == {}
+
+    asyncio.run(scenario())

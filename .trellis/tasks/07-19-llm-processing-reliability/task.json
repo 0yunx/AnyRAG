@@ -3,7 +3,7 @@
   "name": "llm-processing-reliability",
   "title": "LLM processing reliability",
   "description": "Complete bounded retry and content-addressed caching for extraction, summaries, and keywords.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

@@ -1,11 +1,11 @@
-"""Retrying, repair-bounded, content-addressed graph extraction runtime."""
+"""Shared retry, validation, and content-addressed LLM processing runtime."""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 import hashlib
 import json
 import random
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from pydantic import ValidationError
 
@@ -15,15 +15,27 @@ from backend.workflows.graph_extraction import (
 )
 
 
-class GraphExtractionError(RuntimeError):
-    """Base error for graph extraction model and schema failures."""
+class LlmProcessingError(RuntimeError):
+    """Base error for provider and validated LLM processing failures."""
 
 
-class GraphExtractionTransientError(GraphExtractionError):
+class LlmTransientError(LlmProcessingError):
     """Retryable timeout, rate-limit, connection, or provider 5xx failure."""
 
 
-class GraphExtractionPermanentError(GraphExtractionError):
+class LlmPermanentError(LlmProcessingError):
+    """Authentication, configuration, or permanent content failure."""
+
+
+class GraphExtractionError(LlmProcessingError):
+    """Base error for graph extraction model and schema failures."""
+
+
+class GraphExtractionTransientError(GraphExtractionError, LlmTransientError):
+    """Retryable timeout, rate-limit, connection, or provider 5xx failure."""
+
+
+class GraphExtractionPermanentError(GraphExtractionError, LlmPermanentError):
     """Authentication, configuration, or permanent content failure."""
 
 
@@ -37,27 +49,73 @@ class GraphExtractionModel(Protocol):
     ) -> Mapping[str, object]: ...
 
 
-class ExtractionCache(Protocol):
+class LlmCache(Protocol):
     async def get(self, cache_key: str) -> str | None: ...
 
     async def put(self, cache_key: str, payload: str) -> None: ...
 
 
+ExtractionCache = LlmCache
+
+
 SleepFunction = Callable[[float], Awaitable[None]]
+T = TypeVar("T")
 
 
-def extraction_cache_key(
-    *, text: str, model: str, prompt_version: str, schema_version: str
+async def retry_llm_call(
+    operation: Callable[[], Awaitable[T]],
+    *,
+    sleep: SleepFunction = asyncio.sleep,
+    jitter: Callable[[], float] = random.random,
+    max_attempts: int = 3,
+    base_delay: float = 1.0,
+    max_delay: float = 8.0,
+) -> T:
+    """Run a provider call with a bounded retry budget and exponential backoff."""
+    if max_attempts < 1 or base_delay < 0 or max_delay < base_delay:
+        raise ValueError("Invalid LLM retry policy.")
+    for attempt in range(max_attempts):
+        try:
+            return await operation()
+        except LlmTransientError:
+            if attempt + 1 >= max_attempts:
+                raise
+            delay = min(max_delay, base_delay * (2**attempt) + jitter())
+            await sleep(delay)
+    raise LlmTransientError("The LLM retry budget was exhausted.")
+
+
+def llm_cache_key(
+    *, kind: str, content: str, model: str, prompt_version: str, schema_version: str
 ) -> str:
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     payload = "\0".join(
         (
-            hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            kind,
+            hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
             model,
             prompt_version,
             schema_version,
         )
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def decode_cached_json(raw: str) -> object:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("Cached LLM payload is not JSON.") from error
+
+
+def extraction_cache_key(*, text: str, model: str, prompt_version: str, schema_version: str) -> str:
+    return llm_cache_key(
+        kind="graph-extraction",
+        content=text,
+        model=model,
+        prompt_version=prompt_version,
+        schema_version=schema_version,
+    )
 
 
 class RetryingCachedGraphExtractor:
@@ -124,16 +182,8 @@ class RetryingCachedGraphExtractor:
     async def _request(
         self, *, text: str, repair_payload: Mapping[str, object] | None = None
     ) -> Mapping[str, object]:
-        for attempt in range(3):
-            try:
-                return await self._client.extract_json(
-                    text=text, repair_payload=repair_payload
-                )
-            except GraphExtractionTransientError:
-                if attempt == 2:
-                    raise
-                await self._sleep((2**attempt) + self._jitter())
-            except GraphExtractionPermanentError:
-                raise
-        raise GraphExtractionTransientError("The extraction retry budget was exhausted.")
-
+        return await retry_llm_call(
+            lambda: self._client.extract_json(text=text, repair_payload=repair_payload),
+            sleep=self._sleep,
+            jitter=self._jitter,
+        )

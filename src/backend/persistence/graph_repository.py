@@ -310,6 +310,10 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read extraction cache.") from error
 
+    async def read_llm_cache(self, cache_key: str) -> str | None:
+        """Read a validated extraction, summary, or keyword payload."""
+        return await self.read_extraction_cache(cache_key)
+
     async def write_extraction_cache(self, cache_key: str, payload: str) -> None:
         now = datetime.now(timezone.utc)
         try:
@@ -338,6 +342,10 @@ class AsyncGraphRepository:
                     row.validated_at = now
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not write extraction cache.") from error
+
+    async def write_llm_cache(self, cache_key: str, payload: str) -> None:
+        """Store a validated extraction, summary, or keyword payload."""
+        await self.write_extraction_cache(cache_key, payload)
 
     async def acquire_document_lease(
         self,

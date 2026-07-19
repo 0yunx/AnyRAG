@@ -405,7 +405,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         OpenAICompatibleGraphExtractionModel,
         OpenAICompatibleKeywordModel,
     )
-    from backend.persistence.extraction_cache import SqlExtractionCache
+    from backend.persistence.extraction_cache import SqlLlmCache
     from backend.persistence.graph_repository import AsyncGraphRepository
     from backend.loaders.markdown_source import MarkdownDocument
     from backend.rerankers.cohere import CohereRemoteReranker
@@ -449,22 +449,23 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         owner_id=uuid4().hex,
         retention_versions=settings.graph.gc_retention_versions,
     )
+    llm_cache = SqlLlmCache(repository)
     extraction = RetryingCachedGraphExtractor(
         client=OpenAICompatibleGraphExtractionModel(settings.llm),
         model=settings.llm.model,
         prompt_version="graph-extraction-v1",
         schema_version="graph-schema-v1",
-        cache=SqlExtractionCache(repository),
+        cache=llm_cache,
     )
     embedding = build_async_embedding_client(settings.embedding)
-    summarizer = OpenAICompatibleDescriptionSummarizer(settings.llm)
+    summarizer = OpenAICompatibleDescriptionSummarizer(settings.llm, cache=llm_cache)
     retriever = MixedRetriever(
         repository=repository,
         chunk_store=chunk_store,
         entity_store=entity_store,
         relation_store=relation_store,
         embedding=embedding,
-        keyword_model=OpenAICompatibleKeywordModel(settings.llm),
+        keyword_model=OpenAICompatibleKeywordModel(settings.llm, cache=llm_cache),
         settings=RetrievalSettings(
             candidate_top_k=settings.graph.candidate_top_k,
             candidate_cap=settings.graph.candidate_cap,

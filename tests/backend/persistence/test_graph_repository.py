@@ -19,6 +19,7 @@ from backend.persistence.graph_repository import (
     VectorPointerUpdate,
 )
 from backend.persistence.models import GcJob
+from backend.persistence.extraction_cache import SqlLlmCache
 
 
 def _upgrade(database_url: str) -> None:
@@ -107,6 +108,31 @@ def test_live_lease_and_stale_fencing_are_rejected(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_llm_cache_is_workspace_isolated(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'cache.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        first = AsyncGraphRepository(database_url, workspace_id="workspace-a")
+        second = AsyncGraphRepository(database_url, workspace_id="workspace-b")
+        try:
+            await first.ensure_workspace()
+            await second.ensure_workspace()
+            first_cache = SqlLlmCache(first)
+            second_cache = SqlLlmCache(second)
+            await first_cache.put("same-key", '{"value":"a"}')
+            assert await first_cache.get("same-key") == '{"value":"a"}'
+            assert await second_cache.get("same-key") is None
+            await second_cache.put("same-key", '{"value":"b"}')
+            assert await first_cache.get("same-key") == '{"value":"a"}'
+            assert await second_cache.get("same-key") == '{"value":"b"}'
+        finally:
+            await first.close()
+            await second.close()
+
+    asyncio.run(scenario())
+
+
 def test_gc_lease_fences_jobs_and_retains_recent_versions(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'gc.sqlite3'}"
     _upgrade(database_url)
@@ -151,4 +177,3 @@ def test_gc_lease_fences_jobs_and_retains_recent_versions(tmp_path: Path) -> Non
             await repository.close()
 
     asyncio.run(scenario())
-
