@@ -437,3 +437,36 @@ Added complete dependency readiness, authorized recovery/GC/rebuild/reindex APIs
 ### Next Steps
 
 - None - task complete
+
+
+## Session 14: Complete recovery and live verification
+
+**Date**: 2026-07-19
+**Task**: Complete recovery and live verification
+**Branch**: `master`
+
+### Summary
+
+Added deterministic crash/restart coverage for SQL and vector publication, workspace and GC fencing checks, stale pointer refill and collection degradation tests, plus explicitly gated offline-safe provider smoke tests. Added request-correlated recovery API errors and documented the complete Ruff quality gate excluding Trellis-managed scripts.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `17bedcf` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
