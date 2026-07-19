@@ -337,3 +337,36 @@ Made Markdown deletion discoverable with row-scoped pending state and responsive
 ### Next Steps
 
 - None - task complete
+
+
+## Session 11: Entity relation graph indexing
+
+**Date**: 2026-07-19
+**Task**: Entity relation graph indexing
+**Branch**: `master`
+
+### Summary
+
+Implemented workspace-scoped async SQL graph persistence, independent Chroma chunk/entity/relation stores, extraction and aggregation, crash-safe fenced indexing and tombstone deletion, mixed retrieval diagnostics, reranker fallback, health/recovery endpoints, frontend retrieval controls, migrations, and focused verification. Backend ruff/mypy and focused tests passed; frontend format/lint/typecheck/tests/build passed. Full pytest temp-directory checks and uv.lock offline resolution remain environment-limited.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `11ffc05` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
