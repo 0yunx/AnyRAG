@@ -39,6 +39,7 @@ from backend.persistence.repository import DocumentBusyError, MetadataStoreError
 from backend.persistence.graph_repository import (
     DocumentLeaseConflictError,
     GraphMetadataStoreError,
+    ReindexJobSnapshot,
 )
 from backend.retrievers.mixed_retriever import RetrievalRouteUnavailableError
 from backend.embeddings.openai_compatible import EmbeddingError
@@ -59,7 +60,7 @@ from backend.workflows.document_library import (
     DocumentSizeError,
 )
 from backend.workflows.rag_answer import AnswerRagWorkflow
-from backend.health import DependencyProbe, HealthReport, HealthService
+from backend.health import DependencyProbe, HealthProbeError, HealthReport, HealthService
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _logger = logging.getLogger(__name__)
@@ -82,6 +83,12 @@ class LocalRerankerService(Protocol):
     async def aclose(self) -> None: ...
 
 
+class ReindexService(Protocol):
+    async def create_job(self, document_ids: list[str] | None = None) -> ReindexJobSnapshot: ...
+
+    async def status(self, job_id: str) -> ReindexJobSnapshot | None: ...
+
+
 @dataclass(frozen=True)
 class AppServices:
     """Application workflows injected once by the composition boundary."""
@@ -96,6 +103,7 @@ class AppServices:
     recover_graph: Callable[[], Awaitable[int]] | None = None
     collect_graph: Callable[[], Awaitable[GcRunResult]] | None = None
     local_reranker: LocalRerankerService | None = None
+    reindex: ReindexService | None = None
 
 
 class AskRagRequest(BaseModel):
@@ -115,13 +123,38 @@ class LocalRerankerInstallRequest(BaseModel):
 
 
 class LocalRerankerStatusResponse(BaseModel):
-    status: Literal[
-        "disabled", "not_installed", "installing", "ready", "failed", "cancelled"
-    ]
+    status: Literal["disabled", "not_installed", "installing", "ready", "failed", "cancelled"]
     repository: str
     revision: str
     progress: int = Field(ge=0, le=100)
     error_code: str | None = None
+
+
+class ReindexRequest(BaseModel):
+    document_ids: list[str] | None = Field(default=None, max_length=500)
+
+
+class ReindexItemResponse(BaseModel):
+    document_id: str
+    state: str
+    retry_count: int
+    error_code: str | None = None
+    updated_at: str
+
+
+class ReindexJobResponse(BaseModel):
+    job_id: str
+    state: str
+    total: int
+    pending: int
+    running: int
+    succeeded: int
+    failed: int
+    progress: int = Field(ge=0, le=100)
+    created_at: str
+    updated_at: str
+    finished_at: str | None = None
+    items: list[ReindexItemResponse]
 
 
 class SourceCitation(BaseModel):
@@ -225,7 +258,9 @@ def _response(answer: RagAnswer) -> RagResponse:
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"error": {"code": code, "message": message}})
+    return JSONResponse(
+        status_code=status_code, content={"error": {"code": code, "message": message}}
+    )
 
 
 def _health_response(report: HealthReport, *, detailed: bool) -> dict[str, object]:
@@ -240,11 +275,49 @@ def _health_response(report: HealthReport, *, detailed: bool) -> dict[str, objec
                 "required": check.required,
                 "latency_ms": check.latency_ms,
                 "error_code": check.error_code,
-                **({"message": check.message, "last_success": check.last_success} if detailed else {}),
+                **(
+                    {"message": check.message, "last_success": check.last_success}
+                    if detailed
+                    else {}
+                ),
             }
             for name, check in report.checks.items()
         },
     }
+
+
+def _reindex_response(job: ReindexJobSnapshot) -> ReindexJobResponse:
+    counts = {
+        state: sum(item.state == state for item in job.items)
+        for state in ("PENDING", "RUNNING", "SUCCEEDED", "FAILED")
+    }
+    total = len(job.items)
+    completed = counts["SUCCEEDED"] + sum(
+        item.state == "FAILED" and job.state == "PARTIAL_FAILED" for item in job.items
+    )
+    return ReindexJobResponse(
+        job_id=job.job_id,
+        state=job.state,
+        total=total,
+        pending=counts["PENDING"],
+        running=counts["RUNNING"],
+        succeeded=counts["SUCCEEDED"],
+        failed=counts["FAILED"],
+        progress=100 if total == 0 else round(completed * 100 / total),
+        created_at=job.created_at.isoformat(),
+        updated_at=job.updated_at.isoformat(),
+        finished_at=job.finished_at.isoformat() if job.finished_at else None,
+        items=[
+            ReindexItemResponse(
+                document_id=item.document_id,
+                state=item.state,
+                retry_count=item.retry_count,
+                error_code=item.error_code,
+                updated_at=item.updated_at.isoformat(),
+            )
+            for item in job.items
+        ],
+    )
 
 
 def _admin_authorized(*, supplied: str | None, configured: str | None) -> bool:
@@ -258,7 +331,9 @@ def get_services(request: Request) -> AppServices:
 
 def _validate_rerank_limit(*, similarity_top_k: int, services: AppServices) -> None:
     if similarity_top_k > services.rerank_candidate_top_k:
-        raise RerankCandidateLimitError("The requested result count exceeds the reranking candidate pool.")
+        raise RerankCandidateLimitError(
+            "The requested result count exceeds the reranking candidate pool."
+        )
 
 
 def _local_install_error(error: LocalRerankerInstallError) -> JSONResponse:
@@ -280,10 +355,12 @@ def _local_install_error(error: LocalRerankerInstallError) -> JSONResponse:
 
 def create_app(services: AppServices | None = None) -> FastAPI:
     """Create routes from injected workflows; no route constructs infrastructure clients."""
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         graph_repository = None
         local_reranker_service = None
+        reindex_service = None
         recovery_task: asyncio.Task[None] | None = None
         if services is None:
             from backend.composition import build_chat_dependencies
@@ -295,31 +372,66 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             async def graph_sql_health() -> None:
                 await dependencies.graph.repository.ping()
 
-            async def graph_chroma_health() -> None:
-                await asyncio.gather(
-                    dependencies.graph.chunk_store.ping(),
-                    dependencies.graph.entity_store.ping(),
-                    dependencies.graph.relation_store.ping(),
-                )
+            async def recovery_backlog_health() -> None:
+                if await dependencies.graph.repository.recovery_backlog():
+                    raise HealthProbeError(
+                        "recovery_backlog_pending",
+                        "Recovery work is waiting to be resumed.",
+                    )
+
+            async def model_installation_health() -> None:
+                status = await local_reranker_service.status()
+                if status.status not in {"disabled", "ready"}:
+                    raise HealthProbeError(
+                        status.error_code or f"local_model_{status.status}",
+                        "Local model is not ready.",
+                    )
+
+            document_library = DocumentLibrary(
+                repository=dependencies.indexing.repository,
+                vector_store=dependencies.indexing.vector_store,
+                identity=dependencies.indexing.identity,
+                index=dependencies.indexing.index,
+                graph_indexer=dependencies.graph.index_document,
+                async_repository=dependencies.graph.repository,
+                workspace_id=dependencies.graph.repository.workspace_id,
+            )
+            from backend.workflows.reindex_runtime import ReindexCoordinator
+
+            reindex_service = ReindexCoordinator(
+                repository=dependencies.graph.repository,
+                documents=document_library,
+            )
+            await reindex_service.start()
 
             app.state.services = AppServices(
                 answer_rag=dependencies.answer_rag,
                 chat_agent=dependencies.chat_agent,
                 rerank_candidate_top_k=dependencies.indexing.settings.rerank.candidate_top_k,
-                documents=DocumentLibrary(
-                    repository=dependencies.indexing.repository,
-                    vector_store=dependencies.indexing.vector_store,
-                    identity=dependencies.indexing.identity,
-                    index=dependencies.indexing.index,
-                    graph_indexer=dependencies.graph.index_document,
-                    async_repository=dependencies.graph.repository,
-                    workspace_id=dependencies.graph.repository.workspace_id,
-                ),
+                documents=document_library,
                 traces=TraceReader(dependencies.indexing.settings.invocation_log.directory),
                 health=HealthService(
                     [
                         DependencyProbe("sqlite", True, graph_sql_health),
-                        DependencyProbe("chroma", True, graph_chroma_health),
+                        DependencyProbe("chroma_chunk", True, dependencies.graph.chunk_store.ping),
+                        DependencyProbe(
+                            "chroma_entity", True, dependencies.graph.entity_store.ping
+                        ),
+                        DependencyProbe(
+                            "chroma_relation", True, dependencies.graph.relation_store.ping
+                        ),
+                        DependencyProbe(
+                            "embedding_provider", True, dependencies.graph.embedding_health
+                        ),
+                        DependencyProbe("llm_provider", True, dependencies.graph.llm_health),
+                        DependencyProbe(
+                            "remote_reranker", False, dependencies.graph.reranker_health
+                        ),
+                        DependencyProbe("reindex_worker", False, reindex_service.check_health),
+                        DependencyProbe("recovery_backlog", False, recovery_backlog_health),
+                        DependencyProbe(
+                            "local_model_installation", False, model_installation_health
+                        ),
                     ]
                 ),
                 admin_token=dependencies.indexing.settings.admin.api_token,
@@ -328,6 +440,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 ),
                 collect_graph=dependencies.graph.gc_runner.run_once,
                 local_reranker=local_reranker_service,
+                reindex=reindex_service,
             )
             await graph_repository.recover_abandoned_generations(limit=100)
 
@@ -351,6 +464,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             if recovery_task is not None:
                 recovery_task.cancel()
                 await asyncio.gather(recovery_task, return_exceptions=True)
+            if reindex_service is not None:
+                await reindex_service.aclose()
             if graph_repository is not None:
                 await graph_repository.close()
             if local_reranker_service is not None:
@@ -377,22 +492,44 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     @app.exception_handler(RagSynthesisError)
     @app.exception_handler(AgentGroundingError)
     async def unavailable_error(request: Request, error: Exception) -> JSONResponse:
-        _logger.warning("rag request unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        _logger.warning(
+            "rag request unavailable: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
         return _error("rag_unavailable", "The grounded answer service is unavailable.", 503)
 
     @app.exception_handler(RerankCandidateLimitError)
-    async def rerank_limit_error(request: Request, error: RerankCandidateLimitError) -> JSONResponse:
-        _logger.warning("rerank limit rejected: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
-        return _error("rerank_candidate_limit_exceeded", "Requested result count exceeds the reranking limit.", 422)
+    async def rerank_limit_error(
+        request: Request, error: RerankCandidateLimitError
+    ) -> JSONResponse:
+        _logger.warning(
+            "rerank limit rejected: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
+        return _error(
+            "rerank_candidate_limit_exceeded",
+            "Requested result count exceeds the reranking limit.",
+            422,
+        )
 
     @app.exception_handler(RerankerNetworkError)
     async def reranker_network_error(request: Request, error: RerankerNetworkError) -> JSONResponse:
-        _logger.warning("reranker unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        _logger.warning(
+            "reranker unavailable: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
         return _error("reranker_network_unavailable", "The reranker network is unavailable.", 503)
 
     @app.exception_handler(RerankerServiceError)
     async def reranker_service_error(request: Request, error: RerankerServiceError) -> JSONResponse:
-        _logger.warning("reranker unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        _logger.warning(
+            "reranker unavailable: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
         return _error("reranker_service_unavailable", "The reranker service is unavailable.", 503)
 
     @app.exception_handler(DocumentNameError)
@@ -419,11 +556,17 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     @app.exception_handler(GraphExtractionError)
     @app.exception_handler(GraphIndexingError)
     async def document_unavailable(request: Request, error: Exception) -> JSONResponse:
-        _logger.warning("document service unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
+        _logger.warning(
+            "document service unavailable: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
         return _error("document_service_unavailable", "The document service is unavailable.", 503)
 
     @app.exception_handler(DocumentLeaseConflictError)
-    async def graph_document_conflict(request: Request, error: DocumentLeaseConflictError) -> JSONResponse:
+    async def graph_document_conflict(
+        request: Request, error: DocumentLeaseConflictError
+    ) -> JSONResponse:
         return _error("document_conflict", "Document indexing is already in progress.", 409)
 
     @app.get("/health")
@@ -452,9 +595,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         services: Annotated[AppServices, Depends(get_services)],
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
-        if not _admin_authorized(
-            supplied=admin_token, configured=services.admin_token
-        ):
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
             return _error("admin_unauthorized", "Administrator authorization is required.", 401)
         report = await (
             services.health.check(detailed=True)
@@ -467,13 +608,12 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         )
 
     @app.post("/admin/recovery")
+    @app.post("/api/admin/recovery")
     async def recover_graph(
         services: Annotated[AppServices, Depends(get_services)],
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
-        if not _admin_authorized(
-            supplied=admin_token, configured=services.admin_token
-        ):
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
             return _error("admin_unauthorized", "Administrator authorization is required.", 401)
         if services.recover_graph is None:
             return _error("admin_unavailable", "Graph recovery is unavailable.", 503)
@@ -481,13 +621,12 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return JSONResponse(status_code=200, content={"recovered": recovered})
 
     @app.post("/admin/gc")
+    @app.post("/api/admin/gc")
     async def run_gc(
         services: Annotated[AppServices, Depends(get_services)],
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
-        if not _admin_authorized(
-            supplied=admin_token, configured=services.admin_token
-        ):
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
             return _error("admin_unauthorized", "Administrator authorization is required.", 401)
         if services.collect_graph is None:
             return _error("admin_unavailable", "Graph GC is unavailable.", 503)
@@ -498,6 +637,54 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             return _error("gc_unavailable", "Graph GC is unavailable.", 503)
         return JSONResponse(status_code=200, content=asdict(result))
 
+    @app.post("/admin/reindex", response_model=ReindexJobResponse, status_code=202)
+    @app.post("/api/admin/reindex", response_model=ReindexJobResponse, status_code=202)
+    async def create_reindex_job(
+        services: Annotated[AppServices, Depends(get_services)],
+        request_body: Annotated[ReindexRequest | None, Body()] = None,
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> Response:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        if services.reindex is None:
+            return _error("admin_unavailable", "Document reindexing is unavailable.", 503)
+        document_ids = request_body.document_ids if request_body is not None else None
+        if document_ids is not None and any(
+            not document_id.strip() or len(document_id) > 255 for document_id in document_ids
+        ):
+            return _error("invalid_reindex_request", "Document IDs are invalid.", 422)
+        job = await services.reindex.create_job(document_ids)
+        return JSONResponse(status_code=202, content=_reindex_response(job).model_dump())
+
+    @app.post("/admin/rebuild", response_model=ReindexJobResponse, status_code=202)
+    @app.post("/api/admin/rebuild", response_model=ReindexJobResponse, status_code=202)
+    async def create_rebuild_job(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> Response:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        if services.reindex is None:
+            return _error("admin_unavailable", "Document rebuilding is unavailable.", 503)
+        job = await services.reindex.create_job(None)
+        return JSONResponse(status_code=202, content=_reindex_response(job).model_dump())
+
+    @app.get("/admin/reindex/{job_id}", response_model=ReindexJobResponse)
+    @app.get("/api/admin/reindex/{job_id}", response_model=ReindexJobResponse)
+    async def reindex_job_status(
+        job_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> Response:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        if services.reindex is None:
+            return _error("admin_unavailable", "Document reindexing is unavailable.", 503)
+        job = await services.reindex.status(job_id)
+        if job is None:
+            return _error("reindex_job_not_found", "The reindex job does not exist.", 404)
+        return JSONResponse(status_code=200, content=_reindex_response(job).model_dump())
+
     @app.get("/admin/reranker", response_model=LocalRerankerStatusResponse)
     @app.get("/api/admin/reranker", response_model=LocalRerankerStatusResponse)
     async def local_reranker_status(
@@ -505,24 +692,32 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
         if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
-            return _local_install_error(LocalRerankerInstallError(
-                "admin_unauthorized", "Administrator authorization is required."
-            ))
+            return _local_install_error(
+                LocalRerankerInstallError(
+                    "admin_unauthorized", "Administrator authorization is required."
+                )
+            )
         if services.local_reranker is None:
             return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
         return JSONResponse(status_code=200, content=asdict(await services.local_reranker.status()))
 
-    @app.post("/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202)
-    @app.post("/api/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202)
+    @app.post(
+        "/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202
+    )
+    @app.post(
+        "/api/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202
+    )
     async def install_local_reranker(
         request_body: LocalRerankerInstallRequest,
         services: Annotated[AppServices, Depends(get_services)],
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
         if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
-            return _local_install_error(LocalRerankerInstallError(
-                "admin_unauthorized", "Administrator authorization is required."
-            ))
+            return _local_install_error(
+                LocalRerankerInstallError(
+                    "admin_unauthorized", "Administrator authorization is required."
+                )
+            )
         if services.local_reranker is None:
             return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
         if not request_body.confirm:
@@ -532,9 +727,13 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 422,
             )
         if request_body.repository != ALLOWED_MODEL_REPOSITORY:
-            return _error("repository_not_allowed", "The requested model repository is not allowed.", 422)
+            return _error(
+                "repository_not_allowed", "The requested model repository is not allowed.", 422
+            )
         if request_body.revision != PINNED_MODEL_REVISION:
-            return _error("revision_not_allowed", "The requested model revision is not allowed.", 422)
+            return _error(
+                "revision_not_allowed", "The requested model revision is not allowed.", 422
+            )
         try:
             status = await services.local_reranker.start(
                 supplied_admin_token=admin_token,
@@ -553,9 +752,11 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
         if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
-            return _local_install_error(LocalRerankerInstallError(
-                "admin_unauthorized", "Administrator authorization is required."
-            ))
+            return _local_install_error(
+                LocalRerankerInstallError(
+                    "admin_unauthorized", "Administrator authorization is required."
+                )
+            )
         if services.local_reranker is None:
             return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
         return JSONResponse(status_code=200, content=asdict(await services.local_reranker.cancel()))
@@ -608,10 +809,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     async def list_documents(
         services: Annotated[AppServices, Depends(get_services)],
     ) -> list[dict[str, object]]:
-        return [
-            asdict(item)
-            for item in await _required_service(services.documents).list_async()
-        ]
+        return [asdict(item) for item in await _required_service(services.documents).list_async()]
 
     @app.post("/api/documents", response_model=DocumentSummaryResponse, status_code=201)
     def upload_document(
@@ -620,20 +818,20 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         file_name: Annotated[str, Header(alias="X-File-Name")],
     ) -> dict[str, object]:
         return asdict(
-            _required_service(services.documents).upload(
-                file_name=unquote(file_name), content=body
-            )
+            _required_service(services.documents).upload(file_name=unquote(file_name), content=body)
         )
 
     @app.get("/api/documents/{document_id}", response_model=DocumentDetailResponse)
     async def document_detail(
-        document_id: str, services: Annotated[AppServices, Depends(get_services)],
+        document_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object]:
         return asdict(await _required_service(services.documents).detail_async(document_id))
 
     @app.post("/api/documents/{document_id}/index")
     async def index_document_route(
-        document_id: str, services: Annotated[AppServices, Depends(get_services)],
+        document_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object]:
         document_service = _required_service(services.documents)
         if getattr(document_service, "_graph_indexer", None) is not None:
@@ -644,7 +842,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
 
     @app.delete("/api/documents/{document_id}", status_code=204)
     async def delete_document_route(
-        document_id: str, services: Annotated[AppServices, Depends(get_services)],
+        document_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> Response:
         document_service = _required_service(services.documents)
         if getattr(document_service, "_graph_indexer", None) is not None:
@@ -654,12 +853,15 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return Response(status_code=204)
 
     @app.get("/api/traces")
-    def list_traces(services: Annotated[AppServices, Depends(get_services)]) -> list[dict[str, object]]:
+    def list_traces(
+        services: Annotated[AppServices, Depends(get_services)],
+    ) -> list[dict[str, object]]:
         return [asdict(item) for item in _required_service(services.traces).list()]
 
     @app.get("/api/traces/{trace_id}", response_model=None)
     def trace_detail(
-        trace_id: str, services: Annotated[AppServices, Depends(get_services)],
+        trace_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object] | JSONResponse:
         detail = _required_service(services.traces).detail(trace_id)
         if detail is None:

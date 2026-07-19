@@ -286,3 +286,92 @@ Wrong: call `snapshot_download` or `urlopen` from `FallbackReranker` during a qu
 
 Correct: the admin installer atomically selects a verified immutable version;
 `LocalBgeReranker` resolves only `current.json` and loads locally.
+
+## 12. Scenario: Health, admin maintenance, and resumable reindex
+
+### 1. Scope / Trigger
+
+Use this contract when exposing dependency readiness or an administrator-driven
+recovery, GC, rebuild, or batch reindex operation. Startup may resume a
+persisted explicit job, but must never create an implicit all-document job.
+
+### 2. Signatures
+
+```python
+POST /api/admin/reindex {"document_ids": ["..."] | null} -> 202 ReindexJobResponse
+POST /api/admin/rebuild -> 202 ReindexJobResponse
+GET  /api/admin/reindex/{job_id} -> ReindexJobResponse
+
+create_reindex_job(document_ids, requested_by="admin") -> ReindexJobSnapshot
+claim_reindex_items(worker_id, limit, max_retries) -> tuple[ReindexItemClaim, ...]
+renew_reindex_item_claim(claim) -> ReindexItemClaim
+mark_reindex_item_succeeded(claim) / mark_reindex_item_failed(claim, error_code)
+```
+
+Root `/admin/...` aliases remain available. `GET /health/ready` is public and
+summary-only; `GET /health/detail` requires `X-Admin-Token`.
+
+### 3. Contracts
+
+- Readiness runs SQL, three Chroma collection, embedding, LLM, remote reranker,
+  reindex heartbeat, recovery backlog, and local model-installation probes
+  concurrently with per-probe timeouts.
+- SQL, Chroma, embedding, and LLM are required. A required failure returns
+  `unready` with HTTP 503; an optional failure returns `degraded` with HTTP 200.
+- Job responses expose counts, percentage, timestamps, and per-document
+  `state`, `retry_count`, and safe `error_code`; they never expose exception
+  text, stack traces, tokens, provider bodies, or local paths.
+- `reindex_job_items.claim_token` is a random string fencing token. Claim,
+  renew, success, and failure use SQL CAS against that token. Do not use
+  `updated_at` as fencing identity: MySQL `DATETIME` precision can collapse
+  distinct claims. `updated_at` is only the stale-claim/heartbeat clock.
+- A long-running document renews its item claim and worker heartbeat before the
+  stale interval. Cancellation may leave `RUNNING`; a later worker safely
+  resets stale work and issues a new token.
+- The frontend keeps the admin token only in component state and request
+  headers, never in URLs, local storage, logs, or TanStack Query keys.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| missing/invalid admin token | 401 / `admin_unauthorized` |
+| blank, oversized, or more than 500 document IDs | 422 / stable validation code |
+| unknown job | 404 / `reindex_job_not_found` |
+| unavailable SQL/workflow | 503 with standard safe envelope |
+| provider/worker/model optional probe failure | readiness 200 / `degraded` |
+| SQL/Chroma/embedding/LLM probe failure | readiness 503 / `unready` |
+| stale worker attempts completion | reject CAS with `StaleFencingTokenError` |
+| document exception | persist allowlisted safe code; retry to configured bound |
+
+### 5. Good / Base / Bad Cases
+
+- Good: an admin creates a two-document job; bounded workers renew claims,
+  persist one success and one bounded failure, and return `PARTIAL_FAILED`.
+- Base: restart finds an explicit pending/stale job, resumes it with new claim
+  tokens, and does not create any new job. An empty rebuild completes at 100%.
+- Bad: startup/query silently reindexes all documents, a timestamp fences
+  workers, an API returns raw exception text, or a token enters a query key.
+
+### 6. Tests Required
+
+- Migration-backed repository tests assert duplicate document deduplication,
+  claim renewal, restart recovery, old-token rejection, retry counts, terminal
+  partial success, workspace scoping, heartbeat, and recovery backlog.
+- Worker tests use fake documents/providers and assert bounded concurrency,
+  safe error classification, explicit scope, and no network.
+- API tests assert root/API aliases, omitted additive fields, token rejection,
+  404, 202, safe progress projection, and no secret/stack leakage.
+- Health tests assert timeout concurrency, required/optional HTTP semantics,
+  complete required flags, and sanitized provider exceptions.
+- Frontend tests assert Zod decoding, HTTP 503 health-report decoding, header-only
+  authorization, polling terminal state, and desktop/mobile no-overflow layouts.
+
+### 7. Wrong vs Correct
+
+Wrong: `UPDATE reindex_job_items ... WHERE updated_at = :claimed_at`, then run a
+full rebuild automatically during lifespan startup.
+
+Correct: persist a random `claim_token`, renew its stale clock during work, CAS
+terminal writes by token, and only resume jobs that an administrator explicitly
+created.

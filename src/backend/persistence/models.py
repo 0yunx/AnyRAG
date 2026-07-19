@@ -90,7 +90,9 @@ class Workspace(Base):
 class DocumentGeneration(Base):
     __tablename__ = "document_generations"
     __table_args__ = (
-        UniqueConstraint("workspace_id", "document_id", "generation_id", name="uq_generation_document"),
+        UniqueConstraint(
+            "workspace_id", "document_id", "generation_id", name="uq_generation_document"
+        ),
         Index("ix_generation_state", "workspace_id", "state"),
         ForeignKeyConstraint(
             ["workspace_id", "document_id"],
@@ -121,13 +123,17 @@ class DocumentGeneration(Base):
 class ChunkRecord(Base):
     __tablename__ = "chunks"
     __table_args__ = (
-        UniqueConstraint("workspace_id", "generation_id", "chunk_id", name="uq_chunk_generation_id"),
+        UniqueConstraint(
+            "workspace_id", "generation_id", "chunk_id", name="uq_chunk_generation_id"
+        ),
         Index("ix_chunk_active_lookup", "workspace_id", "document_id", "generation_id"),
     )
 
     chunk_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    generation_id: Mapped[str] = mapped_column(ForeignKey("document_generations.generation_id"), nullable=False)
+    generation_id: Mapped[str] = mapped_column(
+        ForeignKey("document_generations.generation_id"), nullable=False
+    )
     document_id: Mapped[str] = mapped_column(String(255), nullable=False)
     chunk_id: Mapped[str] = mapped_column(String(255), nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -211,7 +217,9 @@ class RelationRevision(Base):
 
 class EntityChunkEvidence(Base):
     __tablename__ = "entity_chunks"
-    __table_args__ = (UniqueConstraint("workspace_id", "entity_pk", "chunk_pk", name="uq_entity_chunk_evidence"),)
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "entity_pk", "chunk_pk", name="uq_entity_chunk_evidence"),
+    )
 
     evidence_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -225,7 +233,11 @@ class EntityChunkEvidence(Base):
 
 class RelationChunkEvidence(Base):
     __tablename__ = "relation_chunks"
-    __table_args__ = (UniqueConstraint("workspace_id", "relation_pk", "chunk_pk", name="uq_relation_chunk_evidence"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "relation_pk", "chunk_pk", name="uq_relation_chunk_evidence"
+        ),
+    )
 
     evidence_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -240,7 +252,11 @@ class RelationChunkEvidence(Base):
 
 class VectorPointer(Base):
     __tablename__ = "vector_pointers"
-    __table_args__ = (UniqueConstraint("workspace_id", "vector_kind", "logical_id", name="uq_active_vector_pointer"),)
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "vector_kind", "logical_id", name="uq_active_vector_pointer"
+        ),
+    )
 
     pointer_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -254,7 +270,9 @@ class VectorPointer(Base):
 
 class ExtractionCache(Base):
     __tablename__ = "extraction_cache"
-    __table_args__ = (UniqueConstraint("workspace_id", "cache_key", name="uq_extraction_cache_key"),)
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "cache_key", name="uq_extraction_cache_key"),
+    )
 
     cache_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -337,9 +355,7 @@ class ReindexJob(Base):
 
 class ReindexJobItem(Base):
     __tablename__ = "reindex_job_items"
-    __table_args__ = (
-        UniqueConstraint("job_id", "document_id", name="uq_reindex_job_document"),
-    )
+    __table_args__ = (UniqueConstraint("job_id", "document_id", name="uq_reindex_job_document"),)
 
     item_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     job_id: Mapped[str] = mapped_column(ForeignKey("reindex_jobs.job_id"), nullable=False)
@@ -347,4 +363,6 @@ class ReindexJobItem(Base):
     state: Mapped[str] = mapped_column(String(32), nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

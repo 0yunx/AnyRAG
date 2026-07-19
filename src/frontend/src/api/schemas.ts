@@ -100,6 +100,46 @@ export const localRerankerStatusSchema = z.object({
   error_code: z.string().nullable(),
 })
 
+export const dependencyHealthSchema = z.object({
+  status: z.enum(["ok", "unavailable"]),
+  required: z.boolean(),
+  latency_ms: z.number().int().nonnegative(),
+  error_code: z.string().nullable(),
+  message: z.string().nullable().optional(),
+  last_success: z.string().nullable().optional(),
+})
+
+export const healthReportSchema = z.object({
+  status: z.enum(["healthy", "degraded", "unready"]),
+  ready: z.boolean(),
+  checked_at: z.string(),
+  failures: z.array(z.string()),
+  checks: z.record(z.string(), dependencyHealthSchema),
+})
+
+export const reindexItemSchema = z.object({
+  document_id: z.string(),
+  state: z.string(),
+  retry_count: z.number().int().nonnegative(),
+  error_code: z.string().nullable(),
+  updated_at: z.string(),
+})
+
+export const reindexJobSchema = z.object({
+  job_id: z.string(),
+  state: z.string(),
+  total: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  running: z.number().int().nonnegative(),
+  succeeded: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  progress: z.number().int().min(0).max(100),
+  created_at: z.string(),
+  updated_at: z.string(),
+  finished_at: z.string().nullable(),
+  items: z.array(reindexItemSchema),
+})
+
 export type RagResponse = z.infer<typeof ragResponseSchema>
 export type RetrievalMode = z.infer<typeof retrievalModeSchema>
 export type DocumentSummary = z.infer<typeof documentSummarySchema>
@@ -107,3 +147,5 @@ export type DocumentDetail = z.infer<typeof documentDetailSchema>
 export type TraceSummary = z.infer<typeof traceSummarySchema>
 export type TraceDetail = z.infer<typeof traceDetailSchema>
 export type LocalRerankerStatus = z.infer<typeof localRerankerStatusSchema>
+export type HealthReport = z.infer<typeof healthReportSchema>
+export type ReindexJob = z.infer<typeof reindexJobSchema>

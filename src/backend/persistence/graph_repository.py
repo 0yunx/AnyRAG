@@ -6,9 +6,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal, cast
 from uuid import uuid4
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from backend.core.contracts import MarkdownChunk
 from backend.core.graph import (
@@ -30,10 +35,13 @@ from backend.persistence.models import (
     ExtractionCache as ExtractionCacheRecord,
     GcLease,
     GcJob,
+    ReindexJob,
+    ReindexJobItem,
     RelationChunkEvidence,
     RelationRecord,
     RelationRevision,
     VectorPointer,
+    WorkerStatus,
     Workspace,
 )
 from backend.vector_store.contracts import VectorKind
@@ -173,6 +181,47 @@ class RelationAggregateWrite:
     physical_id: str
 
 
+@dataclass(frozen=True)
+class ReindexJobItemSnapshot:
+    item_id: str
+    document_id: str
+    state: str
+    retry_count: int
+    error_code: str | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ReindexJobSnapshot:
+    job_id: str
+    state: str
+    requested_by: str
+    created_at: datetime
+    updated_at: datetime
+    finished_at: datetime | None
+    items: tuple[ReindexJobItemSnapshot, ...]
+
+
+@dataclass(frozen=True)
+class ReindexItemClaim:
+    item_id: str
+    job_id: str
+    document_id: str
+    retry_count: int
+    claim_token: str
+    claimed_at: datetime
+
+
+@dataclass(frozen=True)
+class WorkerStatusSnapshot:
+    worker_id: str
+    worker_kind: str
+    last_heartbeat_at: datetime
+    last_success_at: datetime | None
+    status: str
+    error_code: str | None
+
+
 def async_database_url(database_url: str) -> str:
     if database_url.startswith("sqlite+aiosqlite:///"):
         return database_url
@@ -258,12 +307,16 @@ class AsyncGraphRepository:
         try:
             async with self._sessions() as session:
                 rows = (
-                    await session.execute(
-                        select(DocumentState)
-                        .where(DocumentState.workspace_id == self.workspace_id)
-                        .order_by(DocumentState.updated_at.desc())
+                    (
+                        await session.execute(
+                            select(DocumentState)
+                            .where(DocumentState.workspace_id == self.workspace_id)
+                            .order_by(DocumentState.updated_at.desc())
+                        )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 return tuple(self._document_record(row) for row in rows)
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not list document state.") from error
@@ -652,9 +705,7 @@ class AsyncGraphRepository:
 
                 relation_rows: dict[str, RelationRecord] = {}
                 for relation_write in relations:
-                    relation_pk = stable_hash(
-                        f"{self.workspace_id}\0{relation_write.relation_id}"
-                    )
+                    relation_pk = stable_hash(f"{self.workspace_id}\0{relation_write.relation_id}")
                     relation = await session.get(RelationRecord, relation_pk)
                     if relation is None:
                         relation = RelationRecord(
@@ -718,9 +769,7 @@ class AsyncGraphRepository:
                     )
                 for relation_item in relation_evidence:
                     chunk = chunks_by_id.get(relation_item.chunk_id)
-                    relation_id = relation_logical_id(
-                        relation_item.source, relation_item.target
-                    )
+                    relation_id = relation_logical_id(relation_item.source, relation_item.target)
                     relation = relation_rows.get(relation_id)
                     if chunk is None or relation is None:
                         raise GraphMetadataStoreError(
@@ -787,9 +836,7 @@ class AsyncGraphRepository:
                         now=now,
                         gc_retention=gc_retention,
                     )
-                    await self._activate_aggregate_revision(
-                        session, pointer=pointer, now=now
-                    )
+                    await self._activate_aggregate_revision(session, pointer=pointer, now=now)
                 for tombstone in tombstones:
                     await self._tombstone_logical_record(
                         session,
@@ -869,25 +916,29 @@ class AsyncGraphRepository:
         try:
             async with self._sessions.begin() as session:
                 rows = (
-                    await session.execute(
-                        select(DocumentGeneration)
-                        .outerjoin(
-                            DocumentLease,
-                            (DocumentLease.workspace_id == DocumentGeneration.workspace_id)
-                            & (DocumentLease.document_id == DocumentGeneration.document_id),
+                    (
+                        await session.execute(
+                            select(DocumentGeneration)
+                            .outerjoin(
+                                DocumentLease,
+                                (DocumentLease.workspace_id == DocumentGeneration.workspace_id)
+                                & (DocumentLease.document_id == DocumentGeneration.document_id),
+                            )
+                            .where(
+                                DocumentGeneration.workspace_id == self.workspace_id,
+                                DocumentGeneration.state.in_(("PREPARING", "VECTOR_WRITTEN")),
+                                or_(
+                                    DocumentLease.lease_id.is_(None),
+                                    DocumentLease.expires_at <= now,
+                                ),
+                            )
+                            .order_by(DocumentGeneration.updated_at)
+                            .limit(limit)
                         )
-                        .where(
-                            DocumentGeneration.workspace_id == self.workspace_id,
-                            DocumentGeneration.state.in_(("PREPARING", "VECTOR_WRITTEN")),
-                            or_(
-                                DocumentLease.lease_id.is_(None),
-                                DocumentLease.expires_at <= now,
-                            ),
-                        )
-                        .order_by(DocumentGeneration.updated_at)
-                        .limit(limit)
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 for row in rows:
                     row.state = "FAILED"
                     row.error_code = "abandoned_generation"
@@ -909,6 +960,431 @@ class AsyncGraphRepository:
                 return len(rows)
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not recover abandoned generations.") from error
+
+    async def create_reindex_job(
+        self,
+        document_ids: Sequence[str],
+        *,
+        requested_by: str = "admin",
+        job_id: str | None = None,
+    ) -> ReindexJobSnapshot:
+        """Persist an explicit per-document reindex plan before any work begins."""
+        if not requested_by.strip():
+            raise ValueError("Reindex requester must not be blank.")
+        normalized = tuple(dict.fromkeys(document_id.strip() for document_id in document_ids))
+        if any(not document_id for document_id in normalized):
+            raise ValueError("Reindex document IDs must not be blank.")
+        now = datetime.now(timezone.utc)
+        selected_job_id = job_id or uuid4().hex
+        initial_state = "PENDING" if normalized else "COMPLETED"
+        try:
+            async with self._sessions.begin() as session:
+                session.add(
+                    ReindexJob(
+                        job_id=selected_job_id,
+                        workspace_id=self.workspace_id,
+                        state=initial_state,
+                        requested_by=requested_by[:255],
+                        created_at=now,
+                        updated_at=now,
+                        finished_at=now if not normalized else None,
+                    )
+                )
+                for document_id in normalized:
+                    session.add(
+                        ReindexJobItem(
+                            item_id=stable_hash(
+                                f"{self.workspace_id}\0{selected_job_id}\0{document_id}"
+                            ),
+                            job_id=selected_job_id,
+                            document_id=document_id[:255],
+                            state="PENDING",
+                            retry_count=0,
+                            error_code=None,
+                            claim_token=None,
+                            claimed_by=None,
+                            updated_at=now,
+                        )
+                    )
+        except IntegrityError as error:
+            raise GraphMetadataStoreError("The reindex job already exists.") from error
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not create the reindex job.") from error
+        snapshot = await self.get_reindex_job(selected_job_id)
+        if snapshot is None:  # pragma: no cover - transaction visibility invariant
+            raise GraphMetadataStoreError("SQL did not retain the reindex job.")
+        return snapshot
+
+    async def get_reindex_job(self, job_id: str) -> ReindexJobSnapshot | None:
+        try:
+            async with self._sessions() as session:
+                job = await session.scalar(
+                    select(ReindexJob).where(
+                        ReindexJob.workspace_id == self.workspace_id,
+                        ReindexJob.job_id == job_id,
+                    )
+                )
+                if job is None:
+                    return None
+                items = (
+                    (
+                        await session.execute(
+                            select(ReindexJobItem)
+                            .where(ReindexJobItem.job_id == job.job_id)
+                            .order_by(ReindexJobItem.item_id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                return ReindexJobSnapshot(
+                    job_id=job.job_id,
+                    state=job.state,
+                    requested_by=job.requested_by,
+                    created_at=_utc(job.created_at),
+                    updated_at=_utc(job.updated_at),
+                    finished_at=_utc(job.finished_at) if job.finished_at else None,
+                    items=tuple(
+                        ReindexJobItemSnapshot(
+                            item_id=item.item_id,
+                            document_id=item.document_id,
+                            state=item.state,
+                            retry_count=item.retry_count,
+                            error_code=item.error_code,
+                            updated_at=_utc(item.updated_at),
+                        )
+                        for item in items
+                    ),
+                )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read the reindex job.") from error
+
+    async def claim_reindex_items(
+        self,
+        *,
+        worker_id: str,
+        limit: int,
+        max_retries: int = 3,
+        stale_after: timedelta = timedelta(minutes=2),
+    ) -> tuple[ReindexItemClaim, ...]:
+        """CAS-claim resumable items and invalidate claims abandoned by crashed workers."""
+        if not worker_id or limit < 1 or max_retries < 1 or stale_after <= timedelta(0):
+            raise ValueError("Reindex claim settings are invalid.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await session.execute(
+                    update(ReindexJobItem)
+                    .where(
+                        ReindexJobItem.state == "RUNNING",
+                        ReindexJobItem.updated_at <= now - stale_after,
+                        ReindexJobItem.job_id.in_(
+                            select(ReindexJob.job_id).where(
+                                ReindexJob.workspace_id == self.workspace_id
+                            )
+                        ),
+                    )
+                    .values(
+                        state="PENDING",
+                        error_code="worker_interrupted",
+                        claim_token=None,
+                        claimed_by=None,
+                        updated_at=now,
+                    )
+                )
+                candidates = (
+                    (
+                        await session.execute(
+                            select(ReindexJobItem)
+                            .join(ReindexJob, ReindexJob.job_id == ReindexJobItem.job_id)
+                            .where(
+                                ReindexJob.workspace_id == self.workspace_id,
+                                ReindexJob.state.in_(("PENDING", "RUNNING")),
+                                or_(
+                                    ReindexJobItem.state == "PENDING",
+                                    (
+                                        (ReindexJobItem.state == "FAILED")
+                                        & (ReindexJobItem.retry_count < max_retries)
+                                    ),
+                                ),
+                            )
+                            .order_by(ReindexJob.created_at, ReindexJobItem.updated_at)
+                            .limit(limit * 2)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                claims: list[ReindexItemClaim] = []
+                for item in candidates:
+                    if len(claims) >= limit:
+                        break
+                    previous_state = item.state
+                    claim_token = uuid4().hex
+                    result = await session.execute(
+                        update(ReindexJobItem)
+                        .where(
+                            ReindexJobItem.item_id == item.item_id,
+                            ReindexJobItem.state == previous_state,
+                        )
+                        .values(
+                            state="RUNNING",
+                            error_code=None,
+                            claim_token=claim_token,
+                            claimed_by=worker_id[:255],
+                            updated_at=now,
+                        )
+                    )
+                    if _rowcount(result) != 1:
+                        continue
+                    await session.execute(
+                        update(ReindexJob)
+                        .where(
+                            ReindexJob.job_id == item.job_id,
+                            ReindexJob.workspace_id == self.workspace_id,
+                            ReindexJob.state.in_(("PENDING", "RUNNING")),
+                        )
+                        .values(state="RUNNING", updated_at=now, finished_at=None)
+                    )
+                    claims.append(
+                        ReindexItemClaim(
+                            item_id=item.item_id,
+                            job_id=item.job_id,
+                            document_id=item.document_id,
+                            retry_count=item.retry_count,
+                            claim_token=claim_token,
+                            claimed_at=now,
+                        )
+                    )
+                return tuple(claims)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not claim reindex work.") from error
+
+    async def renew_reindex_item_claim(self, claim: ReindexItemClaim) -> ReindexItemClaim:
+        """Renew one live claim without changing its portable fencing token."""
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(ReindexJobItem)
+                    .where(
+                        ReindexJobItem.item_id == claim.item_id,
+                        ReindexJobItem.job_id == claim.job_id,
+                        ReindexJobItem.state == "RUNNING",
+                        ReindexJobItem.claim_token == claim.claim_token,
+                    )
+                    .values(updated_at=now)
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError("The reindex item claim is stale.")
+            return ReindexItemClaim(
+                item_id=claim.item_id,
+                job_id=claim.job_id,
+                document_id=claim.document_id,
+                retry_count=claim.retry_count,
+                claim_token=claim.claim_token,
+                claimed_at=now,
+            )
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not renew reindex work.") from error
+
+    async def mark_reindex_item_succeeded(
+        self, claim: ReindexItemClaim, *, max_retries: int = 3
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(ReindexJobItem)
+                    .where(
+                        ReindexJobItem.item_id == claim.item_id,
+                        ReindexJobItem.job_id == claim.job_id,
+                        ReindexJobItem.state == "RUNNING",
+                        ReindexJobItem.claim_token == claim.claim_token,
+                    )
+                    .values(
+                        state="SUCCEEDED",
+                        error_code=None,
+                        claim_token=None,
+                        claimed_by=None,
+                        updated_at=now,
+                    )
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError("The reindex item claim is stale.")
+                await self._refresh_reindex_job(session, claim.job_id, now, max_retries)
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not complete reindex work.") from error
+
+    async def mark_reindex_item_failed(
+        self,
+        claim: ReindexItemClaim,
+        *,
+        error_code: str,
+        max_retries: int = 3,
+    ) -> None:
+        if not error_code:
+            raise ValueError("Reindex failure code must not be blank.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(ReindexJobItem)
+                    .where(
+                        ReindexJobItem.item_id == claim.item_id,
+                        ReindexJobItem.job_id == claim.job_id,
+                        ReindexJobItem.state == "RUNNING",
+                        ReindexJobItem.claim_token == claim.claim_token,
+                    )
+                    .values(
+                        state="FAILED",
+                        retry_count=claim.retry_count + 1,
+                        error_code=error_code[:128],
+                        claim_token=None,
+                        claimed_by=None,
+                        updated_at=now,
+                    )
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError("The reindex item claim is stale.")
+                await self._refresh_reindex_job(session, claim.job_id, now, max_retries)
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not record reindex failure.") from error
+
+    async def heartbeat_worker(
+        self,
+        *,
+        worker_id: str,
+        worker_kind: str,
+        status: str,
+        error_code: str | None = None,
+        successful: bool = False,
+    ) -> None:
+        if not worker_id or not worker_kind or not status:
+            raise ValueError("Worker heartbeat identity and status must not be blank.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                row = await session.get(WorkerStatus, worker_id)
+                if row is None:
+                    session.add(
+                        WorkerStatus(
+                            worker_id=worker_id,
+                            workspace_id=self.workspace_id,
+                            worker_kind=worker_kind[:64],
+                            last_heartbeat_at=now,
+                            last_success_at=now if successful else None,
+                            status=status[:32],
+                            error_code=error_code[:128] if error_code else None,
+                        )
+                    )
+                else:
+                    row.workspace_id = self.workspace_id
+                    row.worker_kind = worker_kind[:64]
+                    row.last_heartbeat_at = now
+                    if successful:
+                        row.last_success_at = now
+                    row.status = status[:32]
+                    row.error_code = error_code[:128] if error_code else None
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not record the worker heartbeat.") from error
+
+    async def get_worker_status(self, worker_kind: str) -> WorkerStatusSnapshot | None:
+        try:
+            async with self._sessions() as session:
+                row = await session.scalar(
+                    select(WorkerStatus)
+                    .where(
+                        WorkerStatus.workspace_id == self.workspace_id,
+                        WorkerStatus.worker_kind == worker_kind,
+                    )
+                    .order_by(WorkerStatus.last_heartbeat_at.desc())
+                    .limit(1)
+                )
+                if row is None:
+                    return None
+                return WorkerStatusSnapshot(
+                    worker_id=row.worker_id,
+                    worker_kind=row.worker_kind,
+                    last_heartbeat_at=_utc(row.last_heartbeat_at),
+                    last_success_at=_utc(row.last_success_at) if row.last_success_at else None,
+                    status=row.status,
+                    error_code=row.error_code,
+                )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read worker status.") from error
+
+    async def recovery_backlog(
+        self, *, reindex_stale_after: timedelta = timedelta(minutes=2)
+    ) -> int:
+        """Count abandoned graph generations and stale reindex claims without mutating them."""
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions() as session:
+                generation_count = await session.scalar(
+                    select(func.count())
+                    .select_from(DocumentGeneration)
+                    .outerjoin(
+                        DocumentLease,
+                        (DocumentLease.workspace_id == DocumentGeneration.workspace_id)
+                        & (DocumentLease.document_id == DocumentGeneration.document_id),
+                    )
+                    .where(
+                        DocumentGeneration.workspace_id == self.workspace_id,
+                        DocumentGeneration.state.in_(("PREPARING", "VECTOR_WRITTEN")),
+                        or_(
+                            DocumentLease.lease_id.is_(None),
+                            DocumentLease.expires_at <= now,
+                        ),
+                    )
+                )
+                reindex_count = await session.scalar(
+                    select(func.count())
+                    .select_from(ReindexJobItem)
+                    .join(ReindexJob, ReindexJob.job_id == ReindexJobItem.job_id)
+                    .where(
+                        ReindexJob.workspace_id == self.workspace_id,
+                        ReindexJobItem.state == "RUNNING",
+                        ReindexJobItem.updated_at <= now - reindex_stale_after,
+                    )
+                )
+                return int(generation_count or 0) + int(reindex_count or 0)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not inspect the recovery backlog.") from error
+
+    @staticmethod
+    async def _refresh_reindex_job(
+        session: AsyncSession,
+        job_id: str,
+        now: datetime,
+        max_retries: int,
+    ) -> None:
+        items = (
+            (await session.execute(select(ReindexJobItem).where(ReindexJobItem.job_id == job_id)))
+            .scalars()
+            .all()
+        )
+        if items and all(item.state == "SUCCEEDED" for item in items):
+            state, finished_at = "COMPLETED", now
+        elif items and all(
+            item.state == "SUCCEEDED"
+            or (item.state == "FAILED" and item.retry_count >= max_retries)
+            for item in items
+        ):
+            state, finished_at = "PARTIAL_FAILED", now
+        else:
+            state, finished_at = "RUNNING", None
+        await session.execute(
+            update(ReindexJob)
+            .where(ReindexJob.job_id == job_id)
+            .values(state=state, updated_at=now, finished_at=finished_at)
+        )
 
     async def acquire_gc_lease(
         self,
@@ -996,15 +1472,19 @@ class AsyncGraphRepository:
                     .values(state="GC_PENDING", next_retry_at=None, updated_at=now)
                 )
                 candidates = (
-                    await session.execute(
-                        select(GcJob)
-                        .where(
-                            GcJob.workspace_id == self.workspace_id,
-                            GcJob.state.in_(("GC_PENDING", "GC_FAILED")),
+                    (
+                        await session.execute(
+                            select(GcJob)
+                            .where(
+                                GcJob.workspace_id == self.workspace_id,
+                                GcJob.state.in_(("GC_PENDING", "GC_FAILED")),
+                            )
+                            .order_by(GcJob.created_at.desc())
                         )
-                        .order_by(GcJob.created_at.desc())
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 grouped: dict[tuple[str, str], list[GcJob]] = {}
                 for job in candidates:
                     grouped.setdefault((job.vector_kind, job.logical_id), []).append(job)
@@ -1027,10 +1507,7 @@ class AsyncGraphRepository:
                         len(claims) >= limit
                         or job.rollback_protected
                         or _utc(job.eligible_at) > now
-                        or (
-                            job.next_retry_at is not None
-                            and _utc(job.next_retry_at) > now
-                        )
+                        or (job.next_retry_at is not None and _utc(job.next_retry_at) > now)
                     ):
                         continue
                     pointer = active_pointers[(job.vector_kind, job.logical_id)]
@@ -1056,9 +1533,7 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not claim GC jobs.") from error
 
-    async def gc_job_ready_for_delete(
-        self, *, grant: GcLeaseGrant, job_id: str
-    ) -> bool:
+    async def gc_job_ready_for_delete(self, *, grant: GcLeaseGrant, job_id: str) -> bool:
         now = datetime.now(timezone.utc)
         try:
             async with self._sessions.begin() as session:
@@ -1087,9 +1562,7 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not recheck the GC job.") from error
 
-    async def mark_gc_job_succeeded(
-        self, *, grant: GcLeaseGrant, job_id: str
-    ) -> None:
+    async def mark_gc_job_succeeded(self, *, grant: GcLeaseGrant, job_id: str) -> None:
         now = datetime.now(timezone.utc)
         try:
             async with self._sessions.begin() as session:
@@ -1101,7 +1574,9 @@ class AsyncGraphRepository:
                         GcJob.job_id == job_id,
                         GcJob.state == "GC_RUNNING",
                     )
-                    .values(state="GC_COMPLETE", error_code=None, next_retry_at=None, updated_at=now)
+                    .values(
+                        state="GC_COMPLETE", error_code=None, next_retry_at=None, updated_at=now
+                    )
                 )
                 if _rowcount(result) != 1:
                     raise StaleFencingTokenError("The GC job is no longer owned by this worker.")
@@ -1170,11 +1645,11 @@ class AsyncGraphRepository:
                     for row in rows
                 )
         except SQLAlchemyError as error:
-            raise GraphMetadataStoreError("SQL could not load active authoritative chunks.") from error
+            raise GraphMetadataStoreError(
+                "SQL could not load active authoritative chunks."
+            ) from error
 
-    async def document_graph_ids(
-        self, document_id: str
-    ) -> tuple[set[str], set[str]]:
+    async def document_graph_ids(self, document_id: str) -> tuple[set[str], set[str]]:
         """Return logical graph IDs contributed by the document's active generation."""
         try:
             async with self._sessions() as session:
@@ -1274,9 +1749,7 @@ class AsyncGraphRepository:
                     )
                 )
                 return tuple(
-                    EntityEvidence(
-                        chunk_id, name, entity_type, description, evidence_text
-                    )
+                    EntityEvidence(chunk_id, name, entity_type, description, evidence_text)
                     for name, entity_type, description, evidence_text, chunk_id in rows
                 )
         except SQLAlchemyError as error:
@@ -1364,7 +1837,9 @@ class AsyncGraphRepository:
                 rows = await session.scalars(statement)
                 return set(rows)
         except SQLAlchemyError as error:
-            raise GraphMetadataStoreError("SQL could not validate active vector pointers.") from error
+            raise GraphMetadataStoreError(
+                "SQL could not validate active vector pointers."
+            ) from error
 
     async def source_chunk_ids(
         self, *, kind: Literal["entity", "relation"], logical_ids: Sequence[str]
@@ -1377,7 +1852,10 @@ class AsyncGraphRepository:
                 if kind == "entity":
                     rows = await session.execute(
                         select(EntityRecord.entity_id, ChunkRecord.chunk_id)
-                        .join(EntityChunkEvidence, EntityChunkEvidence.entity_pk == EntityRecord.entity_pk)
+                        .join(
+                            EntityChunkEvidence,
+                            EntityChunkEvidence.entity_pk == EntityRecord.entity_pk,
+                        )
                         .join(ChunkRecord, ChunkRecord.chunk_pk == EntityChunkEvidence.chunk_pk)
                         .join(
                             DocumentState,

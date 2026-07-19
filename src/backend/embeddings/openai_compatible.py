@@ -38,6 +38,8 @@ class AsyncEmbeddingClient(Protocol):
 
     async def embed_texts(self, *, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
 
+    async def ping(self) -> None: ...
+
 
 def validate_embedding_vectors(*, texts: Sequence[str], vectors: Sequence[Sequence[float]]) -> None:
     """Accept only ordered, finite BGE-M3 vectors of the fixed MVP dimension."""
@@ -63,7 +65,9 @@ class OpenAICompatibleEmbeddingClient:
         try:
             response = self._client.embeddings.create(model=self._model, input=list(texts))
         except Exception as error:
-            raise EmbeddingProviderUnavailableError("The embedding provider is unavailable.") from error
+            raise EmbeddingProviderUnavailableError(
+                "The embedding provider is unavailable."
+            ) from error
         vectors = tuple(item.embedding for item in response.data)
         validate_embedding_vectors(texts=texts, vectors=vectors)
         return vectors
@@ -94,6 +98,14 @@ class AsyncOpenAICompatibleEmbeddingClient:
         validate_embedding_vectors(texts=texts, vectors=vectors)
         return vectors
 
+    async def ping(self) -> None:
+        try:
+            await self._client.models.list()
+        except Exception as error:
+            raise EmbeddingProviderUnavailableError(
+                "The embedding provider is unavailable."
+            ) from error
+
 
 def build_async_embedding_client(settings: EmbeddingSettings) -> AsyncEmbeddingClient:
     return AsyncOpenAICompatibleEmbeddingClient(settings)
@@ -123,4 +135,6 @@ class OpenAICompatibleLlamaIndexEmbedding(BaseEmbedding):
 
 def build_llamaindex_embedding(settings: EmbeddingSettings) -> BaseEmbedding:
     """Return an explicitly injected LlamaIndex embedding model without global settings."""
-    return OpenAICompatibleLlamaIndexEmbedding(settings=settings, client=build_embedding_client(settings))
+    return OpenAICompatibleLlamaIndexEmbedding(
+        settings=settings, client=build_embedding_client(settings)
+    )

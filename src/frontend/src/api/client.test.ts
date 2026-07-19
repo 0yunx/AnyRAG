@@ -73,4 +73,68 @@ describe("api client", () => {
       expect.objectContaining({ headers: { "X-Admin-Token": "secret" } }),
     )
   })
+
+  it("validates reindex progress and keeps authorization in headers", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            job_id: "job-1",
+            state: "PENDING",
+            total: 1,
+            pending: 1,
+            running: 0,
+            succeeded: 0,
+            failed: 0,
+            progress: 0,
+            created_at: "2026-07-19T00:00:00+00:00",
+            updated_at: "2026-07-19T00:00:00+00:00",
+            finished_at: null,
+            items: [],
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    await api.operations.reindex("secret", ["doc-1"])
+
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/admin/reindex",
+      expect.objectContaining({
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": "secret",
+        },
+        body: JSON.stringify({ document_ids: ["doc-1"] }),
+      }),
+    )
+  })
+
+  it("returns an unready health report carried by HTTP 503", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "unready",
+            ready: false,
+            checked_at: "2026-07-19T00:00:00+00:00",
+            failures: ["sqlite:dependency_unavailable"],
+            checks: {
+              sqlite: {
+                status: "unavailable",
+                required: true,
+                latency_ms: 1,
+                error_code: "dependency_unavailable",
+                message: "Dependency check failed.",
+                last_success: null,
+              },
+            },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    const result = await api.operations.health("secret")
+
+    expect(result.data.ready).toBe(false)
+    expect(result.data.checks.sqlite.required).toBe(true)
+  })
 })

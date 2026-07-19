@@ -5,6 +5,7 @@ import {
   Search,
   ShieldCheck,
   TerminalSquare,
+  Wrench,
 } from "lucide-react"
 import {
   NavLink,
@@ -17,12 +18,14 @@ import { DocumentPage } from "../features/documents/DocumentPage"
 import { QueryPage } from "../features/query/QueryPage"
 import { TracePage } from "../features/traces/TracePage"
 import { RerankerPage } from "../features/reranker/RerankerPage"
+import { OperationsPage } from "../features/operations/OperationsPage"
 
 const nav = [
   { to: "/query", label: "查询调试", icon: Search },
   { to: "/documents", label: "文档管理", icon: Database },
   { to: "/traces", label: "调用记录", icon: Activity },
   { to: "/reranker", label: "本地排序器", icon: ShieldCheck },
+  { to: "/operations", label: "运行维护", icon: Wrench },
 ]
 
 function Shell() {
@@ -71,6 +74,7 @@ const router = createBrowserRouter([
       { path: "documents", element: <DocumentPage /> },
       { path: "traces", element: <TracePage /> },
       { path: "reranker", element: <RerankerPage /> },
+      { path: "operations", element: <OperationsPage /> },
     ],
   },
 ])

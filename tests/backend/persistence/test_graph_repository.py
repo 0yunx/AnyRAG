@@ -9,6 +9,7 @@ from uuid import uuid4
 from alembic import command
 from alembic.config import Config
 import pytest
+from sqlalchemy import update
 
 from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
 from backend.persistence.graph_repository import (
@@ -18,7 +19,7 @@ from backend.persistence.graph_repository import (
     StaleFencingTokenError,
     VectorPointerUpdate,
 )
-from backend.persistence.models import GcJob
+from backend.persistence.models import GcJob, ReindexJobItem
 from backend.persistence.extraction_cache import SqlLlmCache
 
 
@@ -157,9 +158,7 @@ def test_gc_lease_fences_jobs_and_retains_recent_versions(tmp_path: Path) -> Non
                             eligible_at=now - timedelta(hours=25),
                             rollback_protected=True,
                             created_at=now - timedelta(hours=index + 1),
-                            updated_at=(
-                                now - timedelta(minutes=3) if index == 2 else now
-                            ),
+                            updated_at=(now - timedelta(minutes=3) if index == 2 else now),
                         )
                     )
             grant = await repository.acquire_gc_lease(owner_id="gc-a")
@@ -168,11 +167,89 @@ def test_gc_lease_fences_jobs_and_retains_recent_versions(tmp_path: Path) -> Non
             claims = await repository.claim_gc_jobs(grant=grant, retention_versions=2)
             assert len(claims) == 1
             assert claims[0].physical_id == "physical-2"
-            assert await repository.gc_job_ready_for_delete(
-                grant=grant, job_id=claims[0].job_id
-            )
+            assert await repository.gc_job_ready_for_delete(grant=grant, job_id=claims[0].job_id)
             await repository.mark_gc_job_succeeded(grant=grant, job_id=claims[0].job_id)
             assert await repository.release_gc_lease(grant)
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_reindex_jobs_resume_with_cas_and_record_partial_success(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'reindex.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        resumed_repository: AsyncGraphRepository | None = None
+        try:
+            job = await repository.create_reindex_job(
+                ["doc-a", "doc-b", "doc-a"], requested_by="admin"
+            )
+            assert job.state == "PENDING"
+            assert {item.document_id for item in job.items} == {"doc-a", "doc-b"}
+
+            first_claim = (
+                await repository.claim_reindex_items(worker_id="worker-a", limit=1, max_retries=1)
+            )[0]
+            renewed_claim = await repository.renew_reindex_item_claim(first_claim)
+            assert renewed_claim.claim_token == first_claim.claim_token
+            assert renewed_claim.claimed_at >= first_claim.claimed_at
+            first_claim = renewed_claim
+            async with repository._sessions.begin() as session:
+                await session.execute(
+                    update(ReindexJobItem)
+                    .where(ReindexJobItem.item_id == first_claim.item_id)
+                    .values(updated_at=datetime.now(timezone.utc) - timedelta(minutes=3))
+                )
+            resumed_repository = AsyncGraphRepository(database_url)
+            resumed_claims = await resumed_repository.claim_reindex_items(
+                worker_id="worker-b", limit=2, max_retries=1
+            )
+            resumed = next(
+                claim for claim in resumed_claims if claim.item_id == first_claim.item_id
+            )
+            assert resumed.claim_token != first_claim.claim_token
+            with pytest.raises(StaleFencingTokenError):
+                await repository.mark_reindex_item_succeeded(first_claim, max_retries=1)
+            await resumed_repository.mark_reindex_item_succeeded(resumed, max_retries=1)
+
+            second_claim = next(
+                claim for claim in resumed_claims if claim.item_id != first_claim.item_id
+            )
+            await resumed_repository.mark_reindex_item_failed(
+                second_claim, error_code="indexing_unavailable", max_retries=1
+            )
+            finished = await resumed_repository.get_reindex_job(job.job_id)
+            assert finished is not None and finished.state == "PARTIAL_FAILED"
+            assert sorted(item.state for item in finished.items) == ["FAILED", "SUCCEEDED"]
+            assert next(item for item in finished.items if item.state == "FAILED").retry_count == 1
+        finally:
+            if resumed_repository is not None:
+                await resumed_repository.close()
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_worker_heartbeat_and_recovery_backlog_are_workspace_scoped(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'worker.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        try:
+            await repository.heartbeat_worker(
+                worker_id="worker-a",
+                worker_kind="reindex",
+                status="IDLE",
+                successful=True,
+            )
+            worker = await repository.get_worker_status("reindex")
+            assert worker is not None
+            assert worker.status == "IDLE" and worker.last_success_at is not None
+            assert await repository.recovery_backlog() == 0
         finally:
             await repository.close()
 

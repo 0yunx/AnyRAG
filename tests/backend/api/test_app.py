@@ -1,6 +1,7 @@
 """API tests exercise injected services only; they never construct providers or stores."""
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
 
@@ -16,6 +17,7 @@ from backend.core.contracts import (
 )
 from backend.logging import InvocationContext
 from backend.health import DependencyProbe, HealthProbeError, HealthService
+from backend.persistence.graph_repository import ReindexJobItemSnapshot, ReindexJobSnapshot
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.rerankers.local_installer import (
@@ -41,9 +43,7 @@ class FakeAnswerWorkflow:
 
 
 class ToolCallingRuntime:
-    async def run(
-        self, *, question: str, rag_tool: RagTool, context: InvocationContext
-    ) -> None:
+    async def run(self, *, question: str, rag_tool: RagTool, context: InvocationContext) -> None:
         assert context.trace_id
         await rag_tool(question)
 
@@ -104,8 +104,41 @@ class FakeLocalReranker:
         return None
 
 
+class FakeReindexService:
+    def __init__(self) -> None:
+        self.created: list[list[str] | None] = []
+        now = datetime.now(timezone.utc)
+        self.job = ReindexJobSnapshot(
+            job_id="job-1",
+            state="RUNNING",
+            requested_by="admin",
+            created_at=now,
+            updated_at=now,
+            finished_at=None,
+            items=(
+                ReindexJobItemSnapshot(
+                    item_id="item-1",
+                    document_id="doc-1",
+                    state="FAILED",
+                    retry_count=1,
+                    error_code="indexing_unavailable",
+                    updated_at=now,
+                ),
+            ),
+        )
+
+    async def create_job(self, document_ids: list[str] | None = None) -> ReindexJobSnapshot:
+        self.created.append(document_ids)
+        return self.job
+
+    async def status(self, job_id: str) -> ReindexJobSnapshot | None:
+        return self.job if job_id == self.job.job_id else None
+
+
 def _answer() -> RagAnswer:
-    return RagAnswer("answered", "Grounded answer", [RagSource("doc", "chunk", "guide.md", 0.7, "excerpt")])
+    return RagAnswer(
+        "answered", "Grounded answer", [RagSource("doc", "chunk", "guide.md", 0.7, "excerpt")]
+    )
 
 
 def _client(
@@ -126,7 +159,9 @@ def _client(
 
 
 def test_agent_chat_returns_grounded_sources_and_request_id() -> None:
-    response = _client(_answer()).post("/agent/chat", json={"question": "What is indexed?", "similarity_top_k": 2})
+    response = _client(_answer()).post(
+        "/agent/chat", json={"question": "What is indexed?", "similarity_top_k": 2}
+    )
 
     assert response.status_code == 200
     assert response.json()["sources"][0]["source_path"] == "guide.md"
@@ -136,9 +171,7 @@ def test_agent_chat_returns_grounded_sources_and_request_id() -> None:
 def test_retrieval_mode_is_additive_and_defaults_to_mix() -> None:
     rag = FakeAnswerWorkflow(_answer())
     agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
-    client = TestClient(
-        create_app(AppServices(rag, agent, rerank_candidate_top_k=20))
-    )
+    client = TestClient(create_app(AppServices(rag, agent, rerank_candidate_top_k=20)))
 
     explicit = client.post(
         "/rag/ask", json={"question": "What is indexed?", "retrieval_mode": "entity"}
@@ -153,7 +186,9 @@ def test_retrieval_mode_is_additive_and_defaults_to_mix() -> None:
 
 def test_agent_chat_rejects_invalid_input_and_maps_unavailable_failure() -> None:
     invalid = _client(_answer()).post("/agent/chat", json={"question": ""})
-    unavailable = _client(RagSynthesisError("provider payload must remain private")).post("/rag/ask", json={"question": "What is indexed?"})
+    unavailable = _client(RagSynthesisError("provider payload must remain private")).post(
+        "/rag/ask", json={"question": "What is indexed?"}
+    )
 
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "validation_error"
@@ -165,7 +200,9 @@ def test_routes_reject_final_count_above_reranker_candidates() -> None:
     client = _client(_answer())
 
     direct = client.post("/rag/ask", json={"question": "What is indexed?", "similarity_top_k": 21})
-    agent = client.post("/agent/chat", json={"question": "What is indexed?", "similarity_top_k": 21})
+    agent = client.post(
+        "/agent/chat", json={"question": "What is indexed?", "similarity_top_k": 21}
+    )
 
     assert direct.status_code == 422
     assert agent.status_code == 422
@@ -285,9 +322,7 @@ def test_local_reranker_admin_install_requires_authorization_and_confirmation() 
         headers={"X-Admin-Token": "secret"},
         json={"confirm": True},
     )
-    cancelled = client.post(
-        "/api/admin/reranker/cancel", headers={"X-Admin-Token": "secret"}
-    )
+    cancelled = client.post("/api/admin/reranker/cancel", headers={"X-Admin-Token": "secret"})
 
     assert unauthorized.status_code == 401
     assert not_confirmed.status_code == 422
@@ -299,3 +334,44 @@ def test_local_reranker_admin_install_requires_authorization_and_confirmation() 
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
     assert local.calls == [("secret", ALLOWED_MODEL_REPOSITORY, PINNED_MODEL_REVISION, True)]
+
+
+def test_admin_reindex_routes_are_authorized_additive_and_sanitized() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    reindex = FakeReindexService()
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                admin_token="secret",
+                reindex=reindex,
+            )
+        )
+    )
+
+    assert client.post("/api/admin/reindex", json={}).status_code == 401
+    created = client.post(
+        "/api/admin/reindex",
+        headers={"X-Admin-Token": "secret"},
+        json={"document_ids": ["doc-1"]},
+    )
+    rebuilt = client.post("/admin/rebuild", headers={"X-Admin-Token": "secret"})
+    status = client.get("/api/admin/reindex/job-1", headers={"X-Admin-Token": "secret"})
+    missing = client.get("/admin/reindex/missing", headers={"X-Admin-Token": "secret"})
+
+    assert created.status_code == 202 and created.json()["job_id"] == "job-1"
+    assert rebuilt.status_code == 202
+    assert status.status_code == 200
+    assert status.json()["items"][0] == {
+        "document_id": "doc-1",
+        "state": "FAILED",
+        "retry_count": 1,
+        "error_code": "indexing_unavailable",
+        "updated_at": reindex.job.items[0].updated_at.isoformat(),
+    }
+    assert "private" not in status.text and "Traceback" not in status.text
+    assert missing.status_code == 404
+    assert reindex.created == [["doc-1"], None]

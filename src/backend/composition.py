@@ -4,6 +4,7 @@ The sole runtime boundary that reads `.env` and constructs infrastructure settin
 """
 
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
@@ -157,6 +158,9 @@ class GraphDependencies:
     index_document: "GraphIndexer"
     gc_runner: "GraphGcRunner"
     local_reranker: "LocalRerankerManager"
+    embedding_health: Callable[[], Awaitable[None]]
+    llm_health: Callable[[], Awaitable[None]]
+    reranker_health: Callable[[], Awaitable[None]]
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -236,7 +240,9 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         raise RagConfigurationError("The MVP embedding model must be BAAI/bge-m3.")
     embedding = EmbeddingSettings(
         api_key=_required(environment, "EMBEDDING_API_KEY"),
-        base_url=_validate_base_url(_required(environment, "EMBEDDING_BASE_URL"), name="EMBEDDING_BASE_URL"),
+        base_url=_validate_base_url(
+            _required(environment, "EMBEDDING_BASE_URL"), name="EMBEDDING_BASE_URL"
+        ),
         model=model,
         batch_size=batch_size,
     )
@@ -313,7 +319,9 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     if local_reranker.model_repo != ALLOWED_MODEL_REPOSITORY:
         raise RagConfigurationError("LOCAL_RERANKER_MODEL_REPO is not allowlisted.")
     if local_reranker.pinned_revision != PINNED_MODEL_REVISION:
-        raise RagConfigurationError("LOCAL_RERANKER_PINNED_REVISION must be immutable and allowlisted.")
+        raise RagConfigurationError(
+            "LOCAL_RERANKER_PINNED_REVISION must be immutable and allowlisted."
+        )
     admin_token = environment.get("ADMIN_API_TOKEN")
     return AppSettings(
         embedding=embedding,
@@ -429,6 +437,8 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.graph_indexing import GraphIndexingResult, index_graph_document
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
+    from backend.health.providers import OpenAICompatibleProviderProbe
+    from backend.health import HealthProbeError
 
     repository = AsyncGraphRepository(
         settings.storage.sqlite_database_url,
@@ -506,6 +516,30 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         api_key=settings.rerank.api_key,
         model=settings.rerank.model,
     )
+    llm_provider_probe = OpenAICompatibleProviderProbe(
+        api_key=settings.llm.api_key,
+        base_url=settings.llm.base_url,
+        error_code="llm_provider_unavailable",
+    )
+
+    async def embedding_health() -> None:
+        try:
+            await embedding.ping()
+        except Exception as error:
+            raise HealthProbeError(
+                "embedding_provider_unavailable",
+                "Embedding provider connectivity check failed.",
+            ) from error
+
+    async def reranker_health() -> None:
+        try:
+            await remote.ping()
+        except Exception as error:
+            raise HealthProbeError(
+                "reranker_provider_unavailable",
+                "Reranker provider connectivity check failed.",
+            ) from error
+
     try:
         tokenizer_encoding = encoding_for_model(settings.llm.model)
     except KeyError:
@@ -560,4 +594,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         index_document=graph_indexer,
         gc_runner=gc_runner,
         local_reranker=local_reranker_manager,
+        embedding_health=embedding_health,
+        llm_health=llm_provider_probe.check,
+        reranker_health=reranker_health,
     )

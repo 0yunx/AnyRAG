@@ -3,7 +3,7 @@
   "name": "health-admin-reindex",
   "title": "Health admin and reindex operations",
   "description": "Complete per-dependency health, admin operations, and resumable reindex workflows.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

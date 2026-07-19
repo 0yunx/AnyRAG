@@ -6,6 +6,8 @@ import {
   traceDetailSchema,
   traceSummarySchema,
   localRerankerStatusSchema,
+  healthReportSchema,
+  reindexJobSchema,
 } from "./schemas"
 import type { RetrievalMode } from "./schemas"
 
@@ -41,6 +43,26 @@ async function request<T>(
   }
   const data = schema.parse(await response.json())
   return { data, requestId: response.headers.get("X-Request-ID") }
+}
+
+async function requestHealth(adminToken: string) {
+  const response = await fetch("/health/detail", {
+    headers: { "X-Admin-Token": adminToken },
+  })
+  const payload: unknown = await response.json().catch(() => null)
+  const report = healthReportSchema.safeParse(payload)
+  if (report.success && (response.ok || response.status === 503)) {
+    return {
+      data: report.data,
+      requestId: response.headers.get("X-Request-ID"),
+    }
+  }
+  const parsed = errorSchema.safeParse(payload)
+  throw new ApiError(
+    parsed.success ? parsed.data.error.message : "请求未能完成。",
+    parsed.success ? parsed.data.error.code : "unknown_error",
+    response.status,
+  )
 }
 
 export const api = {
@@ -109,5 +131,54 @@ export const api = {
         method: "POST",
         headers: { "X-Admin-Token": adminToken },
       }),
+  },
+  operations: {
+    health: requestHealth,
+    recovery: (adminToken: string) =>
+      request(
+        "/api/admin/recovery",
+        z.object({ recovered: z.number().int().nonnegative() }),
+        {
+          method: "POST",
+          headers: { "X-Admin-Token": adminToken },
+        },
+      ),
+    gc: (adminToken: string) =>
+      request(
+        "/api/admin/gc",
+        z.object({
+          claimed: z.number().int().nonnegative(),
+          deleted: z.number().int().nonnegative(),
+          failed: z.number().int().nonnegative(),
+          skipped: z.number().int().nonnegative(),
+          leader: z.boolean(),
+        }),
+        {
+          method: "POST",
+          headers: { "X-Admin-Token": adminToken },
+        },
+      ),
+    reindex: (adminToken: string, documentIds: string[]) =>
+      request("/api/admin/reindex", reindexJobSchema, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": adminToken,
+        },
+        body: JSON.stringify({ document_ids: documentIds }),
+      }),
+    rebuild: (adminToken: string) =>
+      request("/api/admin/rebuild", reindexJobSchema, {
+        method: "POST",
+        headers: { "X-Admin-Token": adminToken },
+      }),
+    reindexStatus: (adminToken: string, jobId: string) =>
+      request(
+        `/api/admin/reindex/${encodeURIComponent(jobId)}`,
+        reindexJobSchema,
+        {
+          headers: { "X-Admin-Token": adminToken },
+        },
+      ),
   },
 }
