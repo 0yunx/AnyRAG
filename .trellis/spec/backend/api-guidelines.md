@@ -236,3 +236,53 @@ async def frontend_fallback(full_path: str) -> Response:
 def list_documents(...) -> list[DocumentSummaryResponse]:
     ...
 ```
+
+## 11. Scenario: Secure local reranker management
+
+### 1. Scope / Trigger
+
+Use only for explicit administrator model installation. Normal RAG and Agent
+queries never download a model.
+
+### 2. Signatures
+
+`GET /api/admin/reranker`, `POST /api/admin/reranker/install`, and
+`POST /api/admin/reranker/cancel` are additive endpoints with root aliases.
+Every request requires `X-Admin-Token`; install accepts a strict boolean
+`confirm` plus the fixed repository/revision identity.
+
+### 3. Contracts
+
+- Status returns `status`, `repository`, `revision`, `progress`, and `error_code`.
+- Installation returns `202`; status polling reports bounded progress.
+- The UI keeps the admin token only in component state and sends it only in the header.
+- Verified files live in immutable version directories; atomic `current.json` replacement publishes one.
+
+### 4. Validation & Error Matrix
+
+| Condition | HTTP / code |
+| --- | --- |
+| missing or invalid token | 401 / `admin_unauthorized` |
+| disabled feature/download switch | 503 / `install_disabled` |
+| missing/non-boolean confirmation | 422 / `confirmation_required` or `validation_error` |
+| wrong repository or mutable revision | 422 / `repository_not_allowed` or `revision_not_allowed` |
+| concurrent install | 409 / `install_in_progress` |
+
+### 5. Good / Base / Bad Cases
+
+- Good: download to a sibling temporary directory, verify all hashes, publish an immutable version, then replace the pointer.
+- Base: cancellation waits for the worker and explicit cleanup while the previous pointer remains active.
+- Bad: accepting arbitrary repositories/branches or calling a downloader from query-time fallback.
+
+### 6. Tests Required
+
+Offline tests assert authorization, strict confirmation, allowlist/revision,
+hash mismatch, pointer publish failure, cancellation cleanup, idempotency,
+`local_files_only=True`, API aliases, and frontend token/consent behavior.
+
+### 7. Wrong vs Correct
+
+Wrong: call `snapshot_download` or `urlopen` from `FallbackReranker` during a query.
+
+Correct: the admin installer atomically selects a verified immutable version;
+`LocalBgeReranker` resolves only `current.json` and loads locally.

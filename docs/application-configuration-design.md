@@ -45,6 +45,12 @@ class AppSettings:
 | `CHROMA_PERSIST_DIRECTORY` | local persistent Chroma location | non-empty relative/absolute writable path; never request input |
 | `SQLITE_DATABASE_URL` | SQLite metadata database location | `sqlite:///...` URL only |
 | `INVOCATION_LOG_DIRECTORY` | local sensitive invocation JSON root | optional non-blank path; default `data/logs`; never request input |
+| `LOCAL_RERANKER_ENABLED` | allow the local BAAI reranker in query fallback | boolean; default `false` |
+| `LOCAL_RERANKER_MODEL_PATH` | local publication root containing `current.json` and immutable versions | local path; never request input |
+| `LOCAL_RERANKER_MODEL_REPO` | installer allowlist identity | exactly `BAAI/bge-reranker-v2-m3` |
+| `LOCAL_RERANKER_PINNED_REVISION` | immutable installer revision | exactly `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e` |
+| `LOCAL_RERANKER_DOWNLOAD_ENABLED` | permit explicit admin installation | boolean; default `false` |
+| `ADMIN_API_TOKEN` | admin-only health, recovery, GC, and model management | optional non-blank secret; never log/return |
 
 `data/documents/` is intentionally absent: the Markdown source root is a fixed project contract, not deployment configuration. Chroma and SQLite paths are `.env` settings so different local/deployment volumes can be selected without source edits.
 
@@ -60,6 +66,19 @@ reranking configuration, or incompatible Chroma collection raise
 API. Changing embedding model, returned vector dimension, or chunk policy
 requires a new compatible Chroma collection and re-index; configuration must
 never silently reuse an incompatible collection.
+
+The local reranker installer is the only path permitted to publish the model
+directory. It requires both feature/download switches, `ADMIN_API_TOKEN`, an
+explicit confirmation, the allowlisted repository and the pinned revision. It
+downloads into a sibling temporary directory, verifies the six-file SHA-256
+manifest, moves the verified files into an immutable version directory, and
+atomically replaces `current.json` to select that version. Failed publication
+leaves the previous pointer unchanged, while cancellation stops the streamed
+HTTPS download and removes only the current attempt's allowlisted temporary
+files before returning its final status. A later request for the same verified
+fixed revision returns the existing `ready` state without publishing another
+version. Normal queries resolve the pointer, use `local_files_only=True`, and
+never download.
 
 ## 5. Test boundary and deferred test design
 

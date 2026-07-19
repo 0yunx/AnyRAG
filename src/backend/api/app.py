@@ -7,14 +7,14 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from collections.abc import Awaitable, Callable
-from typing import Annotated, AsyncIterator, Literal, cast
+from typing import Annotated, AsyncIterator, Literal, Protocol, cast
 from urllib.parse import unquote
 from uuid import uuid4
 
 from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -45,6 +45,12 @@ from backend.embeddings.openai_compatible import EmbeddingError
 from backend.workflows.extraction_runtime import GraphExtractionError
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.workflows.gc_runtime import GcRunResult
+from backend.rerankers.local_installer import (
+    LocalRerankerInstallError,
+    LocalRerankerStatus,
+    PINNED_MODEL_REVISION,
+    ALLOWED_MODEL_REPOSITORY,
+)
 from backend.vector_store.chroma_store import VectorStoreError
 from backend.vector_store.contracts import AsyncVectorStoreError
 from backend.workflows.document_library import (
@@ -57,6 +63,23 @@ from backend.health import DependencyProbe, HealthReport, HealthService
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _logger = logging.getLogger(__name__)
+
+
+class LocalRerankerService(Protocol):
+    async def status(self) -> LocalRerankerStatus: ...
+
+    async def start(
+        self,
+        *,
+        supplied_admin_token: str | None,
+        repository: str,
+        revision: str,
+        confirmed: bool,
+    ) -> LocalRerankerStatus: ...
+
+    async def cancel(self) -> LocalRerankerStatus: ...
+
+    async def aclose(self) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -72,6 +95,7 @@ class AppServices:
     admin_token: str | None = None
     recover_graph: Callable[[], Awaitable[int]] | None = None
     collect_graph: Callable[[], Awaitable[GcRunResult]] | None = None
+    local_reranker: LocalRerankerService | None = None
 
 
 class AskRagRequest(BaseModel):
@@ -82,6 +106,22 @@ class AskRagRequest(BaseModel):
 
 class AgentChatRequest(AskRagRequest):
     """Stateless Agent chat accepts the same bounded RAG request shape."""
+
+
+class LocalRerankerInstallRequest(BaseModel):
+    repository: str = ALLOWED_MODEL_REPOSITORY
+    revision: str = PINNED_MODEL_REVISION
+    confirm: StrictBool = False
+
+
+class LocalRerankerStatusResponse(BaseModel):
+    status: Literal[
+        "disabled", "not_installed", "installing", "ready", "failed", "cancelled"
+    ]
+    repository: str
+    revision: str
+    progress: int = Field(ge=0, le=100)
+    error_code: str | None = None
 
 
 class SourceCitation(BaseModel):
@@ -221,17 +261,36 @@ def _validate_rerank_limit(*, similarity_top_k: int, services: AppServices) -> N
         raise RerankCandidateLimitError("The requested result count exceeds the reranking candidate pool.")
 
 
+def _local_install_error(error: LocalRerankerInstallError) -> JSONResponse:
+    status = {
+        "admin_unauthorized": 401,
+        "install_disabled": 503,
+        "install_in_progress": 409,
+        "confirmation_required": 422,
+        "repository_not_allowed": 422,
+        "revision_not_allowed": 422,
+    }.get(error.code, 503)
+    message = (
+        "Administrator authorization is required."
+        if error.code == "admin_unauthorized"
+        else "Local reranker installation request was rejected."
+    )
+    return _error(error.code, message, status)
+
+
 def create_app(services: AppServices | None = None) -> FastAPI:
     """Create routes from injected workflows; no route constructs infrastructure clients."""
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         graph_repository = None
+        local_reranker_service = None
         recovery_task: asyncio.Task[None] | None = None
         if services is None:
             from backend.composition import build_chat_dependencies
 
             dependencies = build_chat_dependencies()
             graph_repository = dependencies.graph.repository
+            local_reranker_service = dependencies.graph.local_reranker
 
             async def graph_sql_health() -> None:
                 await dependencies.graph.repository.ping()
@@ -268,6 +327,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     limit=100
                 ),
                 collect_graph=dependencies.graph.gc_runner.run_once,
+                local_reranker=local_reranker_service,
             )
             await graph_repository.recover_abandoned_generations(limit=100)
 
@@ -293,6 +353,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 await asyncio.gather(recovery_task, return_exceptions=True)
             if graph_repository is not None:
                 await graph_repository.close()
+            if local_reranker_service is not None:
+                await local_reranker_service.aclose()
 
     app = FastAPI(lifespan=lifespan)
     if services is not None:
@@ -435,6 +497,68 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             _logger.warning("manual graph GC failed: cause=%s", type(error).__name__)
             return _error("gc_unavailable", "Graph GC is unavailable.", 503)
         return JSONResponse(status_code=200, content=asdict(result))
+
+    @app.get("/admin/reranker", response_model=LocalRerankerStatusResponse)
+    @app.get("/api/admin/reranker", response_model=LocalRerankerStatusResponse)
+    async def local_reranker_status(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _local_install_error(LocalRerankerInstallError(
+                "admin_unauthorized", "Administrator authorization is required."
+            ))
+        if services.local_reranker is None:
+            return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
+        return JSONResponse(status_code=200, content=asdict(await services.local_reranker.status()))
+
+    @app.post("/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202)
+    @app.post("/api/admin/reranker/install", response_model=LocalRerankerStatusResponse, status_code=202)
+    async def install_local_reranker(
+        request_body: LocalRerankerInstallRequest,
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _local_install_error(LocalRerankerInstallError(
+                "admin_unauthorized", "Administrator authorization is required."
+            ))
+        if services.local_reranker is None:
+            return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
+        if not request_body.confirm:
+            return _error(
+                "confirmation_required",
+                "Explicit installation confirmation is required.",
+                422,
+            )
+        if request_body.repository != ALLOWED_MODEL_REPOSITORY:
+            return _error("repository_not_allowed", "The requested model repository is not allowed.", 422)
+        if request_body.revision != PINNED_MODEL_REVISION:
+            return _error("revision_not_allowed", "The requested model revision is not allowed.", 422)
+        try:
+            status = await services.local_reranker.start(
+                supplied_admin_token=admin_token,
+                repository=request_body.repository,
+                revision=request_body.revision,
+                confirmed=request_body.confirm,
+            )
+        except LocalRerankerInstallError as error:
+            return _local_install_error(error)
+        return JSONResponse(status_code=202, content=asdict(status))
+
+    @app.post("/admin/reranker/cancel", response_model=LocalRerankerStatusResponse)
+    @app.post("/api/admin/reranker/cancel", response_model=LocalRerankerStatusResponse)
+    async def cancel_local_reranker(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(supplied=admin_token, configured=services.admin_token):
+            return _local_install_error(LocalRerankerInstallError(
+                "admin_unauthorized", "Administrator authorization is required."
+            ))
+        if services.local_reranker is None:
+            return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
+        return JSONResponse(status_code=200, content=asdict(await services.local_reranker.cancel()))
 
     @app.post("/api/rag/ask", response_model=RagResponse)
     @app.post("/rag/ask", response_model=RagResponse)

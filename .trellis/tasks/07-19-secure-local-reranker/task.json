@@ -3,7 +3,7 @@
   "name": "secure-local-reranker",
   "title": "Secure local reranker management",
   "description": "Implement authorized pinned and verified local reranker installation.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

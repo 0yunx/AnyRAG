@@ -5,6 +5,7 @@ import {
   ragResponseSchema,
   traceDetailSchema,
   traceSummarySchema,
+  localRerankerStatusSchema,
 } from "./schemas"
 import type { RetrievalMode } from "./schemas"
 
@@ -89,4 +90,24 @@ export const api = {
   },
   traces: () => request("/api/traces", z.array(traceSummarySchema)),
   trace: (id: string) => request(`/api/traces/${id}`, traceDetailSchema),
+  localReranker: {
+    status: (adminToken: string) =>
+      request("/api/admin/reranker", localRerankerStatusSchema, {
+        headers: { "X-Admin-Token": adminToken },
+      }),
+    install: (adminToken: string, confirm: boolean) =>
+      request("/api/admin/reranker/install", localRerankerStatusSchema, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": adminToken,
+        },
+        body: JSON.stringify({ confirm }),
+      }),
+    cancel: (adminToken: string) =>
+      request("/api/admin/reranker/cancel", localRerankerStatusSchema, {
+        method: "POST",
+        headers: { "X-Admin-Token": adminToken },
+      }),
+  },
 }

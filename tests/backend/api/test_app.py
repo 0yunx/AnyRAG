@@ -18,6 +18,11 @@ from backend.logging import InvocationContext
 from backend.health import DependencyProbe, HealthProbeError, HealthService
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
+from backend.rerankers.local_installer import (
+    ALLOWED_MODEL_REPOSITORY,
+    PINNED_MODEL_REVISION,
+    LocalRerankerStatus,
+)
 
 
 @dataclass
@@ -65,6 +70,38 @@ class FakeDocumentLibrary(DocumentLibrary):
 
     def index_document(self, document_id: str) -> None:
         raise GraphIndexingError(f"private indexing failure for {document_id}")
+
+
+class FakeLocalReranker:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str, bool]] = []
+        self.current = LocalRerankerStatus(
+            "not_installed", ALLOWED_MODEL_REPOSITORY, PINNED_MODEL_REVISION, 0
+        )
+
+    async def status(self) -> LocalRerankerStatus:
+        return self.current
+
+    async def start(
+        self,
+        *,
+        supplied_admin_token: str | None,
+        repository: str,
+        revision: str,
+        confirmed: bool,
+    ) -> LocalRerankerStatus:
+        self.calls.append((supplied_admin_token or "", repository, revision, confirmed))
+        self.current = LocalRerankerStatus("installing", repository, revision, 0)
+        return self.current
+
+    async def cancel(self) -> LocalRerankerStatus:
+        self.current = LocalRerankerStatus(
+            "cancelled", self.current.repository, self.current.revision, self.current.progress
+        )
+        return self.current
+
+    async def aclose(self) -> None:
+        return None
 
 
 def _answer() -> RagAnswer:
@@ -214,3 +251,51 @@ def test_ready_status_and_admin_detail_auth_are_safe() -> None:
     detail = client.get("/health/detail", headers={"X-Admin-Token": "secret"})
     assert detail.status_code == 503
     assert detail.json()["checks"]["chroma"]["message"] == "Safe timeout."
+
+
+def test_local_reranker_admin_install_requires_authorization_and_confirmation() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    local = FakeLocalReranker()
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                admin_token="secret",
+                local_reranker=local,
+            )
+        )
+    )
+
+    unauthorized = client.get("/api/admin/reranker")
+    not_confirmed = client.post(
+        "/api/admin/reranker/install",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": False},
+    )
+    coerced_confirmation = client.post(
+        "/api/admin/reranker/install",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": "true"},
+    )
+    started = client.post(
+        "/admin/reranker/install",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": True},
+    )
+    cancelled = client.post(
+        "/api/admin/reranker/cancel", headers={"X-Admin-Token": "secret"}
+    )
+
+    assert unauthorized.status_code == 401
+    assert not_confirmed.status_code == 422
+    assert not_confirmed.json()["error"]["code"] == "confirmation_required"
+    assert coerced_confirmation.status_code == 422
+    assert coerced_confirmation.json()["error"]["code"] == "validation_error"
+    assert started.status_code == 202
+    assert started.json()["status"] == "installing"
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert local.calls == [("secret", ALLOWED_MODEL_REPOSITORY, PINNED_MODEL_REVISION, True)]

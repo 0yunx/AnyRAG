@@ -47,3 +47,10 @@ def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
         load_settings(_environment(RERANK_CANDIDATE_TOP_K="51"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(INVOCATION_LOG_DIRECTORY=" "))
+
+
+def test_settings_reject_non_allowlisted_local_reranker_revision() -> None:
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(LOCAL_RERANKER_MODEL_REPO="other/model"))
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(LOCAL_RERANKER_PINNED_REVISION="main"))

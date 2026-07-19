@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { Activity, Database, Search, TerminalSquare } from "lucide-react"
+import {
+  Activity,
+  Database,
+  Search,
+  ShieldCheck,
+  TerminalSquare,
+} from "lucide-react"
 import {
   NavLink,
   Navigate,
@@ -10,11 +16,13 @@ import {
 import { DocumentPage } from "../features/documents/DocumentPage"
 import { QueryPage } from "../features/query/QueryPage"
 import { TracePage } from "../features/traces/TracePage"
+import { RerankerPage } from "../features/reranker/RerankerPage"
 
 const nav = [
   { to: "/query", label: "查询调试", icon: Search },
   { to: "/documents", label: "文档管理", icon: Database },
   { to: "/traces", label: "调用记录", icon: Activity },
+  { to: "/reranker", label: "本地排序器", icon: ShieldCheck },
 ]
 
 function Shell() {
@@ -62,6 +70,7 @@ const router = createBrowserRouter([
       { path: "query", element: <QueryPage /> },
       { path: "documents", element: <DocumentPage /> },
       { path: "traces", element: <TracePage /> },
+      { path: "reranker", element: <RerankerPage /> },
     ],
   },
 ])

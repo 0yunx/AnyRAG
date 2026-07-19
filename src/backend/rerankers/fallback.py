@@ -4,11 +4,17 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import import_module
+import json
 from pathlib import Path
 from typing import Any, Protocol
 
 from backend.core.contracts import RerankerReport
 from backend.retrievers.mixed_retriever import RetrievedContext
+from backend.rerankers.local_installer import (
+    ALLOWED_MODEL_REPOSITORY,
+    PINNED_MODEL_REVISION,
+    resolve_published_model_path,
+)
 
 
 class Reranker(Protocol):
@@ -105,24 +111,38 @@ class LocalBgeReranker:
         self._model_path = model_path
         self._device = device
         self._model: Any | None = None
+        self._loaded_path: Path | None = None
 
     def _load(self) -> Any:
+        published_path = resolve_published_model_path(self._model_path)
+        if published_path is None:
+            raise FileNotFoundError("The local reranker installation is incomplete.")
         required = ("config.json", "tokenizer_config.json")
-        if not self._model_path.is_dir() or any(
-            not (self._model_path / name).is_file() for name in required
-        ):
+        if any(not (published_path / name).is_file() for name in required):
             raise FileNotFoundError("The local reranker installation is incomplete.")
         if not any(
-            (self._model_path / name).is_file()
+            (published_path / name).is_file()
             for name in ("model.safetensors", "pytorch_model.bin")
         ):
             raise FileNotFoundError("The local reranker weights are unavailable.")
-        if self._model is None:
+        try:
+            install_record = json.loads(
+                (published_path / "install-manifest.json").read_text(encoding="utf-8")
+            )
+        except (FileNotFoundError, json.JSONDecodeError, OSError) as error:
+            raise FileNotFoundError("The local reranker was not published by the installer.") from error
+        if not isinstance(install_record, dict) or (
+            install_record.get("repository") != ALLOWED_MODEL_REPOSITORY
+            or install_record.get("revision") != PINNED_MODEL_REVISION
+        ):
+            raise FileNotFoundError("The local reranker install manifest is not allowlisted.")
+        if self._model is None or self._loaded_path != published_path:
             cross_encoder = getattr(import_module("sentence_transformers"), "CrossEncoder")
             device = None if self._device == "auto" else self._device
             self._model = cross_encoder(
-                str(self._model_path), device=device, local_files_only=True
+                str(published_path), device=device, local_files_only=True
             )
+            self._loaded_path = published_path
         return self._model
 
     async def rerank(

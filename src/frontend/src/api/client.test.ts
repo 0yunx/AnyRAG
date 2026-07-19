@@ -51,4 +51,26 @@ describe("api client", () => {
       status: 503,
     })
   })
+
+  it("sends admin tokens only in reranker management requests", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "not_installed",
+            repository: "BAAI/bge-reranker-v2-m3",
+            revision: "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+            progress: 0,
+            error_code: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    await api.localReranker.status("secret")
+
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/admin/reranker",
+      expect.objectContaining({ headers: { "X-Admin-Token": "secret" } }),
+    )
+  })
 })

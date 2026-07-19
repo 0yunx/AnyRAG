@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
+    from backend.rerankers.local_installer import LocalRerankerManager
     from backend.workflows.document_library import GraphIndexer
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
@@ -155,6 +156,7 @@ class GraphDependencies:
     summarize: "OpenAICompatibleDescriptionSummarizer"
     index_document: "GraphIndexer"
     gc_runner: "GraphGcRunner"
+    local_reranker: "LocalRerankerManager"
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -293,16 +295,25 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             environment, name="GC_RETENTION_VERSIONS", default=2, minimum=2, maximum=100
         ),
     )
+    from backend.rerankers.local_installer import (
+        ALLOWED_MODEL_REPOSITORY,
+        PINNED_MODEL_REVISION,
+    )
+
     local_reranker = LocalRerankerSettings(
         enabled=_boolean(environment, "LOCAL_RERANKER_ENABLED"),
         model_path=Path(
             environment.get("LOCAL_RERANKER_MODEL_PATH", ".venv/models/bge-reranker-v2-m3")
         ),
-        model_repo=environment.get("LOCAL_RERANKER_MODEL_REPO", "BAAI/bge-reranker-v2-m3"),
-        pinned_revision=environment.get("LOCAL_RERANKER_PINNED_REVISION", "replace_with_commit"),
+        model_repo=environment.get("LOCAL_RERANKER_MODEL_REPO", ALLOWED_MODEL_REPOSITORY),
+        pinned_revision=environment.get("LOCAL_RERANKER_PINNED_REVISION", PINNED_MODEL_REVISION),
         device=environment.get("LOCAL_RERANKER_DEVICE", "auto"),
         download_enabled=_boolean(environment, "LOCAL_RERANKER_DOWNLOAD_ENABLED"),
     )
+    if local_reranker.model_repo != ALLOWED_MODEL_REPOSITORY:
+        raise RagConfigurationError("LOCAL_RERANKER_MODEL_REPO is not allowlisted.")
+    if local_reranker.pinned_revision != PINNED_MODEL_REVISION:
+        raise RagConfigurationError("LOCAL_RERANKER_PINNED_REVISION must be immutable and allowlisted.")
     admin_token = environment.get("ADMIN_API_TOKEN")
     return AppSettings(
         embedding=embedding,
@@ -410,6 +421,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.loaders.markdown_source import MarkdownDocument
     from backend.rerankers.cohere import CohereRemoteReranker
     from backend.rerankers.fallback import FallbackReranker, LocalBgeReranker
+    from backend.rerankers.local_installer import LocalRerankerManager, SecureLocalRerankerInstaller
     from backend.retrievers.mixed_retriever import MixedRetriever, RetrievalSettings
     from backend.vector_store.async_chroma import build_async_chroma_store
     from backend.vector_store.contracts import VectorCollectionIdentity
@@ -482,6 +494,14 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         if settings.local_reranker.enabled
         else None
     )
+    local_reranker_manager = LocalRerankerManager(
+        SecureLocalRerankerInstaller(
+            destination=settings.local_reranker.model_path,
+            feature_enabled=settings.local_reranker.enabled,
+            download_enabled=settings.local_reranker.download_enabled,
+            configured_admin_token=settings.admin.api_token,
+        )
+    )
     remote = CohereRemoteReranker(
         api_key=settings.rerank.api_key,
         model=settings.rerank.model,
@@ -539,4 +559,5 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         summarize=summarizer,
         index_document=graph_indexer,
         gc_runner=gc_runner,
+        local_reranker=local_reranker_manager,
     )

@@ -85,9 +85,25 @@ export const traceDetailSchema = z.object({
   error_category: z.string().nullable(),
 })
 
+export const localRerankerStatusSchema = z.object({
+  status: z.enum([
+    "disabled",
+    "not_installed",
+    "installing",
+    "ready",
+    "failed",
+    "cancelled",
+  ]),
+  repository: z.string(),
+  revision: z.string(),
+  progress: z.number().int().min(0).max(100),
+  error_code: z.string().nullable(),
+})
+
 export type RagResponse = z.infer<typeof ragResponseSchema>
 export type RetrievalMode = z.infer<typeof retrievalModeSchema>
 export type DocumentSummary = z.infer<typeof documentSummarySchema>
 export type DocumentDetail = z.infer<typeof documentDetailSchema>
 export type TraceSummary = z.infer<typeof traceSummarySchema>
 export type TraceDetail = z.infer<typeof traceDetailSchema>
+export type LocalRerankerStatus = z.infer<typeof localRerankerStatusSchema>
