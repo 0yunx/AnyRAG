@@ -1,11 +1,30 @@
 """Small, framework-neutral values crossing the chunker → RAG boundary."""
 
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
 CHUNKING_POLICY_VERSION = "markdown-heading-character-v1"
+
+
+@dataclass(frozen=True)
+class CollectionIdentity:
+    """Compatibility identity for the existing direct-chunk collection."""
+
+    name: str = "anyrag_markdown_bge_m3_v1"
+    embedding_protocol: str = "openai-compatible-v1"
+    embedding_model: str = MVP_EMBEDDING_MODEL
+    embedding_dimension: int = EMBEDDING_DIMENSION
+    chunking_policy_version: str = CHUNKING_POLICY_VERSION
+
+    def metadata(self) -> dict[str, str | int]:
+        return {
+            "embedding_protocol": self.embedding_protocol,
+            "embedding_model": self.embedding_model,
+            "embedding_dimension": self.embedding_dimension,
+            "chunking_policy_version": self.chunking_policy_version,
+        }
 
 
 class RagIngestionError(ValueError):
@@ -30,6 +49,7 @@ class QueryOptions:
     """Explicit retrieval limits shared by direct RAG and Agent callers."""
 
     similarity_top_k: int = 5
+    retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
 
 
 @dataclass(frozen=True)
@@ -41,6 +61,24 @@ class RagSource:
     source_path: str
     score: float | None
     text: str
+    retrieval_paths: tuple[str, ...] = ()
+    matched_logical_ids: tuple[str, ...] = ()
+    route_scores: Mapping[str, float] | None = None
+
+
+@dataclass(frozen=True)
+class RetrievalReport:
+    requested_mode: Literal["direct", "entity", "relation", "mix"]
+    effective_routes: tuple[str, ...]
+    degraded: bool = False
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RerankerReport:
+    status: Literal["remote", "local", "unavailable", "not_requested"]
+    degraded: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +88,9 @@ class RagAnswer:
     status: Literal["answered", "no_match"]
     answer: str
     sources: Sequence[RagSource]
+    degraded: bool = False
+    retrieval: RetrievalReport | None = None
+    reranker: RerankerReport | None = None
 
 
 class RagRetrievalError(RuntimeError):

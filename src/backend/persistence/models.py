@@ -1,0 +1,321 @@
+"""Portable SQLAlchemy models for authoritative graph indexing state.
+
+The existing document tables remain compatible with the first MVP migration.  The
+additional tables deliberately keep state and enum-like values as strings so the
+same metadata can be upgraded to a future MySQL deployment.
+"""
+
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from backend.core.graph import DEFAULT_WORKSPACE_ID
+
+
+class Base(DeclarativeBase):
+    """Schema metadata consumed by Alembic, never mutated at application startup."""
+
+
+class DocumentState(Base):
+    """Current safe state for one stable source document."""
+
+    __tablename__ = "documents"
+
+    document_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    source_path: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
+    workspace_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
+    )
+    active_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chunking_policy_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    collection_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class IngestionAttempt(Base):
+    """Immutable audit record for one indexing attempt."""
+
+    __tablename__ = "ingestion_attempts"
+
+    attempt_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
+    )
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.document_id"), nullable=False)
+    requested_content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    chunking_policy_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    collection_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    chunk_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class DocumentGeneration(Base):
+    __tablename__ = "document_generations"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "document_id", "generation_id", name="uq_generation_document"),
+        Index("ix_generation_state", "workspace_id", "state"),
+    )
+
+    generation_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    document_id: Mapped[str] = mapped_column(ForeignKey("documents.document_id"), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    chunking_policy_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    collection_identity: Mapped[str] = mapped_column(String(1024), nullable=False)
+    attempt_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    tombstone: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    expected_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ChunkRecord(Base):
+    __tablename__ = "chunks"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "generation_id", "chunk_id", name="uq_chunk_generation_id"),
+        Index("ix_chunk_active_lookup", "workspace_id", "document_id", "generation_id"),
+    )
+
+    chunk_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    generation_id: Mapped[str] = mapped_column(ForeignKey("document_generations.generation_id"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    chunk_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EntityRecord(Base):
+    __tablename__ = "entities"
+    __table_args__ = (UniqueConstraint("workspace_id", "entity_id", name="uq_entity_workspace_id"),)
+
+    entity_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(1024), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(1024), nullable=False)
+    entity_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tombstoned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RelationRecord(Base):
+    __tablename__ = "relations"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "relation_id", name="uq_relation_workspace_id"),
+        Index("ix_relation_endpoints", "workspace_id", "canonical_source", "canonical_target"),
+    )
+
+    relation_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    relation_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    canonical_source: Mapped[str] = mapped_column(String(1024), nullable=False)
+    canonical_target: Mapped[str] = mapped_column(String(1024), nullable=False)
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    weight: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tombstoned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EntityRevision(Base):
+    __tablename__ = "entity_revisions"
+    __table_args__ = (
+        UniqueConstraint("entity_pk", "aggregate_revision", name="uq_entity_revision"),
+    )
+
+    revision_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_pk: Mapped[str] = mapped_column(ForeignKey("entities.entity_pk"), nullable=False)
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(1024), nullable=False)
+    entity_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    source_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RelationRevision(Base):
+    __tablename__ = "relation_revisions"
+    __table_args__ = (
+        UniqueConstraint("relation_pk", "aggregate_revision", name="uq_relation_revision"),
+    )
+
+    revision_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    relation_pk: Mapped[str] = mapped_column(ForeignKey("relations.relation_pk"), nullable=False)
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    keywords: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    weight: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class EntityChunkEvidence(Base):
+    __tablename__ = "entity_chunks"
+    __table_args__ = (UniqueConstraint("workspace_id", "entity_pk", "chunk_pk", name="uq_entity_chunk_evidence"),)
+
+    evidence_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    entity_pk: Mapped[str] = mapped_column(ForeignKey("entities.entity_pk"), nullable=False)
+    chunk_pk: Mapped[str] = mapped_column(ForeignKey("chunks.chunk_pk"), nullable=False)
+    evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    entity_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RelationChunkEvidence(Base):
+    __tablename__ = "relation_chunks"
+    __table_args__ = (UniqueConstraint("workspace_id", "relation_pk", "chunk_pk", name="uq_relation_chunk_evidence"),)
+
+    evidence_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    relation_pk: Mapped[str] = mapped_column(ForeignKey("relations.relation_pk"), nullable=False)
+    chunk_pk: Mapped[str] = mapped_column(ForeignKey("chunks.chunk_pk"), nullable=False)
+    evidence_text: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    weight_contribution: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class VectorPointer(Base):
+    __tablename__ = "vector_pointers"
+    __table_args__ = (UniqueConstraint("workspace_id", "vector_kind", "logical_id", name="uq_active_vector_pointer"),)
+
+    pointer_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    vector_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    logical_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class ExtractionCache(Base):
+    __tablename__ = "extraction_cache"
+    __table_args__ = (UniqueConstraint("workspace_id", "cache_key", name="uq_extraction_cache_key"),)
+
+    cache_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    cache_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    validated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class DocumentLease(Base):
+    __tablename__ = "document_leases"
+    __table_args__ = (UniqueConstraint("workspace_id", "document_id", name="uq_document_lease"),)
+
+    lease_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class GcLease(Base):
+    __tablename__ = "gc_leases"
+
+    lease_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class GcJob(Base):
+    __tablename__ = "gc_jobs"
+    __table_args__ = (Index("ix_gc_jobs_due", "state", "next_retry_at"),)
+
+    job_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    vector_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    logical_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    eligible_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    rollback_protected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class WorkerStatus(Base):
+    __tablename__ = "background_worker_status"
+
+    worker_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(
+        String(128), nullable=False, default=DEFAULT_WORKSPACE_ID
+    )
+    worker_kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class ReindexJob(Base):
+    __tablename__ = "reindex_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReindexJobItem(Base):
+    __tablename__ = "reindex_job_items"
+    __table_args__ = (
+        UniqueConstraint("job_id", "document_id", name="uq_reindex_job_document"),
+    )
+
+    item_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("reindex_jobs.job_id"), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

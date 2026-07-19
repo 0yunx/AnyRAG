@@ -1,0 +1,8 @@
+{"file":".trellis/spec/backend/quality-guidelines.md","reason":"Backend lint, typing, tests, and quality gate."}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Verify transaction, migration, lease, fencing, and recovery behavior."}
+{"file":".trellis/spec/backend/embedding-storage-guidelines.md","reason":"Verify vector identity, dimension, idempotency, and storage boundaries."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Verify diagnostic errors and safe degradation paths."}
+{"file":".trellis/spec/backend/logging-guidelines.md","reason":"Verify traces and secret redaction."}
+{"file":".trellis/spec/frontend/quality-guidelines.md","reason":"Frontend test, accessibility, and build checks."}
+{"file":".trellis/spec/frontend/type-safety.md","reason":"Validate API schema and client type consistency."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"Verify indexing and query data flow across all layers."}

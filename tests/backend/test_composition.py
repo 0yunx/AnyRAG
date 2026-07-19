@@ -31,6 +31,9 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert settings.llm.model == "test-chat-model"
     assert settings.rerank.candidate_top_k == 20
     assert settings.invocation_log.directory.as_posix() == "data/logs"
+    assert settings.graph.workspace_id == "default"
+    assert settings.graph.entity_score_threshold is None
+    assert not settings.local_reranker.enabled
 
 
 def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:

@@ -1,7 +1,16 @@
 import { useMutation, useQuery } from "@tanstack/react-query"
-import { Bot, Play, Search, Sparkles } from "lucide-react"
+import {
+  Bot,
+  Boxes,
+  GitFork,
+  Layers3,
+  Play,
+  Search,
+  Sparkles,
+} from "lucide-react"
 import { FormEvent, useState } from "react"
 import { api } from "../../api/client"
+import type { RetrievalMode } from "../../api/schemas"
 
 const stageNames: Record<string, string> = {
   question_processing: "问题处理",
@@ -12,9 +21,10 @@ const stageNames: Record<string, string> = {
 export function QueryPage() {
   const [question, setQuestion] = useState("")
   const [mode, setMode] = useState<"rag" | "agent">("rag")
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>("mix")
   const [topK, setTopK] = useState(5)
   const query = useMutation({
-    mutationFn: () => api.ask(mode, question.trim(), topK),
+    mutationFn: () => api.ask(mode, question.trim(), topK, retrievalMode),
   })
   const trace = useQuery({
     queryKey: ["trace", query.data?.requestId],
@@ -39,23 +49,43 @@ export function QueryPage() {
         </div>
       </header>
       <form className="query-composer" onSubmit={submit}>
-        <div className="segmented" aria-label="查询模式">
-          <button
-            type="button"
-            className={mode === "rag" ? "selected" : ""}
-            onClick={() => setMode("rag")}
-          >
-            <Search />
-            直接 RAG
-          </button>
-          <button
-            type="button"
-            className={mode === "agent" ? "selected" : ""}
-            onClick={() => setMode("agent")}
-          >
-            <Bot />
-            Agent
-          </button>
+        <div className="mode-toolbar">
+          <div className="segmented" aria-label="回答模式">
+            <button
+              type="button"
+              className={mode === "rag" ? "selected" : ""}
+              onClick={() => setMode("rag")}
+            >
+              <Search />
+              RAG
+            </button>
+            <button
+              type="button"
+              className={mode === "agent" ? "selected" : ""}
+              onClick={() => setMode("agent")}
+            >
+              <Bot />
+              Agent
+            </button>
+          </div>
+          <div className="segmented retrieval-modes" aria-label="检索模式">
+            {([
+              ["direct", "直接", Search],
+              ["entity", "实体", Boxes],
+              ["relation", "关系", GitFork],
+              ["mix", "混合", Layers3],
+            ] as const).map(([value, label, Icon]) => (
+              <button
+                type="button"
+                className={retrievalMode === value ? "selected" : ""}
+                onClick={() => setRetrievalMode(value)}
+                key={value}
+              >
+                <Icon aria-hidden="true" />
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
         <label htmlFor="question">问题</label>
         <textarea
@@ -96,6 +126,35 @@ export function QueryPage() {
       ) : null}
       {query.data ? (
         <div className="query-result">
+          {query.data.data.degraded ? (
+            <div className="notice warning" role="status">
+              当前结果使用降级路径
+              {query.data.data.retrieval?.reasons.length
+                ? `：${query.data.data.retrieval.reasons.join("；")}`
+                : null}
+            </div>
+          ) : null}
+          {query.data.data.retrieval || query.data.data.reranker ? (
+            <div className="route-ledger" aria-label="检索路径状态">
+              <div>
+                <span>检索路径</span>
+                <strong>
+                  {query.data.data.retrieval?.effective_routes.join(" / ") ??
+                    "direct"}
+                </strong>
+              </div>
+              <div>
+                <span>重排</span>
+                <strong>{query.data.data.reranker?.status ?? "未报告"}</strong>
+              </div>
+              <div>
+                <span>请求模式</span>
+                <strong>
+                  {query.data.data.retrieval?.requested_mode ?? retrievalMode}
+                </strong>
+              </div>
+            </div>
+          ) : null}
           <div className="pipeline" aria-label="执行阶段">
             {(trace.data?.data.stages ?? []).map((stage) => (
               <div className="stage" key={stage.name}>
@@ -129,6 +188,18 @@ export function QueryPage() {
                       <code>{source.score?.toFixed(3) ?? "--"}</code>
                     </div>
                     <p>{source.excerpt}</p>
+                    {source.retrieval_paths.length ? (
+                      <div className="source-routes" aria-label="来源检索路径">
+                        {source.retrieval_paths.map((route) => (
+                          <span className="route-chip" key={route}>
+                            {route}
+                            {source.route_scores[route] !== undefined
+                              ? ` ${source.route_scores[route].toFixed(3)}`
+                              : ""}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </article>
                 ))
               ) : (

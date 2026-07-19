@@ -6,12 +6,38 @@ export const sourceSchema = z.object({
   source_path: z.string(),
   score: z.number().nullable(),
   excerpt: z.string(),
+  retrieval_paths: z.array(z.string()).default([]),
+  matched_logical_ids: z.array(z.string()).default([]),
+  route_scores: z.record(z.string(), z.number()).default({}),
+})
+
+export const retrievalModeSchema = z.enum([
+  "direct",
+  "entity",
+  "relation",
+  "mix",
+])
+
+export const retrievalDiagnosticSchema = z.object({
+  requested_mode: retrievalModeSchema,
+  effective_routes: z.array(z.string()),
+  degraded: z.boolean(),
+  reasons: z.array(z.string()),
+})
+
+export const rerankerDiagnosticSchema = z.object({
+  status: z.enum(["remote", "local", "unavailable", "not_requested"]),
+  degraded: z.boolean(),
+  reason: z.string().nullable(),
 })
 
 export const ragResponseSchema = z.object({
   status: z.enum(["answered", "no_match"]),
   answer: z.string(),
   sources: z.array(sourceSchema),
+  degraded: z.boolean().default(false),
+  retrieval: retrievalDiagnosticSchema.nullish(),
+  reranker: rerankerDiagnosticSchema.nullish(),
 })
 
 export const documentSummarySchema = z.object({
@@ -60,6 +86,7 @@ export const traceDetailSchema = z.object({
 })
 
 export type RagResponse = z.infer<typeof ragResponseSchema>
+export type RetrievalMode = z.infer<typeof retrievalModeSchema>
 export type DocumentSummary = z.infer<typeof documentSummarySchema>
 export type DocumentDetail = z.infer<typeof documentDetailSchema>
 export type TraceSummary = z.infer<typeof traceSummarySchema>

@@ -1,0 +1,9 @@
+{"file":".trellis/spec/backend/index.md","reason":"Backend spec routing for the implementation."}
+{"file":".trellis/spec/backend/database-guidelines.md","reason":"Async SQLAlchemy, transactions, migrations, and persistence constraints."}
+{"file":".trellis/spec/backend/embedding-storage-guidelines.md","reason":"Embedding and vector-store ownership and compatibility rules."}
+{"file":".trellis/spec/backend/markdown-ingestion-guidelines.md","reason":"Existing document and chunk indexing contracts."}
+{"file":".trellis/spec/backend/api-guidelines.md","reason":"Backward-compatible FastAPI request and response changes."}
+{"file":".trellis/spec/backend/error-handling.md","reason":"Typed diagnostic failure and degradation behavior."}
+{"file":".trellis/spec/backend/logging-guidelines.md","reason":"Operational tracing and secret redaction."}
+{"file":".trellis/spec/frontend/index.md","reason":"Frontend spec routing for query and admin controls."}
+{"file":".trellis/spec/guides/cross-layer-thinking-guide.md","reason":"End-to-end data flow and API/frontend consistency."}

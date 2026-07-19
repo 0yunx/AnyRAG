@@ -17,8 +17,14 @@ if TYPE_CHECKING:
     from llama_index.core import VectorStoreIndex
 
     from backend.agents.rag_agent import AgentChatWorkflow
+    from backend.extractors.openai_compatible import OpenAICompatibleDescriptionSummarizer
+    from backend.persistence.graph_repository import AsyncGraphRepository
     from backend.persistence.repository import DocumentRepository
+    from backend.vector_store.async_chroma import AsyncChromaVectorStore
     from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+    from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
+    from backend.workflows.document_library import GraphIndexer
+    from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
 
@@ -70,6 +76,39 @@ class InvocationLogSettings:
 
 
 @dataclass(frozen=True)
+class GraphSettings:
+    workspace_id: str
+    chunk_collection: str
+    entity_collection: str
+    relation_collection: str
+    extraction_concurrency: int
+    source_metadata_limit: int
+    source_metadata_policy: str
+    candidate_top_k: int
+    candidate_cap: int
+    chunk_score_threshold: float | None
+    entity_score_threshold: float | None
+    relation_score_threshold: float | None
+    gc_retention_hours: int
+    gc_retention_versions: int
+
+
+@dataclass(frozen=True)
+class LocalRerankerSettings:
+    enabled: bool
+    model_path: Path
+    model_repo: str
+    pinned_revision: str
+    device: str
+    download_enabled: bool
+
+
+@dataclass(frozen=True)
+class AdminSettings:
+    api_token: str | None
+
+
+@dataclass(frozen=True)
 class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
@@ -78,6 +117,9 @@ class AppSettings:
     llm: LlmSettings
     rerank: RerankSettings
     invocation_log: InvocationLogSettings
+    graph: GraphSettings
+    local_reranker: LocalRerankerSettings
+    admin: AdminSettings
 
 
 @dataclass(frozen=True)
@@ -96,8 +138,21 @@ class ChatDependencies:
     """Complete stateless RAG and Agent workflow graph for API construction."""
 
     indexing: IndexingDependencies
-    answer_rag: "LlamaIndexAnswerWorkflow"
+    answer_rag: "LlamaIndexAnswerWorkflow | MixedAnswerWorkflow"
     chat_agent: "AgentChatWorkflow"
+    graph: "GraphDependencies"
+
+
+@dataclass(frozen=True)
+class GraphDependencies:
+    repository: "AsyncGraphRepository"
+    chunk_store: "AsyncChromaVectorStore"
+    entity_store: "AsyncChromaVectorStore"
+    relation_store: "AsyncChromaVectorStore"
+    answer_rag: "MixedAnswerWorkflow"
+    extractor: "RetryingCachedGraphExtractor"
+    summarize: "OpenAICompatibleDescriptionSummarizer"
+    index_document: "GraphIndexer"
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -122,6 +177,39 @@ def _bounded_positive_int(environment: Mapping[str, str], *, name: str, maximum:
     if not 1 <= value <= maximum:
         raise RagConfigurationError(f"{name} must be between 1 and {maximum}.")
     return value
+
+
+def _defaulted_int(
+    environment: Mapping[str, str], *, name: str, default: int, minimum: int, maximum: int
+) -> int:
+    raw = environment.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise RagConfigurationError(f"{name} must be an integer.") from error
+    if not minimum <= value <= maximum:
+        raise RagConfigurationError(f"{name} must be between {minimum} and {maximum}.")
+    return value
+
+
+def _optional_threshold(environment: Mapping[str, str], name: str) -> float | None:
+    raw = environment.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise RagConfigurationError(f"{name} must be a number or blank.") from error
+    if not -1 <= value <= 1:
+        raise RagConfigurationError(f"{name} must be between -1 and 1.")
+    return value
+
+
+def _boolean(environment: Mapping[str, str], name: str, *, default: bool = False) -> bool:
+    raw = environment.get(name, "true" if default else "false").strip().casefold()
+    if raw not in {"true", "false"}:
+        raise RagConfigurationError(f"{name} must be true or false.")
+    return raw == "true"
 
 
 def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
@@ -169,12 +257,60 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     invocation_log_value = environment.get("INVOCATION_LOG_DIRECTORY", "data/logs")
     if not invocation_log_value.strip():
         raise RagConfigurationError("INVOCATION_LOG_DIRECTORY must not be empty.")
+    workspace_id = environment.get("WORKSPACE_ID", "default").strip()
+    if not workspace_id:
+        raise RagConfigurationError("WORKSPACE_ID must not be empty.")
+    source_metadata_policy = environment.get("GRAPH_SOURCE_METADATA_POLICY", "KEEP").upper()
+    if source_metadata_policy not in {"KEEP", "FIFO"}:
+        raise RagConfigurationError("GRAPH_SOURCE_METADATA_POLICY must be KEEP or FIFO.")
+    graph = GraphSettings(
+        workspace_id=workspace_id,
+        chunk_collection=environment.get("CHUNK_COLLECTION_NAME", "anyrag_chunks_graph_v1"),
+        entity_collection=environment.get("ENTITY_COLLECTION_NAME", "anyrag_entities_v1"),
+        relation_collection=environment.get("RELATION_COLLECTION_NAME", "anyrag_relations_v1"),
+        extraction_concurrency=_defaulted_int(
+            environment, name="GRAPH_EXTRACTION_CONCURRENCY", default=4, minimum=1, maximum=32
+        ),
+        source_metadata_limit=_defaulted_int(
+            environment, name="GRAPH_SOURCE_METADATA_LIMIT", default=200, minimum=1, maximum=1000
+        ),
+        source_metadata_policy=source_metadata_policy,
+        candidate_top_k=_defaulted_int(
+            environment, name="RETRIEVAL_CANDIDATE_TOP_K", default=20, minimum=1, maximum=100
+        ),
+        candidate_cap=_defaulted_int(
+            environment, name="RETRIEVAL_CANDIDATE_CAP", default=100, minimum=1, maximum=1000
+        ),
+        chunk_score_threshold=_optional_threshold(environment, "CHUNK_SCORE_THRESHOLD"),
+        entity_score_threshold=_optional_threshold(environment, "ENTITY_SCORE_THRESHOLD"),
+        relation_score_threshold=_optional_threshold(environment, "RELATION_SCORE_THRESHOLD"),
+        gc_retention_hours=_defaulted_int(
+            environment, name="GC_RETENTION_HOURS", default=24, minimum=24, maximum=8760
+        ),
+        gc_retention_versions=_defaulted_int(
+            environment, name="GC_RETENTION_VERSIONS", default=2, minimum=2, maximum=100
+        ),
+    )
+    local_reranker = LocalRerankerSettings(
+        enabled=_boolean(environment, "LOCAL_RERANKER_ENABLED"),
+        model_path=Path(
+            environment.get("LOCAL_RERANKER_MODEL_PATH", ".venv/models/bge-reranker-v2-m3")
+        ),
+        model_repo=environment.get("LOCAL_RERANKER_MODEL_REPO", "BAAI/bge-reranker-v2-m3"),
+        pinned_revision=environment.get("LOCAL_RERANKER_PINNED_REVISION", "replace_with_commit"),
+        device=environment.get("LOCAL_RERANKER_DEVICE", "auto"),
+        download_enabled=_boolean(environment, "LOCAL_RERANKER_DOWNLOAD_ENABLED"),
+    )
+    admin_token = environment.get("ADMIN_API_TOKEN")
     return AppSettings(
         embedding=embedding,
         storage=StorageSettings(chroma_path, sqlite_database_url),
         llm=llm,
         rerank=rerank,
         invocation_log=InvocationLogSettings(Path(invocation_log_value)),
+        graph=graph,
+        local_reranker=local_reranker,
+        admin=AdminSettings(admin_token if admin_token and admin_token.strip() else None),
     )
 
 
@@ -216,40 +352,14 @@ def build_indexing_dependencies() -> IndexingDependencies:
 def build_chat_dependencies() -> ChatDependencies:
     """Assemble LlamaIndex answer synthesis and the single-tool LangChain Agent."""
     from langchain_openai import ChatOpenAI
-    from llama_index.llms.openai import OpenAI
-    from llama_index.postprocessor.cohere_rerank import CohereRerank
     from pydantic import SecretStr
 
     from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
     from backend.logging import InvocationLogger, JsonInvocationLogSink
-    from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
     indexing = build_indexing_dependencies()
     invocation_logger = InvocationLogger(
         JsonInvocationLogSink(indexing.settings.invocation_log.directory)
-    )
-    llm = OpenAI(
-        model=indexing.settings.llm.model,
-        api_key=indexing.settings.llm.api_key,
-        api_base=indexing.settings.llm.base_url,
-    )
-
-    def create_reranker(top_n: int) -> CohereRerank:
-        return CohereRerank(
-            top_n=top_n,
-            model=indexing.settings.rerank.model,
-            api_key=indexing.settings.rerank.api_key,
-            max_retries=1,
-        )
-
-    answer_rag = LlamaIndexAnswerWorkflow(
-        index=indexing.index,
-        llm=llm,
-        reranker_factory=create_reranker,
-        rerank_candidate_top_k=indexing.settings.rerank.candidate_top_k,
-        invocation_logger=invocation_logger,
-        provider="openai_compatible",
-        model=indexing.settings.llm.model,
     )
     chat_model = ChatOpenAI(
         model=indexing.settings.llm.model,
@@ -257,6 +367,8 @@ def build_chat_dependencies() -> ChatDependencies:
         base_url=indexing.settings.llm.base_url,
         temperature=0,
     )
+    graph = build_graph_dependencies(indexing.settings)
+    answer_rag = graph.answer_rag
     return ChatDependencies(
         indexing=indexing,
         answer_rag=answer_rag,
@@ -269,4 +381,145 @@ def build_chat_dependencies() -> ChatDependencies:
                 model_name=indexing.settings.llm.model,
             ),
         ),
+        graph=graph,
+    )
+
+
+def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
+    """Build the async graph/query stack from already validated settings."""
+    from collections.abc import Sequence
+    from uuid import uuid4
+
+    from tiktoken import encoding_for_model, get_encoding
+
+    from backend.core.contracts import MarkdownChunk
+    from backend.embeddings.openai_compatible import build_async_embedding_client
+    from backend.extractors.openai_compatible import (
+        OpenAICompatibleAnswerGenerator,
+        OpenAICompatibleDescriptionSummarizer,
+        OpenAICompatibleGraphExtractionModel,
+        OpenAICompatibleKeywordModel,
+    )
+    from backend.persistence.extraction_cache import SqlExtractionCache
+    from backend.persistence.graph_repository import AsyncGraphRepository
+    from backend.loaders.markdown_source import MarkdownDocument
+    from backend.rerankers.cohere import CohereRemoteReranker
+    from backend.rerankers.fallback import FallbackReranker, LocalBgeReranker
+    from backend.retrievers.mixed_retriever import MixedRetriever, RetrievalSettings
+    from backend.vector_store.async_chroma import build_async_chroma_store
+    from backend.vector_store.contracts import VectorCollectionIdentity
+    from backend.workflows.context_budget import ContextBudgeter
+    from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
+    from backend.workflows.graph_indexing import GraphIndexingResult, index_graph_document
+    from backend.workflows.mixed_answer import MixedAnswerWorkflow
+
+    repository = AsyncGraphRepository(
+        settings.storage.sqlite_database_url,
+        workspace_id=settings.graph.workspace_id,
+    )
+    store_kwargs = {
+        "persist_directory": settings.storage.chroma_persist_directory,
+        "source_metadata_limit": settings.graph.source_metadata_limit,
+        "source_metadata_policy": settings.graph.source_metadata_policy,
+    }
+    chunk_store = build_async_chroma_store(
+        identity=VectorCollectionIdentity(settings.graph.chunk_collection, "chunk"),
+        **store_kwargs,  # type: ignore[arg-type]
+    )
+    entity_store = build_async_chroma_store(
+        identity=VectorCollectionIdentity(settings.graph.entity_collection, "entity"),
+        **store_kwargs,  # type: ignore[arg-type]
+    )
+    relation_store = build_async_chroma_store(
+        identity=VectorCollectionIdentity(settings.graph.relation_collection, "relation"),
+        **store_kwargs,  # type: ignore[arg-type]
+    )
+    extraction = RetryingCachedGraphExtractor(
+        client=OpenAICompatibleGraphExtractionModel(settings.llm),
+        model=settings.llm.model,
+        prompt_version="graph-extraction-v1",
+        schema_version="graph-schema-v1",
+        cache=SqlExtractionCache(repository),
+    )
+    embedding = build_async_embedding_client(settings.embedding)
+    summarizer = OpenAICompatibleDescriptionSummarizer(settings.llm)
+    retriever = MixedRetriever(
+        repository=repository,
+        chunk_store=chunk_store,
+        entity_store=entity_store,
+        relation_store=relation_store,
+        embedding=embedding,
+        keyword_model=OpenAICompatibleKeywordModel(settings.llm),
+        settings=RetrievalSettings(
+            candidate_top_k=settings.graph.candidate_top_k,
+            candidate_cap=settings.graph.candidate_cap,
+            chunk_score_threshold=settings.graph.chunk_score_threshold,
+            entity_score_threshold=settings.graph.entity_score_threshold,
+            relation_score_threshold=settings.graph.relation_score_threshold,
+        ),
+    )
+    local = (
+        LocalBgeReranker(
+            model_path=settings.local_reranker.model_path,
+            device=settings.local_reranker.device,
+        )
+        if settings.local_reranker.enabled
+        else None
+    )
+    remote = CohereRemoteReranker(
+        api_key=settings.rerank.api_key,
+        model=settings.rerank.model,
+    )
+    try:
+        tokenizer_encoding = encoding_for_model(settings.llm.model)
+    except KeyError:
+        tokenizer_encoding = get_encoding("cl100k_base")
+
+    class Tokenizer:
+        def count(self, text: str) -> int:
+            return len(tokenizer_encoding.encode(text))
+
+        def truncate(self, text: str, max_tokens: int) -> str:
+            return tokenizer_encoding.decode(tokenizer_encoding.encode(text)[:max_tokens])
+
+    answer = MixedAnswerWorkflow(
+        retriever=retriever,
+        reranker=FallbackReranker(remote=remote, local=local),
+        budgeter=ContextBudgeter(
+            tokenizer=Tokenizer(),
+            server_max_input_tokens=12000,
+            reserved_answer_tokens=1200,
+        ),
+        generator=OpenAICompatibleAnswerGenerator(settings.llm),
+    )
+
+    async def graph_indexer(
+        document: MarkdownDocument,
+        chunks: Sequence[MarkdownChunk],
+        tombstone: bool,
+    ) -> GraphIndexingResult:
+        return await index_graph_document(
+            document=document,
+            chunks=chunks,
+            repository=repository,
+            chunk_store=chunk_store,
+            entity_store=entity_store,
+            relation_store=relation_store,
+            embedding=embedding,
+            extractor=extraction,
+            summarize=summarizer,
+            owner_id=uuid4().hex,
+            extraction_concurrency=settings.graph.extraction_concurrency,
+            tombstone=tombstone,
+        )
+
+    return GraphDependencies(
+        repository=repository,
+        chunk_store=chunk_store,
+        entity_store=entity_store,
+        relation_store=relation_store,
+        answer_rag=answer,
+        extractor=extraction,
+        summarize=summarizer,
+        index_document=graph_indexer,
     )

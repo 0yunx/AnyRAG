@@ -20,10 +20,20 @@ describe("api client", () => {
         ),
       ))
 
-    const result = await api.ask("rag", "Question", 5)
+    const result = await api.ask("rag", "Question", 5, "entity")
 
     expect(result.data.answer).toBe("Grounded")
     expect(result.requestId).toBe("req-1")
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/rag/ask",
+      expect.objectContaining({
+        body: JSON.stringify({
+          question: "Question",
+          similarity_top_k: 5,
+          retrieval_mode: "entity",
+        }),
+      }),
+    )
   })
 
   it("maps the standard error envelope", async () => {

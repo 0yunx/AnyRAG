@@ -1,11 +1,17 @@
 """Alembic environment for explicit SQLite metadata migrations."""
 
 from logging.config import fileConfig
+from pathlib import Path
+import sys
 
-from alembic import context
-from sqlalchemy import engine_from_config, pool
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from backend.persistence.repository import Base
+from alembic import context  # noqa: E402
+from sqlalchemy import engine_from_config, pool  # noqa: E402
+
+from backend.persistence.models import Base  # noqa: E402
 
 config = context.config
 if config.config_file_name is not None:

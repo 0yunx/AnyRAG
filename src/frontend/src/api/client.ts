@@ -6,6 +6,7 @@ import {
   traceDetailSchema,
   traceSummarySchema,
 } from "./schemas"
+import type { RetrievalMode } from "./schemas"
 
 const errorSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
@@ -42,14 +43,23 @@ async function request<T>(
 }
 
 export const api = {
-  ask(mode: "rag" | "agent", question: string, similarityTopK: number) {
+  ask(
+    mode: "rag" | "agent",
+    question: string,
+    similarityTopK: number,
+    retrievalMode: RetrievalMode = "mix",
+  ) {
     return request(
       `/api/${mode === "rag" ? "rag/ask" : "agent/chat"}`,
       ragResponseSchema,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, similarity_top_k: similarityTopK }),
+        body: JSON.stringify({
+          question,
+          similarity_top_k: similarityTopK,
+          retrieval_mode: retrievalMode,
+        }),
       },
     )
   },

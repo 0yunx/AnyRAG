@@ -1,5 +1,7 @@
 """Application workflow for the local single-file Markdown library."""
 
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -7,11 +9,17 @@ from pathlib import Path
 from llama_index.core import VectorStoreIndex
 
 from backend.chunkers.markdown_chunker import chunk_markdown
+from backend.core.contracts import MarkdownChunk
 from backend.loaders import markdown_source
-from backend.loaders.markdown_source import MAX_MARKDOWN_BYTES
+from backend.loaders.markdown_source import MAX_MARKDOWN_BYTES, MarkdownDocument
 from backend.persistence.repository import DocumentRecord, DocumentRepository
 from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
 from backend.workflows.document_indexing import IndexDocumentResult, index_document
+from backend.workflows.graph_indexing import GraphIndexingResult
+
+GraphIndexer = Callable[
+    [MarkdownDocument, Sequence[MarkdownChunk], bool], Awaitable[GraphIndexingResult]
+]
 
 
 class DocumentConflictError(RuntimeError):
@@ -43,11 +51,13 @@ class DocumentLibrary:
     def __init__(
         self, *, repository: DocumentRepository, vector_store: ChromaDocumentStore,
         identity: CollectionIdentity, index: VectorStoreIndex,
+        graph_indexer: GraphIndexer | None = None,
     ) -> None:
         self._repository = repository
         self._vector_store = vector_store
         self._identity = identity
         self._index = index
+        self._graph_indexer = graph_indexer
 
     @staticmethod
     def _document_id(file_name: str) -> str:
@@ -115,9 +125,33 @@ class DocumentLibrary:
             repository=self._repository, vector_store=self._vector_store, index=self._index,
         )
 
+    async def index_document_async(
+        self, document_id: str
+    ) -> IndexDocumentResult | GraphIndexingResult:
+        """Use fenced graph publication when the async graph stack is configured."""
+        graph_indexer = getattr(self, "_graph_indexer", None)
+        if graph_indexer is None:
+            return await asyncio.to_thread(self.index_document, document_id)
+        file_name = self._file_name(document_id)
+        document = markdown_source.read_markdown_document(file_name=file_name)
+        chunks = chunk_markdown(document=document)
+        return await graph_indexer(document, chunks, False)
+
     def delete(self, document_id: str) -> None:
         file_name = self._file_name(document_id)
         path: Path = markdown_source.resolve_markdown_path(file_name=file_name)
         self._vector_store.delete_document(document_id=document_id)
         self._repository.delete_document(document_id)
+        path.unlink()
+
+    async def delete_async(self, document_id: str) -> None:
+        """Publish a tombstone before removing the one explicit source file."""
+        graph_indexer = getattr(self, "_graph_indexer", None)
+        if graph_indexer is None:
+            await asyncio.to_thread(self.delete, document_id)
+            return
+        file_name = self._file_name(document_id)
+        document = markdown_source.read_markdown_document(file_name=file_name)
+        await graph_indexer(document, (), True)
+        path: Path = markdown_source.resolve_markdown_path(file_name=file_name)
         path.unlink()

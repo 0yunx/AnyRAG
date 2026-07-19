@@ -15,17 +15,21 @@ from backend.core.contracts import (
     RerankerServiceError,
 )
 from backend.logging import InvocationContext
+from backend.health import DependencyProbe, HealthProbeError, HealthService
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
+from backend.workflows.graph_indexing import GraphIndexingError
 
 
 @dataclass
 class FakeAnswerWorkflow:
     result: RagAnswer | Exception
+    last_options: QueryOptions | None = None
 
     async def answer(
         self, *, question: str, options: QueryOptions, context: InvocationContext
     ) -> RagAnswer:
         assert context.trace_id
+        self.last_options = options
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -59,6 +63,9 @@ class FakeDocumentLibrary(DocumentLibrary):
     def delete(self, document_id: str) -> None:
         self.deleted.append(document_id)
 
+    def index_document(self, document_id: str) -> None:
+        raise GraphIndexingError(f"private indexing failure for {document_id}")
+
 
 def _answer() -> RagAnswer:
     return RagAnswer("answered", "Grounded answer", [RagSource("doc", "chunk", "guide.md", 0.7, "excerpt")])
@@ -87,6 +94,24 @@ def test_agent_chat_returns_grounded_sources_and_request_id() -> None:
     assert response.status_code == 200
     assert response.json()["sources"][0]["source_path"] == "guide.md"
     assert response.headers["X-Request-ID"]
+
+
+def test_retrieval_mode_is_additive_and_defaults_to_mix() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    client = TestClient(
+        create_app(AppServices(rag, agent, rerank_candidate_top_k=20))
+    )
+
+    explicit = client.post(
+        "/rag/ask", json={"question": "What is indexed?", "retrieval_mode": "entity"}
+    )
+    assert explicit.status_code == 200
+    assert rag.last_options is not None and rag.last_options.retrieval_mode == "entity"
+
+    defaulted = client.post("/rag/ask", json={"question": "What is indexed?"})
+    assert defaulted.status_code == 200
+    assert rag.last_options is not None and rag.last_options.retrieval_mode == "mix"
 
 
 def test_agent_chat_rejects_invalid_input_and_maps_unavailable_failure() -> None:
@@ -152,3 +177,40 @@ def test_document_delete_returns_no_content_and_delegates_once() -> None:
     assert response.status_code == 204
     assert response.content == b""
     assert documents.deleted == ["doc-1"]
+
+
+def test_graph_indexing_failure_maps_to_safe_service_error() -> None:
+    response = _client(_answer(), documents=FakeDocumentLibrary()).post(
+        "/api/documents/doc-1/index"
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "document_service_unavailable"
+    assert "private" not in response.text
+
+
+def test_ready_status_and_admin_detail_auth_are_safe() -> None:
+    async def failed() -> None:
+        raise HealthProbeError("connection_timeout", "Safe timeout.")
+
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                health=HealthService([DependencyProbe("chroma", True, failed)]),
+                admin_token="secret",
+            )
+        )
+    )
+    ready = client.get("/health/ready")
+    assert ready.status_code == 503
+    assert ready.json()["failures"] == ["chroma:connection_timeout"]
+    assert "Safe timeout" not in ready.text
+    assert client.get("/health/detail").status_code == 401
+    detail = client.get("/health/detail", headers={"X-Admin-Token": "secret"})
+    assert detail.status_code == 503
+    assert detail.json()["checks"]["chroma"]["message"] == "Safe timeout."

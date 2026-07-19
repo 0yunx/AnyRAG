@@ -6,11 +6,15 @@ from threading import Lock
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, create_engine, delete, select
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import Session
 
-from backend.vector_store.chroma_store import CollectionIdentity
+from backend.core.contracts import CollectionIdentity
+from backend.persistence.models import Base as ModelBase
+from backend.persistence.models import DocumentState, IngestionAttempt
+
+Base = ModelBase
 
 
 class MetadataStoreError(RuntimeError):
@@ -19,45 +23,6 @@ class MetadataStoreError(RuntimeError):
 
 class DocumentBusyError(RuntimeError):
     """Raised when an active request already owns the document's local lease."""
-
-
-class Base(DeclarativeBase):
-    """Schema metadata consumed by the explicit Alembic migration."""
-
-
-class DocumentState(Base):
-    """Current safe state for one fixed-root Markdown source path."""
-
-    __tablename__ = "documents"
-
-    document_id: Mapped[str] = mapped_column(String, primary_key=True)
-    source_path: Mapped[str] = mapped_column(String, unique=True, nullable=False)
-    current_content_hash: Mapped[str | None] = mapped_column(String, nullable=True)
-    chunking_policy_version: Mapped[str | None] = mapped_column(String, nullable=True)
-    collection_name: Mapped[str | None] = mapped_column(String, nullable=True)
-    embedding_model: Mapped[str | None] = mapped_column(String, nullable=True)
-    embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    status: Mapped[str] = mapped_column(String, nullable=False)
-    last_error_code: Mapped[str | None] = mapped_column(String, nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class IngestionAttempt(Base):
-    """Immutable audit record for one synchronous indexing attempt."""
-
-    __tablename__ = "ingestion_attempts"
-
-    attempt_id: Mapped[str] = mapped_column(String, primary_key=True)
-    document_id: Mapped[str] = mapped_column(ForeignKey("documents.document_id"), nullable=False)
-    requested_content_hash: Mapped[str] = mapped_column(String, nullable=False)
-    chunking_policy_version: Mapped[str] = mapped_column(String, nullable=False)
-    collection_name: Mapped[str] = mapped_column(String, nullable=False)
-    status: Mapped[str] = mapped_column(String, nullable=False)
-    chunk_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    error_code: Mapped[str | None] = mapped_column(String, nullable=True)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 @dataclass(frozen=True)

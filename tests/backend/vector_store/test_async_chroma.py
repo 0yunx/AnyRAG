@@ -1,0 +1,84 @@
+"""Async vector adapter tests use a deterministic in-memory collection fake."""
+
+import asyncio
+from typing import Any
+
+from backend.vector_store.async_chroma import AsyncChromaVectorStore
+from backend.vector_store.contracts import (
+    VectorCollectionIdentity,
+    VectorRecord,
+)
+
+
+class FakeCollection:
+    def __init__(self) -> None:
+        self.upserted: dict[str, Any] | None = None
+        self.query_args: dict[str, Any] | None = None
+        self.deleted: dict[str, Any] | None = None
+
+    def upsert(self, **kwargs: Any) -> None:
+        self.upserted = kwargs
+
+    def query(self, **kwargs: Any) -> dict[str, Any]:
+        self.query_args = kwargs
+        return {
+            "ids": [["default:ent-1:1"]],
+            "metadatas": [[{"logical_id": "ent-1", "workspace_id": "default"}]],
+            "distances": [[0.25]],
+        }
+
+    def get(self, **_: Any) -> dict[str, Any]:
+        return {
+            "ids": ["default:ent-1:1"],
+            "metadatas": [{"logical_id": "ent-1", "workspace_id": "default"}],
+        }
+
+    def delete(self, **kwargs: Any) -> None:
+        self.deleted = kwargs
+
+
+def test_precomputed_vector_is_written_and_searched_without_embedding_callback() -> None:
+    async def scenario() -> None:
+        collection = FakeCollection()
+        store = AsyncChromaVectorStore(
+            collection=collection,
+            identity=VectorCollectionIdentity("entities-v1", "entity"),
+            source_metadata_limit=2,
+        )
+        vector = [0.0] * 1024
+        await store.upsert(
+            [
+                VectorRecord(
+                    record_id="ent-1",
+                    physical_id="default:ent-1:1",
+                    workspace_id="default",
+                    content="Azure\nCloud platform",
+                    embedding=vector,
+                    metadata={"source_ids": ["c1", "c2", "c3"]},
+                )
+            ]
+        )
+        assert collection.upserted is not None
+        metadata = collection.upserted["metadatas"][0]
+        assert metadata["source_count"] == 3
+        assert metadata["sources_truncated"] is True
+        assert metadata["source_ids"] == '["c1","c2"]'
+
+        results = await store.search(
+            query_embedding=vector, workspace_id="default", top_k=3
+        )
+        assert len(results) == 1 and results[0].score == 0.75
+        assert collection.query_args is not None
+        assert collection.query_args["query_embeddings"] == [vector]
+        await store.delete(record_ids=["ent-1"], workspace_id="default")
+        assert collection.deleted == {
+            "where": {
+                "$and": [
+                    {"workspace_id": "default"},
+                    {"logical_id": {"$in": ["ent-1"]}},
+                ]
+            }
+        }
+
+    asyncio.run(scenario())
+

@@ -2,8 +2,11 @@
 
 import logging
 import re
+import secrets
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+from collections.abc import Awaitable, Callable
 from typing import Annotated, AsyncIterator, Literal, cast
 from urllib.parse import unquote
 from uuid import uuid4
@@ -33,13 +36,23 @@ from backend.loaders.markdown_source import (
     DocumentNotFoundError,
 )
 from backend.persistence.repository import DocumentBusyError, MetadataStoreError
+from backend.persistence.graph_repository import (
+    DocumentLeaseConflictError,
+    GraphMetadataStoreError,
+)
+from backend.retrievers.mixed_retriever import RetrievalRouteUnavailableError
+from backend.embeddings.openai_compatible import EmbeddingError
+from backend.workflows.extraction_runtime import GraphExtractionError
+from backend.workflows.graph_indexing import GraphIndexingError
 from backend.vector_store.chroma_store import VectorStoreError
+from backend.vector_store.contracts import AsyncVectorStoreError
 from backend.workflows.document_library import (
     DocumentConflictError,
     DocumentLibrary,
     DocumentSizeError,
 )
 from backend.workflows.rag_answer import AnswerRagWorkflow
+from backend.health import DependencyProbe, HealthReport, HealthService
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _logger = logging.getLogger(__name__)
@@ -54,11 +67,15 @@ class AppServices:
     rerank_candidate_top_k: int
     documents: DocumentLibrary | None = None
     traces: TraceReader | None = None
+    health: HealthService | None = None
+    admin_token: str | None = None
+    recover_graph: Callable[[], Awaitable[int]] | None = None
 
 
 class AskRagRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4_000)
     similarity_top_k: int = Field(default=5, ge=1, le=50)
+    retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
 
 
 class AgentChatRequest(AskRagRequest):
@@ -71,12 +88,31 @@ class SourceCitation(BaseModel):
     source_path: str
     score: float | None
     excerpt: str = Field(max_length=500)
+    retrieval_paths: list[str] = Field(default_factory=list)
+    matched_logical_ids: list[str] = Field(default_factory=list)
+    route_scores: dict[str, float] = Field(default_factory=dict)
+
+
+class RetrievalDiagnosticResponse(BaseModel):
+    requested_mode: Literal["direct", "entity", "relation", "mix"]
+    effective_routes: list[str]
+    degraded: bool
+    reasons: list[str]
+
+
+class RerankerDiagnosticResponse(BaseModel):
+    status: Literal["remote", "local", "unavailable", "not_requested"]
+    degraded: bool
+    reason: str | None = None
 
 
 class RagResponse(BaseModel):
     status: Literal["answered", "no_match"]
     answer: str
     sources: list[SourceCitation]
+    degraded: bool = False
+    retrieval: RetrievalDiagnosticResponse | None = None
+    reranker: RerankerDiagnosticResponse | None = None
 
 
 class DocumentSummaryResponse(BaseModel):
@@ -117,14 +153,60 @@ def _response(answer: RagAnswer) -> RagResponse:
                 source_path=source.source_path,
                 score=source.score,
                 excerpt=source.text,
+                retrieval_paths=list(source.retrieval_paths),
+                matched_logical_ids=list(source.matched_logical_ids),
+                route_scores=dict(source.route_scores or {}),
             )
             for source in answer.sources
         ],
+        degraded=answer.degraded,
+        retrieval=(
+            RetrievalDiagnosticResponse(
+                requested_mode=answer.retrieval.requested_mode,
+                effective_routes=list(answer.retrieval.effective_routes),
+                degraded=answer.retrieval.degraded,
+                reasons=list(answer.retrieval.reasons),
+            )
+            if answer.retrieval is not None
+            else None
+        ),
+        reranker=(
+            RerankerDiagnosticResponse(
+                status=answer.reranker.status,
+                degraded=answer.reranker.degraded,
+                reason=answer.reranker.reason,
+            )
+            if answer.reranker is not None
+            else None
+        ),
     )
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"error": {"code": code, "message": message}})
+
+
+def _health_response(report: HealthReport, *, detailed: bool) -> dict[str, object]:
+    return {
+        "status": report.status,
+        "ready": report.ready,
+        "checked_at": report.checked_at,
+        "failures": list(report.failures),
+        "checks": {
+            name: {
+                "status": check.status,
+                "required": check.required,
+                "latency_ms": check.latency_ms,
+                "error_code": check.error_code,
+                **({"message": check.message, "last_success": check.last_success} if detailed else {}),
+            }
+            for name, check in report.checks.items()
+        },
+    }
+
+
+def _admin_authorized(*, supplied: str | None, configured: str | None) -> bool:
+    return bool(supplied and configured and secrets.compare_digest(supplied, configured))
 
 
 def get_services(request: Request) -> AppServices:
@@ -141,10 +223,24 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     """Create routes from injected workflows; no route constructs infrastructure clients."""
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        graph_repository = None
+        recovery_task: asyncio.Task[None] | None = None
         if services is None:
             from backend.composition import build_chat_dependencies
 
             dependencies = build_chat_dependencies()
+            graph_repository = dependencies.graph.repository
+
+            async def graph_sql_health() -> None:
+                await dependencies.graph.repository.ping()
+
+            async def graph_chroma_health() -> None:
+                await asyncio.gather(
+                    dependencies.graph.chunk_store.ping(),
+                    dependencies.graph.entity_store.ping(),
+                    dependencies.graph.relation_store.ping(),
+                )
+
             app.state.services = AppServices(
                 answer_rag=dependencies.answer_rag,
                 chat_agent=dependencies.chat_agent,
@@ -154,12 +250,43 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     vector_store=dependencies.indexing.vector_store,
                     identity=dependencies.indexing.identity,
                     index=dependencies.indexing.index,
+                    graph_indexer=dependencies.graph.index_document,
                 ),
                 traces=TraceReader(dependencies.indexing.settings.invocation_log.directory),
+                health=HealthService(
+                    [
+                        DependencyProbe("sqlite", True, graph_sql_health),
+                        DependencyProbe("chroma", True, graph_chroma_health),
+                    ]
+                ),
+                admin_token=dependencies.indexing.settings.admin.api_token,
+                recover_graph=lambda: dependencies.graph.repository.recover_abandoned_generations(
+                    limit=100
+                ),
             )
+            await graph_repository.recover_abandoned_generations(limit=100)
+
+            async def recovery_loop() -> None:
+                while True:
+                    await asyncio.sleep(60)
+                    try:
+                        await graph_repository.recover_abandoned_generations(limit=100)
+                    except Exception as error:
+                        _logger.warning(
+                            "graph recovery scan failed: cause=%s", type(error).__name__
+                        )
+
+            recovery_task = asyncio.create_task(recovery_loop())
         else:
             app.state.services = services
-        yield
+        try:
+            yield
+        finally:
+            if recovery_task is not None:
+                recovery_task.cancel()
+                await asyncio.gather(recovery_task, return_exceptions=True)
+            if graph_repository is not None:
+                await graph_repository.close()
 
     app = FastAPI(lifespan=lifespan)
     if services is not None:
@@ -217,14 +344,73 @@ def create_app(services: AppServices | None = None) -> FastAPI:
 
     @app.exception_handler(MetadataStoreError)
     @app.exception_handler(VectorStoreError)
+    @app.exception_handler(GraphMetadataStoreError)
+    @app.exception_handler(AsyncVectorStoreError)
+    @app.exception_handler(RetrievalRouteUnavailableError)
+    @app.exception_handler(EmbeddingError)
+    @app.exception_handler(GraphExtractionError)
+    @app.exception_handler(GraphIndexingError)
     async def document_unavailable(request: Request, error: Exception) -> JSONResponse:
         _logger.warning("document service unavailable: request_id=%s cause=%s", request.state.request_id, type(error).__name__)
         return _error("document_service_unavailable", "The document service is unavailable.", 503)
+
+    @app.exception_handler(DocumentLeaseConflictError)
+    async def graph_document_conflict(request: Request, error: DocumentLeaseConflictError) -> JSONResponse:
+        return _error("document_conflict", "Document indexing is already in progress.", 409)
 
     @app.get("/health")
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/health/live")
+    async def health_live() -> dict[str, object]:
+        return {"status": "alive", "live": True}
+
+    @app.get("/health/ready")
+    async def health_ready(
+        services: Annotated[AppServices, Depends(get_services)],
+    ) -> JSONResponse:
+        report = await (
+            services.health.check() if services.health is not None else HealthService(()).check()
+        )
+        return JSONResponse(
+            status_code=200 if report.ready else 503,
+            content=_health_response(report, detailed=False),
+        )
+
+    @app.get("/health/detail")
+    async def health_detail(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(
+            supplied=admin_token, configured=services.admin_token
+        ):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        report = await (
+            services.health.check(detailed=True)
+            if services.health is not None
+            else HealthService(()).check(detailed=True)
+        )
+        return JSONResponse(
+            status_code=200 if report.ready else 503,
+            content=_health_response(report, detailed=True),
+        )
+
+    @app.post("/admin/recovery")
+    async def recover_graph(
+        services: Annotated[AppServices, Depends(get_services)],
+        admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
+    ) -> JSONResponse:
+        if not _admin_authorized(
+            supplied=admin_token, configured=services.admin_token
+        ):
+            return _error("admin_unauthorized", "Administrator authorization is required.", 401)
+        if services.recover_graph is None:
+            return _error("admin_unavailable", "Graph recovery is unavailable.", 503)
+        recovered = await services.recover_graph()
+        return JSONResponse(status_code=200, content={"recovered": recovered})
 
     @app.post("/api/rag/ask", response_model=RagResponse)
     @app.post("/rag/ask", response_model=RagResponse)
@@ -240,7 +426,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return _response(
             await services.answer_rag.answer(
                 question=request_body.question,
-                options=QueryOptions(similarity_top_k=request_body.similarity_top_k),
+                options=QueryOptions(
+                    similarity_top_k=request_body.similarity_top_k,
+                    retrieval_mode=request_body.retrieval_mode,
+                ),
                 context=InvocationContext(request.state.request_id, "/rag/ask"),
             )
         )
@@ -259,7 +448,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return _response(
             await services.chat_agent.answer(
                 question=request_body.question,
-                options=QueryOptions(similarity_top_k=request_body.similarity_top_k),
+                options=QueryOptions(
+                    similarity_top_k=request_body.similarity_top_k,
+                    retrieval_mode=request_body.retrieval_mode,
+                ),
                 context=InvocationContext(request.state.request_id, "/agent/chat"),
             )
         )
@@ -289,16 +481,25 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return asdict(_required_service(services.documents).detail(document_id))
 
     @app.post("/api/documents/{document_id}/index")
-    def index_document_route(
+    async def index_document_route(
         document_id: str, services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object]:
-        return asdict(_required_service(services.documents).index_document(document_id))
+        document_service = _required_service(services.documents)
+        if getattr(document_service, "_graph_indexer", None) is not None:
+            result = await document_service.index_document_async(document_id)
+        else:
+            result = document_service.index_document(document_id)
+        return asdict(result)
 
     @app.delete("/api/documents/{document_id}", status_code=204)
-    def delete_document_route(
+    async def delete_document_route(
         document_id: str, services: Annotated[AppServices, Depends(get_services)],
     ) -> Response:
-        _required_service(services.documents).delete(document_id)
+        document_service = _required_service(services.documents)
+        if getattr(document_service, "_graph_indexer", None) is not None:
+            await document_service.delete_async(document_id)
+        else:
+            document_service.delete(document_id)
         return Response(status_code=204)
 
     @app.get("/api/traces")

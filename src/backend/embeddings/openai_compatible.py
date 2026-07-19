@@ -3,7 +3,7 @@
 import math
 from typing import Protocol, Sequence
 
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from pydantic import PrivateAttr
 
@@ -31,6 +31,12 @@ class EmbeddingClient(Protocol):
     """Project port replaceable by deterministic test fakes."""
 
     def embed_texts(self, *, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
+
+
+class AsyncEmbeddingClient(Protocol):
+    """Async provider boundary used by graph indexing and mixed retrieval."""
+
+    async def embed_texts(self, *, texts: Sequence[str]) -> Sequence[Sequence[float]]: ...
 
 
 def validate_embedding_vectors(*, texts: Sequence[str], vectors: Sequence[Sequence[float]]) -> None:
@@ -66,6 +72,31 @@ class OpenAICompatibleEmbeddingClient:
 def build_embedding_client(settings: EmbeddingSettings) -> EmbeddingClient:
     """Build the one approved OpenAI-compatible MVP adapter."""
     return OpenAICompatibleEmbeddingClient(settings)
+
+
+class AsyncOpenAICompatibleEmbeddingClient:
+    """Native async adapter that preserves one ordered provider batch."""
+
+    def __init__(self, settings: EmbeddingSettings) -> None:
+        if settings.model != MVP_EMBEDDING_MODEL or settings.batch_size <= 0:
+            raise EmbeddingConfigurationError("Invalid MVP embedding settings.")
+        self._client = AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url)
+        self._model = settings.model
+
+    async def embed_texts(self, *, texts: Sequence[str]) -> Sequence[Sequence[float]]:
+        try:
+            response = await self._client.embeddings.create(model=self._model, input=list(texts))
+        except Exception as error:
+            raise EmbeddingProviderUnavailableError(
+                "The embedding provider is unavailable."
+            ) from error
+        vectors = tuple(item.embedding for item in response.data)
+        validate_embedding_vectors(texts=texts, vectors=vectors)
+        return vectors
+
+
+def build_async_embedding_client(settings: EmbeddingSettings) -> AsyncEmbeddingClient:
+    return AsyncOpenAICompatibleEmbeddingClient(settings)
 
 
 class OpenAICompatibleLlamaIndexEmbedding(BaseEmbedding):
