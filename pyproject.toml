@@ -36,8 +36,12 @@ local-reranker = [
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = [
+    "live: explicit opt-in smoke tests that may access paid network providers",
+]
 
 [tool.ruff]
+extend-exclude = [".trellis"]
 line-length = 100
 
 [tool.mypy]

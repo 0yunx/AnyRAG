@@ -2,8 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 
 from fastapi.testclient import TestClient
+import pytest
 
 from backend.agents.rag_agent import AgentChatWorkflow, RagTool
 from backend.api.app import AppServices, create_app
@@ -20,6 +22,7 @@ from backend.health import DependencyProbe, HealthProbeError, HealthService
 from backend.persistence.graph_repository import ReindexJobItemSnapshot, ReindexJobSnapshot
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
+from backend.workflows.gc_runtime import GcRunResult
 from backend.rerankers.local_installer import (
     ALLOWED_MODEL_REPOSITORY,
     PINNED_MODEL_REVISION,
@@ -375,3 +378,56 @@ def test_admin_reindex_routes_are_authorized_additive_and_sanitized() -> None:
     assert "private" not in status.text and "Traceback" not in status.text
     assert missing.status_code == 404
     assert reindex.created == [["doc-1"], None]
+
+
+def test_recovery_and_gc_aliases_are_authorized_and_redact_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+
+    async def recover() -> int:
+        return 2
+
+    async def collect() -> GcRunResult:
+        return GcRunResult(claimed=3, deleted=2, failed=1, skipped=0, leader=True)
+
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                admin_token="secret",
+                recover_graph=recover,
+                collect_graph=collect,
+            )
+        )
+    )
+    assert client.post("/api/admin/recovery").status_code == 401
+    recovered = client.post("/api/admin/recovery", headers={"X-Admin-Token": "secret"})
+    collected = client.post("/admin/gc", headers={"X-Admin-Token": "secret"})
+    assert recovered.status_code == 200 and recovered.json() == {"recovered": 2}
+    assert collected.status_code == 200 and collected.json()["deleted"] == 2
+
+    async def failed_recovery() -> int:
+        raise RuntimeError("private database path and stack")
+
+    failed_client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                admin_token="secret",
+                recover_graph=failed_recovery,
+            )
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="backend.api.app"):
+        failed = failed_client.post("/admin/recovery", headers={"X-Admin-Token": "secret"})
+    assert failed.status_code == 503
+    assert failed.json()["error"]["code"] == "recovery_unavailable"
+    assert "private" not in failed.text and "Traceback" not in failed.text
+    request_id = failed.headers["X-Request-ID"]
+    assert any(request_id in record.getMessage() for record in caplog.records)

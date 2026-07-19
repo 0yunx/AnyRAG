@@ -610,6 +610,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     @app.post("/admin/recovery")
     @app.post("/api/admin/recovery")
     async def recover_graph(
+        request: Request,
         services: Annotated[AppServices, Depends(get_services)],
         admin_token: Annotated[str | None, Header(alias="X-Admin-Token")] = None,
     ) -> JSONResponse:
@@ -617,7 +618,15 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             return _error("admin_unauthorized", "Administrator authorization is required.", 401)
         if services.recover_graph is None:
             return _error("admin_unavailable", "Graph recovery is unavailable.", 503)
-        recovered = await services.recover_graph()
+        try:
+            recovered = await services.recover_graph()
+        except Exception as error:
+            _logger.warning(
+                "manual graph recovery failed: request_id=%s cause=%s",
+                request.state.request_id,
+                type(error).__name__,
+            )
+            return _error("recovery_unavailable", "Graph recovery is unavailable.", 503)
         return JSONResponse(status_code=200, content={"recovered": recovered})
 
     @app.post("/admin/gc")

@@ -132,9 +132,14 @@ def test_gc_runner_records_retryable_vector_failure(tmp_path: Path) -> None:
             ).run_once()
             assert result.failed == 1
             async with repository._sessions() as session:
-                job = await session.scalar(
-                    select(GcJob).where(GcJob.workspace_id == "default")
+                pointer = await session.scalar(
+                    select(VectorPointer).where(
+                        VectorPointer.workspace_id == "default",
+                        VectorPointer.logical_id == "logical-1",
+                    )
                 )
+                assert pointer is not None and pointer.physical_id == "physical-current"
+                job = await session.scalar(select(GcJob).where(GcJob.workspace_id == "default"))
                 assert job is not None
                 assert job.state == "GC_FAILED"
                 assert job.retry_count == 1

@@ -37,3 +37,20 @@ pnpm typecheck
 pnpm test --run
 pnpm build
 ```
+
+### Explicit live provider smoke tests
+
+The default `uv run pytest` command never executes provider smoke tests or reads
+provider credentials. Live tests require both a pytest flag and an environment
+gate, and use only fixed non-sensitive smoke prompts:
+
+```powershell
+$env:RUN_LIVE_SMOKE_TESTS = "true"
+# Export real LLM_*, EMBEDDING_*, and COHERE_* values in this shell.
+uv run pytest -m live --run-live
+```
+
+Running `uv run pytest -m live` without `--run-live`, leaving the gate disabled,
+or omitting a required provider variable fails with an explicit prerequisite
+message. Live calls may consume provider quota and are never part of CI/default
+verification.

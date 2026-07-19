@@ -3,7 +3,7 @@
   "name": "recovery-live-verification",
   "title": "Recovery and live verification matrix",
   "description": "Add offline crash-point recovery tests and opt-in live smoke tests.",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": null,

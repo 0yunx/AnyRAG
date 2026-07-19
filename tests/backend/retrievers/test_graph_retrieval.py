@@ -1,10 +1,15 @@
 """Keyword parsing and route fusion tests have no provider dependency."""
 
+import asyncio
+from collections.abc import Sequence
+
 from backend.retrievers.graph_retrieval import (
     RouteCandidate,
     parse_keyword_groups,
     round_robin_fuse,
+    search_active_vectors,
 )
+from backend.vector_store.contracts import VectorCollectionIdentity, VectorSearchResult
 
 
 def test_keyword_parser_strips_think_fence_normalizes_and_deduplicates() -> None:
@@ -38,3 +43,39 @@ def test_round_robin_fusion_preserves_all_paths_without_adding_scores() -> None:
     assert fused[0].route_scores == {"direct": 0.8, "entity": 0.9}
     assert fused[1].matched_logical_ids == ["rel-1"]
 
+
+def test_stale_physical_pointer_is_filtered_and_candidate_window_refills() -> None:
+    class Store:
+        identity = VectorCollectionIdentity("chunks-v1", "chunk")
+
+        def __init__(self) -> None:
+            self.windows: list[int] = []
+
+        async def search(self, *, top_k: int, **_: object) -> Sequence[VectorSearchResult]:
+            self.windows.append(top_k)
+            values = (
+                VectorSearchResult("stale", "physical-stale", 0.95, {}),
+                VectorSearchResult("active", "physical-active", 0.8, {}),
+            )
+            return values[:top_k]
+
+    class Repository:
+        async def active_physical_ids(self, **_: object) -> set[str]:
+            return {"physical-active"}
+
+    async def scenario() -> None:
+        store = Store()
+        results = await search_active_vectors(
+            store=store,  # type: ignore[arg-type]
+            repository=Repository(),  # type: ignore[arg-type]
+            kind="chunk",
+            query_embedding=[0.0] * 1024,
+            workspace_id="default",
+            top_k=1,
+            initial_candidates=1,
+            candidate_cap=4,
+        )
+        assert [result.physical_id for result in results] == ["physical-active"]
+        assert store.windows == [1, 2]
+
+    asyncio.run(scenario())

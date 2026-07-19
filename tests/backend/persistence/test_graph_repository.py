@@ -9,7 +9,7 @@ from uuid import uuid4
 from alembic import command
 from alembic.config import Config
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
 from backend.persistence.graph_repository import (
@@ -19,7 +19,7 @@ from backend.persistence.graph_repository import (
     StaleFencingTokenError,
     VectorPointerUpdate,
 )
-from backend.persistence.models import GcJob, ReindexJobItem
+from backend.persistence.models import GcJob, GcLease, ReindexJobItem, VectorPointer
 from backend.persistence.extraction_cache import SqlLlmCache
 
 
@@ -250,6 +250,153 @@ def test_worker_heartbeat_and_recovery_backlog_are_workspace_scoped(tmp_path: Pa
             assert worker is not None
             assert worker.status == "IDLE" and worker.last_success_at is not None
             assert await repository.recovery_backlog() == 0
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_active_chunks_and_vector_pointers_are_workspace_isolated(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'workspace-isolation.sqlite3'}"
+    _upgrade(database_url)
+
+    async def publish(repository: AsyncGraphRepository, text: str, physical_id: str) -> None:
+        grant = await repository.acquire_document_lease(
+            document_id="shared-doc", owner_id=f"worker-{repository.workspace_id}"
+        )
+        generation = await repository.begin_generation(
+            grant=grant,
+            source_path="guide.md",
+            content_hash=f"hash-{repository.workspace_id}",
+            chunking_policy_version=CHUNKING_POLICY_VERSION,
+        )
+        await repository.store_chunks(
+            generation=generation,
+            chunks=[
+                MarkdownChunk(
+                    "shared-doc",
+                    "shared-chunk",
+                    0,
+                    text,
+                    "guide.md",
+                    f"hash-{repository.workspace_id}",
+                    CHUNKING_POLICY_VERSION,
+                )
+            ],
+        )
+        vector_written = await repository.transition_generation(
+            generation=generation,
+            expected_state="PREPARING",
+            next_state="VECTOR_WRITTEN",
+        )
+        await repository.publish_generation(
+            grant=grant,
+            generation=vector_written,
+            pointers=[VectorPointerUpdate("chunk", "shared-chunk", physical_id, 1)],
+        )
+        await repository.release_document_lease(grant)
+
+    async def scenario() -> None:
+        first = AsyncGraphRepository(database_url, workspace_id="workspace-a")
+        second = AsyncGraphRepository(database_url, workspace_id="workspace-b")
+        try:
+            await publish(first, "workspace A text", "physical-a")
+            await publish(second, "workspace B text", "physical-b")
+
+            first_chunks = await first.get_active_chunks(["shared-chunk"])
+            second_chunks = await second.get_active_chunks(["shared-chunk"])
+            assert [chunk.text for chunk in first_chunks] == ["workspace A text"]
+            assert [chunk.text for chunk in second_chunks] == ["workspace B text"]
+            assert await first.active_physical_ids(
+                kind="chunk", physical_ids=["physical-a", "physical-b"]
+            ) == {"physical-a"}
+            assert await second.active_physical_ids(
+                kind="chunk", physical_ids=["physical-a", "physical-b"]
+            ) == {"physical-b"}
+        finally:
+            await first.close()
+            await second.close()
+
+    asyncio.run(scenario())
+
+
+def test_stale_gc_worker_cannot_complete_claim_or_change_active_pointer(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'stale-gc.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        try:
+            now = datetime.now(timezone.utc)
+            async with repository._sessions.begin() as session:
+                session.add(
+                    GcJob(
+                        job_id="old-job",
+                        workspace_id="default",
+                        vector_kind="chunk",
+                        logical_id="logical",
+                        physical_id="physical-old",
+                        state="GC_PENDING",
+                        retry_count=0,
+                        next_retry_at=None,
+                        error_code=None,
+                        eligible_at=now - timedelta(hours=25),
+                        rollback_protected=False,
+                        created_at=now - timedelta(hours=25),
+                        updated_at=now,
+                    )
+                )
+                session.add(
+                    GcJob(
+                        job_id="protected-job",
+                        workspace_id="default",
+                        vector_kind="chunk",
+                        logical_id="logical",
+                        physical_id="physical-newer-old",
+                        state="GC_PENDING",
+                        retry_count=0,
+                        next_retry_at=None,
+                        error_code=None,
+                        eligible_at=now - timedelta(hours=24),
+                        rollback_protected=False,
+                        created_at=now - timedelta(hours=24),
+                        updated_at=now,
+                    )
+                )
+                session.add(
+                    VectorPointer(
+                        pointer_id="active-pointer",
+                        workspace_id="default",
+                        vector_kind="chunk",
+                        logical_id="logical",
+                        physical_id="physical-active",
+                        aggregate_revision=2,
+                        generation_id=None,
+                        updated_at=now,
+                    )
+                )
+            stale_grant = await repository.acquire_gc_lease(owner_id="gc-a")
+            claims = await repository.claim_gc_jobs(grant=stale_grant, retention_versions=2)
+            assert [claim.job_id for claim in claims] == ["old-job"]
+            async with repository._sessions.begin() as session:
+                await session.execute(
+                    update(GcLease)
+                    .where(GcLease.lease_name == stale_grant.lease_name)
+                    .values(expires_at=now - timedelta(seconds=1))
+                )
+            current_grant = await repository.acquire_gc_lease(owner_id="gc-b")
+
+            with pytest.raises(StaleFencingTokenError):
+                await repository.mark_gc_job_succeeded(grant=stale_grant, job_id="old-job")
+            async with repository._sessions() as session:
+                pointer = await session.scalar(
+                    select(VectorPointer).where(
+                        VectorPointer.workspace_id == "default",
+                        VectorPointer.logical_id == "logical",
+                    )
+                )
+                assert pointer is not None and pointer.physical_id == "physical-active"
+            assert await repository.release_gc_lease(current_grant)
         finally:
             await repository.close()
 

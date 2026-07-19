@@ -4,8 +4,18 @@ import asyncio
 from typing import Any, Sequence
 
 from backend.persistence.graph_repository import AuthoritativeChunk
-from backend.retrievers.mixed_retriever import MixedRetriever, RetrievalSettings
-from backend.vector_store.contracts import VectorCollectionIdentity, VectorSearchResult
+import pytest
+
+from backend.retrievers.mixed_retriever import (
+    MixedRetriever,
+    RetrievalRouteUnavailableError,
+    RetrievalSettings,
+)
+from backend.vector_store.contracts import (
+    AsyncVectorStoreError,
+    VectorCollectionIdentity,
+    VectorSearchResult,
+)
 
 
 class FakeRepository:
@@ -14,12 +24,17 @@ class FakeRepository:
     async def active_physical_ids(self, **kwargs: Any) -> set[str]:
         return set(kwargs["physical_ids"])
 
-    async def source_chunk_ids(self, *, kind: str, logical_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    async def source_chunk_ids(
+        self, *, kind: str, logical_ids: Sequence[str]
+    ) -> dict[str, tuple[str, ...]]:
         prefix = "entity" if kind == "entity" else "relation"
         return {logical_id: (f"chunk-{prefix}",) for logical_id in logical_ids}
 
     async def get_active_chunks(self, chunk_ids: Sequence[str]) -> tuple[AuthoritativeChunk, ...]:
-        return tuple(AuthoritativeChunk("doc", chunk_id, index, chunk_id, "guide.md") for index, chunk_id in enumerate(chunk_ids))
+        return tuple(
+            AuthoritativeChunk("doc", chunk_id, index, chunk_id, "guide.md")
+            for index, chunk_id in enumerate(chunk_ids)
+        )
 
 
 class FakeStore:
@@ -28,9 +43,16 @@ class FakeStore:
         self.record_id = record_id
         self.embeddings: list[Sequence[float]] = []
 
-    async def search(self, *, query_embedding: Sequence[float], **_: Any) -> Sequence[VectorSearchResult]:
+    async def search(
+        self, *, query_embedding: Sequence[float], **_: Any
+    ) -> Sequence[VectorSearchResult]:
         self.embeddings.append(query_embedding)
         return [VectorSearchResult(self.record_id, f"physical-{self.record_id}", 0.8, {})]
+
+
+class MissingCollectionStore(FakeStore):
+    async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+        raise AsyncVectorStoreError("private collection path")
 
 
 class FakeEmbedding:
@@ -104,5 +126,39 @@ def test_mix_keyword_failure_degrades_to_direct_with_diagnostics() -> None:
         assert result.diagnostics.effective_routes == ("direct",)
         assert result.diagnostics.reasons == ("keyword_model:RuntimeError",)
         assert embedding.calls == [("question",)]
+
+    asyncio.run(scenario())
+
+
+def test_optional_collection_loss_degrades_mix_but_direct_loss_fails_closed() -> None:
+    async def scenario() -> None:
+        optional_loss = MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=FakeStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
+            entity_store=MissingCollectionStore("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(candidate_top_k=3, oversample_factor=1, candidate_cap=3),
+        )
+        result = await optional_loss.retrieve(
+            question="How does Azure authentication work?", mode="mix"
+        )
+        assert result.diagnostics.degraded
+        assert result.diagnostics.effective_routes == ("direct", "relation")
+        assert result.diagnostics.reasons == ("entity:AsyncVectorStoreError",)
+
+        direct_loss = MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=MissingCollectionStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(candidate_top_k=3, oversample_factor=1, candidate_cap=3),
+        )
+        with pytest.raises(RetrievalRouteUnavailableError) as caught:
+            await direct_loss.retrieve(question="How does Azure authentication work?", mode="mix")
+        assert "private" not in str(caught.value)
 
     asyncio.run(scenario())
