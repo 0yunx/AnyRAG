@@ -3,9 +3,12 @@
 import asyncio
 from typing import Any
 
+import pytest
+
 from backend.vector_store.async_chroma import AsyncChromaVectorStore
 from backend.vector_store.contracts import (
     VectorCollectionIdentity,
+    VectorDimensionError,
     VectorRecord,
 )
 
@@ -79,6 +82,54 @@ def test_precomputed_vector_is_written_and_searched_without_embedding_callback()
                 ]
             }
         }
+
+    asyncio.run(scenario())
+
+
+def test_subset_search_uses_workspace_and_logical_id_filter() -> None:
+    async def scenario() -> None:
+        collection = FakeCollection()
+        store = AsyncChromaVectorStore(
+            collection=collection,
+            identity=VectorCollectionIdentity("chunks-v1", "chunk"),
+        )
+        vector = [0.0] * 1024
+
+        assert await store.search_subset(
+            query_embedding=vector,
+            workspace_id="workspace-a",
+            record_ids=[],
+            top_k=2,
+        ) == ()
+        assert collection.query_args is None
+
+        results = await store.search_subset(
+            query_embedding=vector,
+            workspace_id="workspace-a",
+            record_ids=["chunk-2", "chunk-1", "chunk-2"],
+            top_k=2,
+        )
+
+        assert [result.record_id for result in results] == ["ent-1"]
+        assert collection.query_args == {
+            "query_embeddings": [vector],
+            "n_results": 2,
+            "where": {
+                "$and": [
+                    {"workspace_id": "workspace-a"},
+                    {"logical_id": {"$in": ["chunk-2", "chunk-1"]}},
+                ]
+            },
+            "include": ["metadatas", "distances"],
+        }
+
+        with pytest.raises(VectorDimensionError):
+            await store.search_subset(
+                query_embedding=[0.0],
+                workspace_id="workspace-a",
+                record_ids=["chunk-1"],
+                top_k=1,
+            )
 
     asyncio.run(scenario())
 

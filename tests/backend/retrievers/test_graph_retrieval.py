@@ -79,3 +79,65 @@ def test_stale_physical_pointer_is_filtered_and_candidate_window_refills() -> No
         assert store.windows == [1, 2]
 
     asyncio.run(scenario())
+
+
+def test_subset_search_refills_after_stale_pointer_without_reembedding() -> None:
+    class Store:
+        identity = VectorCollectionIdentity("chunks-v1", "chunk")
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[Sequence[float], tuple[str, ...], int]] = []
+
+        async def search_subset(
+            self,
+            *,
+            query_embedding: Sequence[float],
+            record_ids: Sequence[str],
+            top_k: int,
+            **_: object,
+        ) -> Sequence[VectorSearchResult]:
+            self.calls.append((query_embedding, tuple(record_ids), top_k))
+            values = (
+                VectorSearchResult("chunk-1", "physical-stale", 0.95, {}),
+                VectorSearchResult("chunk-2", "physical-active", 0.8, {}),
+            )
+            return values[:top_k]
+
+    class Repository:
+        async def active_physical_ids(self, **_: object) -> set[str]:
+            return {"physical-active"}
+
+    async def scenario() -> None:
+        vector = [0.25] * 1024
+        store = Store()
+        results = await search_active_vectors(
+            store=store,  # type: ignore[arg-type]
+            repository=Repository(),  # type: ignore[arg-type]
+            kind="chunk",
+            query_embedding=vector,
+            workspace_id="default",
+            record_ids=("chunk-1", "chunk-2"),
+            top_k=1,
+            initial_candidates=1,
+            candidate_cap=4,
+        )
+
+        assert [result.record_id for result in results] == ["chunk-2"]
+        assert store.calls == [
+            (vector, ("chunk-1", "chunk-2"), 1),
+            (vector, ("chunk-1", "chunk-2"), 2),
+        ]
+
+        empty = await search_active_vectors(
+            store=store,  # type: ignore[arg-type]
+            repository=Repository(),  # type: ignore[arg-type]
+            kind="chunk",
+            query_embedding=vector,
+            workspace_id="default",
+            record_ids=(),
+            top_k=1,
+        )
+        assert empty == ()
+        assert len(store.calls) == 2
+
+    asyncio.run(scenario())

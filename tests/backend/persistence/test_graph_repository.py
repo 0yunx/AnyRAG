@@ -12,10 +12,13 @@ import pytest
 from sqlalchemy import select, update
 
 from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
+from backend.core.graph import EntityEvidence, RelationEvidence, entity_logical_id, relation_logical_id
 from backend.persistence.graph_repository import (
     AsyncGraphRepository,
     DocumentLeaseConflictError,
+    EntityAggregateWrite,
     GcLeaseConflictError,
+    RelationAggregateWrite,
     StaleFencingTokenError,
     VectorPointerUpdate,
 )
@@ -397,6 +400,137 @@ def test_stale_gc_worker_cannot_complete_claim_or_change_active_pointer(tmp_path
                 )
                 assert pointer is not None and pointer.physical_id == "physical-active"
             assert await repository.release_gc_lease(current_grant)
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite:///{tmp_path / 'neighborhood.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        try:
+            grant = await repository.acquire_document_lease(
+                document_id="doc", owner_id="worker"
+            )
+            generation = await repository.begin_generation(
+                grant=grant,
+                source_path="guide.md",
+                content_hash="hash",
+                chunking_policy_version=CHUNKING_POLICY_VERSION,
+            )
+            chunks = [
+                MarkdownChunk(
+                    "doc", "chunk-1", 0, "Azure uses OAuth", "guide.md", "hash", CHUNKING_POLICY_VERSION
+                ),
+                MarkdownChunk(
+                    "doc", "chunk-2", 1, "OAuth works with Entra", "guide.md", "hash", CHUNKING_POLICY_VERSION
+                ),
+            ]
+            await repository.store_chunks(generation=generation, chunks=chunks)
+            azure_id = entity_logical_id("Azure")
+            oauth_id = entity_logical_id("OAuth")
+            entra_id = entity_logical_id("Entra")
+            azure_oauth_id = relation_logical_id("Azure", "OAuth")
+            oauth_entra_id = relation_logical_id("OAuth", "Entra")
+            await repository.stage_graph_data(
+                generation=generation,
+                entity_evidence=[
+                    EntityEvidence("chunk-1", "Azure", "platform", "Cloud"),
+                    EntityEvidence("chunk-1", "OAuth", "protocol", "Auth"),
+                    EntityEvidence("chunk-2", "OAuth", "protocol", "Auth"),
+                    EntityEvidence("chunk-2", "Entra", "platform", "Identity"),
+                ],
+                relation_evidence=[
+                    RelationEvidence("chunk-1", "Azure", "OAuth", "uses", ("auth",)),
+                    RelationEvidence("chunk-2", "OAuth", "Entra", "connects", ("identity",)),
+                ],
+                entities=[
+                    EntityAggregateWrite(
+                        azure_id, "azure", "Azure", "platform", "Cloud", ("chunk-1",), 1, "p-azure"
+                    ),
+                    EntityAggregateWrite(
+                        oauth_id,
+                        "oauth",
+                        "OAuth",
+                        "protocol",
+                        "Auth",
+                        ("chunk-1", "chunk-2"),
+                        1,
+                        "p-oauth",
+                    ),
+                    EntityAggregateWrite(
+                        entra_id, "entra", "Entra", "platform", "Identity", ("chunk-2",), 1, "p-entra"
+                    ),
+                ],
+                relations=[
+                    RelationAggregateWrite(
+                        azure_oauth_id,
+                        "azure",
+                        "oauth",
+                        ("auth",),
+                        "uses",
+                        1,
+                        ("chunk-1",),
+                        1,
+                        "p-azure-oauth",
+                    ),
+                    RelationAggregateWrite(
+                        oauth_entra_id,
+                        "entra",
+                        "oauth",
+                        ("identity",),
+                        "connects",
+                        1,
+                        ("chunk-2",),
+                        1,
+                        "p-oauth-entra",
+                    ),
+                ],
+            )
+            vector_written = await repository.transition_generation(
+                generation=generation,
+                expected_state="PREPARING",
+                next_state="VECTOR_WRITTEN",
+            )
+            await repository.publish_generation(
+                grant=grant,
+                generation=vector_written,
+                pointers=[
+                    VectorPointerUpdate("chunk", "chunk-1", "p-chunk-1", 1),
+                    VectorPointerUpdate("chunk", "chunk-2", "p-chunk-2", 1),
+                    VectorPointerUpdate("entity", azure_id, "p-azure", 1),
+                    VectorPointerUpdate("entity", oauth_id, "p-oauth", 1),
+                    VectorPointerUpdate("entity", entra_id, "p-entra", 1),
+                    VectorPointerUpdate("relation", azure_oauth_id, "p-azure-oauth", 1),
+                    VectorPointerUpdate("relation", oauth_entra_id, "p-oauth-entra", 1),
+                ],
+            )
+
+            neighborhood = await repository.graph_neighborhood(
+                entity_ids=[azure_id, "ent-missing"],
+                relation_ids=[oauth_entra_id, "rel-missing"],
+            )
+            assert [entity.entity_id for entity in neighborhood.seed_entities] == [azure_id]
+            assert neighborhood.seed_entities[0].degree == 1
+            assert [relation.relation_id for relation in neighborhood.incident_relations[azure_id]] == [
+                azure_oauth_id
+            ]
+            assert neighborhood.incident_relations[azure_id][0].endpoint_degree == 3
+            assert [
+                entity.entity_id for entity in neighborhood.endpoint_entities[oauth_entra_id]
+            ] == [entra_id, oauth_id]
+            assert [entity.degree for entity in neighborhood.endpoint_entities[oauth_entra_id]] == [
+                1,
+                2,
+            ]
+            assert neighborhood.missing_entity_ids == ("ent-missing",)
+            assert neighborhood.missing_relation_ids == ("rel-missing",)
         finally:
             await repository.close()
 

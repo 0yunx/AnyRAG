@@ -10,6 +10,10 @@ import pytest
 from backend.agents.rag_agent import AgentChatWorkflow, RagTool
 from backend.api.app import AppServices, create_app
 from backend.core.contracts import (
+    GraphContextReport,
+    GraphEntityContext,
+    GraphMatchReport,
+    GraphRelationContext,
     QueryOptions,
     RagAnswer,
     RagSource,
@@ -185,6 +189,61 @@ def test_retrieval_mode_is_additive_and_defaults_to_mix() -> None:
     defaulted = client.post("/rag/ask", json={"question": "What is indexed?"})
     assert defaulted.status_code == 200
     assert rag.last_options is not None and rag.last_options.retrieval_mode == "mix"
+
+
+def test_graph_diagnostics_are_additive_bounded_and_keep_sources_chunk_only() -> None:
+    answer = RagAnswer(
+        "answered",
+        "Grounded answer",
+        [
+            RagSource(
+                "doc",
+                "chunk",
+                "guide.md",
+                None,
+                "excerpt",
+                retrieval_paths=("entity",),
+                matched_logical_ids=("ent-1", "rel-1"),
+                route_scores={"entity": 0.9},
+                graph_matches=(
+                    GraphMatchReport(
+                        "entity", "relation", "rel-1", "expanded", "ent-1", 0.9
+                    ),
+                ),
+            )
+        ],
+        graph_context=GraphContextReport(
+            entities=(
+                GraphEntityContext(
+                    "ent-1", "Azure", "service", "x" * 2500, 2, "vector", (), 0.9
+                ),
+            ),
+            relations=(
+                GraphRelationContext(
+                    "rel-1",
+                    "azure",
+                    "oauth",
+                    ("supports",),
+                    "Supports OAuth",
+                    1,
+                    3,
+                    "expanded",
+                    ("ent-1",),
+                    0.9,
+                ),
+            ),
+        ),
+    )
+
+    response = _client(answer).post("/rag/ask", json={"question": "What is indexed?"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert [source["chunk_id"] for source in payload["sources"]] == ["chunk"]
+    assert payload["sources"][0]["graph_matches"][0]["expanded_from"] == "ent-1"
+    assert payload["graph_context"]["entities"][0]["entity_id"] == "ent-1"
+    assert len(payload["graph_context"]["entities"][0]["description"]) == 2000
+    assert payload["graph_context"]["relations"][0]["relation_id"] == "rel-1"
 
 
 def test_agent_chat_rejects_invalid_input_and_maps_unavailable_failure() -> None:

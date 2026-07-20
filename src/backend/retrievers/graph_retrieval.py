@@ -11,6 +11,7 @@ from backend.persistence.graph_repository import AsyncGraphRepository
 from backend.vector_store.contracts import AsyncVectorStore, VectorKind, VectorSearchResult
 
 RetrievalRoute = Literal["direct", "entity", "relation"]
+GraphOrigin = Literal["vector", "expanded"]
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
 _SPLIT_KEYWORDS = re.compile(r"[,;；，\n]+")
@@ -27,11 +28,23 @@ class KeywordGroups:
 
 
 @dataclass(frozen=True)
+class GraphMatch:
+    route: Literal["entity", "relation"]
+    kind: Literal["entity", "relation"]
+    logical_id: str
+    origin: GraphOrigin
+    expanded_from: str | None = None
+    vector_score: float | None = None
+
+
+@dataclass(frozen=True)
 class RouteCandidate:
     chunk_id: str
     route: RetrievalRoute
     score: float
     logical_id: str | None = None
+    graph_matches: tuple[GraphMatch, ...] = ()
+    selection_score: float | None = None
 
 
 @dataclass
@@ -40,6 +53,8 @@ class FusedCandidate:
     retrieval_paths: list[RetrievalRoute] = field(default_factory=list)
     matched_logical_ids: list[str] = field(default_factory=list)
     route_scores: dict[RetrievalRoute, float] = field(default_factory=dict)
+    graph_matches: list[GraphMatch] = field(default_factory=list)
+    selection_scores: dict[RetrievalRoute, float] = field(default_factory=dict)
 
 
 def _normalized_keywords(value: object, *, limit: int) -> tuple[str, ...]:
@@ -100,15 +115,26 @@ async def search_active_vectors(
     top_k: int,
     initial_candidates: int | None = None,
     candidate_cap: int = 100,
+    record_ids: Sequence[str] | None = None,
 ) -> tuple[VectorSearchResult, ...]:
     """Refill after SQL pointer validation without recomputing the query embedding."""
+    if record_ids is not None and not record_ids:
+        return ()
     requested = min(candidate_cap, max(top_k, initial_candidates or top_k * 2))
     accepted: list[VectorSearchResult] = []
     seen: set[str] = set()
     while True:
-        coarse = await store.search(
-            query_embedding=query_embedding, workspace_id=workspace_id, top_k=requested
-        )
+        if record_ids is None:
+            coarse = await store.search(
+                query_embedding=query_embedding, workspace_id=workspace_id, top_k=requested
+            )
+        else:
+            coarse = await store.search_subset(
+                query_embedding=query_embedding,
+                workspace_id=workspace_id,
+                record_ids=record_ids,
+                top_k=requested,
+            )
         active_ids = await repository.active_physical_ids(
             kind=kind, physical_ids=[candidate.physical_id for candidate in coarse]
         )
@@ -148,7 +174,19 @@ def round_robin_fuse(
                 output.append(current)
             if route not in current.retrieval_paths:
                 current.retrieval_paths.append(route)
-            current.route_scores[route] = candidate.score
+            current.route_scores[route] = max(
+                candidate.score, current.route_scores.get(route, candidate.score)
+            )
+            if candidate.selection_score is not None:
+                current.selection_scores[route] = max(
+                    candidate.selection_score,
+                    current.selection_scores.get(route, candidate.selection_score),
+                )
             if candidate.logical_id and candidate.logical_id not in current.matched_logical_ids:
                 current.matched_logical_ids.append(candidate.logical_id)
+            for match in candidate.graph_matches:
+                if match.logical_id not in current.matched_logical_ids:
+                    current.matched_logical_ids.append(match.logical_id)
+                if match not in current.graph_matches:
+                    current.graph_matches.append(match)
     return tuple(output)

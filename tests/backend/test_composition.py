@@ -33,6 +33,10 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert settings.invocation_log.directory.as_posix() == "data/logs"
     assert settings.graph.workspace_id == "default"
     assert settings.graph.entity_score_threshold is None
+    assert settings.graph.aware_retrieval_enabled
+    assert settings.graph.related_chunk_selection == "VECTOR"
+    assert settings.graph.entity_context_max_tokens == 2000
+    assert settings.graph.relation_context_max_tokens == 3000
     assert not settings.local_reranker.enabled
 
 
@@ -54,3 +58,24 @@ def test_settings_reject_non_allowlisted_local_reranker_revision() -> None:
         load_settings(_environment(LOCAL_RERANKER_MODEL_REPO="other/model"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(LOCAL_RERANKER_PINNED_REVISION="main"))
+
+
+def test_settings_validate_graph_aware_retrieval_options() -> None:
+    settings = load_settings(
+        _environment(
+            GRAPH_AWARE_RETRIEVAL_ENABLED="false",
+            GRAPH_RELATED_CHUNK_SELECTION="weight",
+        )
+    )
+    assert not settings.graph.aware_retrieval_enabled
+    assert settings.graph.related_chunk_selection == "WEIGHT"
+
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(GRAPH_RELATED_CHUNK_SELECTION="random"))
+    with pytest.raises(RagConfigurationError):
+        load_settings(
+            _environment(
+                GRAPH_ENTITY_CONTEXT_MAX_TOKENS="6000",
+                GRAPH_RELATION_CONTEXT_MAX_TOKENS="5000",
+            )
+        )

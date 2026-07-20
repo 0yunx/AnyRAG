@@ -1,13 +1,19 @@
 """Async direct/entity/relation retrieval with SQL-authoritative source resolution."""
 
 import asyncio
-from dataclasses import dataclass
-from typing import Literal, Protocol
+from dataclasses import dataclass, field
+from typing import Literal, Protocol, Sequence
 
 from backend.embeddings.openai_compatible import AsyncEmbeddingClient
-from backend.persistence.graph_repository import AsyncGraphRepository, AuthoritativeChunk
+from backend.persistence.graph_repository import (
+    ActiveGraphEntity,
+    ActiveGraphRelation,
+    AsyncGraphRepository,
+    AuthoritativeChunk,
+)
 from backend.retrievers.graph_retrieval import (
     FusedCandidate,
+    GraphMatch,
     KeywordGroups,
     RetrievalRoute,
     RouteCandidate,
@@ -15,7 +21,7 @@ from backend.retrievers.graph_retrieval import (
     round_robin_fuse,
     search_active_vectors,
 )
-from backend.vector_store.contracts import AsyncVectorStore
+from backend.vector_store.contracts import AsyncVectorStore, VectorSearchResult
 
 RetrievalMode = Literal["direct", "entity", "relation", "mix"]
 
@@ -34,6 +40,34 @@ class RetrievedContext:
     retrieval_paths: tuple[RetrievalRoute, ...]
     matched_logical_ids: tuple[str, ...]
     route_scores: dict[RetrievalRoute, float]
+    graph_matches: tuple[GraphMatch, ...] = ()
+
+
+@dataclass(frozen=True)
+class RetrievedGraphEntity:
+    entity_id: str
+    normalized_name: str
+    display_name: str
+    entity_type: str | None
+    description: str
+    degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: tuple[str, ...] = ()
+    vector_score: float | None = None
+
+
+@dataclass(frozen=True)
+class RetrievedGraphRelation:
+    relation_id: str
+    canonical_source: str
+    canonical_target: str
+    keywords: tuple[str, ...]
+    description: str
+    weight: int
+    endpoint_degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: tuple[str, ...] = ()
+    vector_score: float | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +83,8 @@ class RetrievalDiagnostics:
 class MixedRetrievalResult:
     contexts: tuple[RetrievedContext, ...]
     diagnostics: RetrievalDiagnostics
+    entities: tuple[RetrievedGraphEntity, ...] = ()
+    relations: tuple[RetrievedGraphRelation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +95,24 @@ class RetrievalSettings:
     chunk_score_threshold: float | None = None
     entity_score_threshold: float | None = None
     relation_score_threshold: float | None = None
+    graph_aware_enabled: bool = True
+    related_chunk_selection: Literal["VECTOR", "WEIGHT"] = "VECTOR"
+
+
+@dataclass
+class _GraphBucket:
+    kind: Literal["entity", "relation"]
+    logical_id: str
+    matches: list[GraphMatch] = field(default_factory=list)
+    chunk_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _RouteSearchResult:
+    candidates: tuple[RouteCandidate, ...]
+    entities: tuple[RetrievedGraphEntity, ...] = ()
+    relations: tuple[RetrievedGraphRelation, ...] = ()
+    reasons: tuple[str, ...] = ()
 
 
 class MixedRetriever:
@@ -116,12 +170,18 @@ class MixedRetriever:
 
         texts: list[str] = []
         route_text_indexes: dict[RetrievalRoute, int] = {}
-        for route, value in (
+        route_values: tuple[tuple[RetrievalRoute, str], ...] = (
             ("entity", " ".join(keywords.low_level)),
             ("relation", " ".join(keywords.high_level)),
             ("direct", question),
-        ):
-            if route in requested_routes:
+        )
+        for route, value in route_values:
+            needs_question_vector = (
+                route == "direct"
+                and self._settings.graph_aware_enabled
+                and any(item in {"entity", "relation"} for item in requested_routes)
+            )
+            if route in requested_routes or needs_question_vector:
                 route_text_indexes[route] = len(texts)
                 texts.append(value)
         vectors = tuple(await self._embedding.embed_texts(texts=texts))
@@ -130,7 +190,7 @@ class MixedRetriever:
                 "Embedding response count does not match retrieval routes."
             )
 
-        async def search(route: RetrievalRoute) -> tuple[RouteCandidate, ...]:
+        async def search(route: RetrievalRoute) -> _RouteSearchResult:
             kind = "chunk" if route == "direct" else route
             results = await search_active_vectors(
                 store=self._stores[route],
@@ -153,18 +213,28 @@ class MixedRetriever:
                 result for result in results if threshold is None or result.score >= threshold
             ]
             if route == "direct":
-                return tuple(
-                    RouteCandidate(result.record_id, route, result.score)
-                    for result in filtered
+                return _RouteSearchResult(
+                    tuple(
+                        RouteCandidate(result.record_id, route, result.score)
+                        for result in filtered
+                    )
+                )
+            if self._settings.graph_aware_enabled:
+                return await self._graph_route(
+                    route=route,
+                    vector_results=filtered,
+                    question_embedding=vectors[route_text_indexes["direct"]],
                 )
             source_ids = await self._repository.source_chunk_ids(
                 kind=route,
                 logical_ids=[result.record_id for result in filtered],
             )
-            return tuple(
-                RouteCandidate(chunk_id, route, result.score, result.record_id)
-                for result in filtered
-                for chunk_id in source_ids.get(result.record_id, ())
+            return _RouteSearchResult(
+                tuple(
+                    RouteCandidate(chunk_id, route, result.score, result.record_id)
+                    for result in filtered
+                    for chunk_id in source_ids.get(result.record_id, ())
+                )
             )
 
         searched = await asyncio.gather(
@@ -172,6 +242,8 @@ class MixedRetriever:
         )
         route_candidates: dict[RetrievalRoute, tuple[RouteCandidate, ...]] = {}
         effective_routes: list[RetrievalRoute] = []
+        route_entities: list[RetrievedGraphEntity] = []
+        route_relations: list[RetrievedGraphRelation] = []
         for route, result in zip(requested_routes, searched, strict=True):
             if isinstance(result, BaseException):
                 if mode != "mix" or route == "direct":
@@ -180,7 +252,10 @@ class MixedRetriever:
                     ) from result
                 reasons.append(f"{route}:{type(result).__name__}")
                 continue
-            route_candidates[route] = result
+            route_candidates[route] = result.candidates
+            route_entities.extend(result.entities)
+            route_relations.extend(result.relations)
+            reasons.extend(result.reasons)
             effective_routes.append(route)
         fused = round_robin_fuse(
             route_candidates, limit=self._settings.candidate_top_k
@@ -194,6 +269,13 @@ class MixedRetriever:
             for candidate in fused
             if candidate.chunk_id in chunks_by_id
         )
+        missing_chunks = len(fused) - len(contexts)
+        if missing_chunks:
+            reasons.append(f"active_chunks_missing:{missing_chunks}")
+        if mode in {"entity", "relation"} and not contexts:
+            raise RetrievalRouteUnavailableError(
+                f"The requested {mode} retrieval route has no active source chunks."
+            )
         return MixedRetrievalResult(
             contexts=contexts,
             diagnostics=RetrievalDiagnostics(
@@ -203,7 +285,352 @@ class MixedRetriever:
                 degraded=bool(reasons),
                 reasons=tuple(reasons),
             ),
+            entities=self._merge_entities(route_entities),
+            relations=self._merge_relations(route_relations),
         )
+
+    async def _graph_route(
+        self,
+        *,
+        route: Literal["entity", "relation"],
+        vector_results: Sequence[VectorSearchResult],
+        question_embedding: Sequence[float],
+    ) -> _RouteSearchResult:
+        if not vector_results:
+            return _RouteSearchResult(())
+        seed_scores = {result.record_id: result.score for result in vector_results}
+        neighborhood = await self._repository.graph_neighborhood(
+            entity_ids=tuple(seed_scores) if route == "entity" else (),
+            relation_ids=tuple(seed_scores) if route == "relation" else (),
+        )
+        missing_ids = (
+            neighborhood.missing_entity_ids
+            if route == "entity"
+            else neighborhood.missing_relation_ids
+        )
+        reasons = [f"{route}:missing_graph_records:{len(missing_ids)}"] if missing_ids else []
+        if route == "entity" and not neighborhood.seed_entities:
+            raise RetrievalRouteUnavailableError(
+                "The entity retrieval route has no active graph records."
+            )
+        if route == "relation" and not neighborhood.seed_relations:
+            raise RetrievalRouteUnavailableError(
+                "The relation retrieval route has no active graph records."
+            )
+
+        buckets: list[_GraphBucket] = []
+        buckets_by_key: dict[tuple[str, str], _GraphBucket] = {}
+
+        def add_bucket(match: GraphMatch) -> None:
+            key = (match.kind, match.logical_id)
+            bucket = buckets_by_key.get(key)
+            if bucket is None:
+                bucket = _GraphBucket(kind=match.kind, logical_id=match.logical_id)
+                buckets_by_key[key] = bucket
+                buckets.append(bucket)
+            if match not in bucket.matches:
+                bucket.matches.append(match)
+
+        entities: list[RetrievedGraphEntity] = []
+        relations: list[RetrievedGraphRelation] = []
+        cap = self._settings.candidate_top_k
+        if route == "entity":
+            expanded_relation_ids: set[str] = set()
+            for entity in neighborhood.seed_entities:
+                score = seed_scores[entity.entity_id]
+                add_bucket(GraphMatch("entity", "entity", entity.entity_id, "vector", None, score))
+                entities.append(self._entity(entity, origin="vector", vector_score=score))
+                for relation in neighborhood.incident_relations.get(entity.entity_id, ()):
+                    if relation.relation_id not in expanded_relation_ids:
+                        if len(expanded_relation_ids) >= cap:
+                            continue
+                        expanded_relation_ids.add(relation.relation_id)
+                    match = GraphMatch(
+                        "entity",
+                        "relation",
+                        relation.relation_id,
+                        "expanded",
+                        entity.entity_id,
+                        score,
+                    )
+                    add_bucket(match)
+                    relations.append(
+                        self._relation(
+                            relation,
+                            origin="expanded",
+                            expanded_from=(entity.entity_id,),
+                            vector_score=score,
+                        )
+                    )
+        else:
+            expanded_entity_ids: set[str] = set()
+            for relation in neighborhood.seed_relations:
+                score = seed_scores[relation.relation_id]
+                add_bucket(
+                    GraphMatch("relation", "relation", relation.relation_id, "vector", None, score)
+                )
+                relations.append(self._relation(relation, origin="vector", vector_score=score))
+                for entity in neighborhood.endpoint_entities.get(relation.relation_id, ()):
+                    if entity.entity_id not in expanded_entity_ids:
+                        if len(expanded_entity_ids) >= cap:
+                            continue
+                        expanded_entity_ids.add(entity.entity_id)
+                    match = GraphMatch(
+                        "relation",
+                        "entity",
+                        entity.entity_id,
+                        "expanded",
+                        relation.relation_id,
+                        score,
+                    )
+                    add_bucket(match)
+                    entities.append(
+                        self._entity(
+                            entity,
+                            origin="expanded",
+                            expanded_from=(relation.relation_id,),
+                            vector_score=score,
+                        )
+                    )
+
+        evidence: dict[tuple[str, str], tuple[str, ...]] = {}
+        graph_kinds: tuple[Literal["entity", "relation"], ...] = ("entity", "relation")
+        for kind in graph_kinds:
+            logical_ids = [bucket.logical_id for bucket in buckets if bucket.kind == kind]
+            source_ids = await self._repository.source_chunk_ids(
+                kind=kind,
+                logical_ids=logical_ids,
+            )
+            evidence.update(((kind, logical_id), ids) for logical_id, ids in source_ids.items())
+        for bucket in buckets:
+            bucket.chunk_ids = evidence.get((bucket.kind, bucket.logical_id), ())
+
+        ordered_chunk_ids = tuple(
+            dict.fromkeys(chunk_id for bucket in buckets for chunk_id in bucket.chunk_ids)
+        )
+        if not ordered_chunk_ids:
+            raise RetrievalRouteUnavailableError(
+                f"The {route} retrieval route has no active source chunks."
+            )
+        occurrences: dict[str, int] = {}
+        for bucket in buckets:
+            for chunk_id in set(bucket.chunk_ids):
+                occurrences[chunk_id] = occurrences.get(chunk_id, 0) + 1
+
+        selection_scores: dict[str, float] = {}
+        selected_ids: tuple[str, ...]
+        if self._settings.related_chunk_selection == "VECTOR":
+            try:
+                selected = await search_active_vectors(
+                    store=self._stores["direct"],
+                    repository=self._repository,
+                    kind="chunk",
+                    query_embedding=question_embedding,
+                    workspace_id=self._repository.workspace_id,
+                    top_k=self._settings.candidate_top_k,
+                    initial_candidates=(
+                        self._settings.candidate_top_k * self._settings.oversample_factor
+                    ),
+                    candidate_cap=self._settings.candidate_cap,
+                    record_ids=ordered_chunk_ids,
+                )
+                selected_ids = tuple(result.record_id for result in selected)
+                selection_scores = {result.record_id: result.score for result in selected}
+            except Exception as error:
+                reasons.append(f"{route}:chunk_selection:{type(error).__name__}")
+                selected_ids = self._weighted_chunk_ids(
+                    buckets, occurrences, limit=self._settings.candidate_top_k
+                )
+        else:
+            selected_ids = self._weighted_chunk_ids(
+                buckets, occurrences, limit=self._settings.candidate_top_k
+            )
+
+        candidates = tuple(
+            self._graph_candidate(
+                route=route,
+                chunk_id=chunk_id,
+                buckets=buckets,
+                selection_score=selection_scores.get(chunk_id),
+            )
+            for chunk_id in selected_ids
+        )
+        return _RouteSearchResult(
+            candidates=candidates,
+            entities=self._merge_entities(entities),
+            relations=self._merge_relations(relations),
+            reasons=tuple(reasons),
+        )
+
+    @staticmethod
+    def _weighted_chunk_ids(
+        buckets: Sequence[_GraphBucket],
+        occurrences: dict[str, int],
+        *,
+        limit: int,
+    ) -> tuple[str, ...]:
+        ordered = [
+            sorted(set(bucket.chunk_ids), key=lambda chunk_id: (-occurrences[chunk_id], chunk_id))
+            for bucket in buckets
+        ]
+        selected: list[str] = []
+        seen: set[str] = set()
+        positions = [0] * len(ordered)
+        for index, chunk_ids in enumerate(ordered):
+            quota = len(ordered) - index
+            while positions[index] < len(chunk_ids) and quota > 0 and len(selected) < limit:
+                chunk_id = chunk_ids[positions[index]]
+                positions[index] += 1
+                if chunk_id in seen:
+                    continue
+                seen.add(chunk_id)
+                selected.append(chunk_id)
+                quota -= 1
+        while len(selected) < limit:
+            added = False
+            for index, chunk_ids in enumerate(ordered):
+                while positions[index] < len(chunk_ids):
+                    chunk_id = chunk_ids[positions[index]]
+                    positions[index] += 1
+                    if chunk_id in seen:
+                        continue
+                    seen.add(chunk_id)
+                    selected.append(chunk_id)
+                    added = True
+                    break
+                if len(selected) == limit:
+                    break
+            if not added:
+                break
+        return tuple(selected)
+
+    @staticmethod
+    def _graph_candidate(
+        *,
+        route: Literal["entity", "relation"],
+        chunk_id: str,
+        buckets: Sequence[_GraphBucket],
+        selection_score: float | None,
+    ) -> RouteCandidate:
+        matches: list[GraphMatch] = []
+        for bucket in buckets:
+            if chunk_id not in bucket.chunk_ids:
+                continue
+            for match in bucket.matches:
+                if match not in matches:
+                    matches.append(match)
+        score = max(
+            (match.vector_score for match in matches if match.vector_score is not None),
+            default=0.0,
+        )
+        return RouteCandidate(
+            chunk_id=chunk_id,
+            route=route,
+            score=score,
+            logical_id=matches[0].logical_id if matches else None,
+            graph_matches=tuple(matches),
+            selection_score=selection_score,
+        )
+
+    @staticmethod
+    def _entity(
+        record: ActiveGraphEntity,
+        *,
+        origin: Literal["vector", "expanded"],
+        expanded_from: tuple[str, ...] = (),
+        vector_score: float | None,
+    ) -> RetrievedGraphEntity:
+        return RetrievedGraphEntity(
+            record.entity_id,
+            record.normalized_name,
+            record.display_name,
+            record.entity_type,
+            record.description,
+            record.degree,
+            origin,
+            expanded_from,
+            vector_score,
+        )
+
+    @staticmethod
+    def _relation(
+        record: ActiveGraphRelation,
+        *,
+        origin: Literal["vector", "expanded"],
+        expanded_from: tuple[str, ...] = (),
+        vector_score: float | None,
+    ) -> RetrievedGraphRelation:
+        return RetrievedGraphRelation(
+            record.relation_id,
+            record.canonical_source,
+            record.canonical_target,
+            record.keywords,
+            record.description,
+            record.weight,
+            record.endpoint_degree,
+            origin,
+            expanded_from,
+            vector_score,
+        )
+
+    @staticmethod
+    def _merge_entities(
+        values: Sequence[RetrievedGraphEntity],
+    ) -> tuple[RetrievedGraphEntity, ...]:
+        merged: dict[str, RetrievedGraphEntity] = {}
+        for value in values:
+            current = merged.get(value.entity_id)
+            if current is None:
+                merged[value.entity_id] = value
+                continue
+            expanded_from = tuple(dict.fromkeys((*current.expanded_from, *value.expanded_from)))
+            scores = [
+                score
+                for score in (current.vector_score, value.vector_score)
+                if score is not None
+            ]
+            merged[value.entity_id] = RetrievedGraphEntity(
+                value.entity_id,
+                value.normalized_name,
+                value.display_name,
+                value.entity_type,
+                value.description,
+                value.degree,
+                "vector" if "vector" in {current.origin, value.origin} else "expanded",
+                expanded_from,
+                max(scores) if scores else None,
+            )
+        return tuple(merged.values())
+
+    @staticmethod
+    def _merge_relations(
+        values: Sequence[RetrievedGraphRelation],
+    ) -> tuple[RetrievedGraphRelation, ...]:
+        merged: dict[str, RetrievedGraphRelation] = {}
+        for value in values:
+            current = merged.get(value.relation_id)
+            if current is None:
+                merged[value.relation_id] = value
+                continue
+            expanded_from = tuple(dict.fromkeys((*current.expanded_from, *value.expanded_from)))
+            scores = [
+                score
+                for score in (current.vector_score, value.vector_score)
+                if score is not None
+            ]
+            merged[value.relation_id] = RetrievedGraphRelation(
+                value.relation_id,
+                value.canonical_source,
+                value.canonical_target,
+                value.keywords,
+                value.description,
+                value.weight,
+                value.endpoint_degree,
+                "vector" if "vector" in {current.origin, value.origin} else "expanded",
+                expanded_from,
+                max(scores) if scores else None,
+            )
+        return tuple(merged.values())
 
     @staticmethod
     def _context(candidate: FusedCandidate, chunk: AuthoritativeChunk) -> RetrievedContext:
@@ -212,4 +639,5 @@ class MixedRetriever:
             retrieval_paths=tuple(candidate.retrieval_paths),
             matched_logical_ids=tuple(candidate.matched_logical_ids),
             route_scores=dict(candidate.route_scores),
+            graph_matches=tuple(candidate.graph_matches),
         )

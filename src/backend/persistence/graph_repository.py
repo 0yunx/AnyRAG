@@ -120,6 +120,37 @@ class AuthoritativeChunk:
 
 
 @dataclass(frozen=True)
+class ActiveGraphEntity:
+    entity_id: str
+    normalized_name: str
+    display_name: str
+    entity_type: str | None
+    description: str
+    degree: int
+
+
+@dataclass(frozen=True)
+class ActiveGraphRelation:
+    relation_id: str
+    canonical_source: str
+    canonical_target: str
+    keywords: tuple[str, ...]
+    description: str
+    weight: int
+    endpoint_degree: int
+
+
+@dataclass(frozen=True)
+class GraphNeighborhood:
+    seed_entities: tuple[ActiveGraphEntity, ...]
+    seed_relations: tuple[ActiveGraphRelation, ...]
+    incident_relations: dict[str, tuple[ActiveGraphRelation, ...]]
+    endpoint_entities: dict[str, tuple[ActiveGraphEntity, ...]]
+    missing_entity_ids: tuple[str, ...]
+    missing_relation_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class ActiveDocumentState:
     content_hash: str | None
     chunking_policy_version: str | None
@@ -1898,6 +1929,245 @@ class AsyncGraphRepository:
                 }
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not resolve graph source chunks.") from error
+
+    async def graph_neighborhood(
+        self,
+        *,
+        entity_ids: Sequence[str] = (),
+        relation_ids: Sequence[str] = (),
+    ) -> GraphNeighborhood:
+        """Load evidence-backed seed records and exactly one graph-expansion hop."""
+        ordered_entity_ids = tuple(dict.fromkeys(entity_ids))
+        ordered_relation_ids = tuple(dict.fromkeys(relation_ids))
+
+        def entity_statement():
+            return (
+                select(EntityRecord)
+                .join(
+                    EntityChunkEvidence,
+                    EntityChunkEvidence.entity_pk == EntityRecord.entity_pk,
+                )
+                .join(ChunkRecord, ChunkRecord.chunk_pk == EntityChunkEvidence.chunk_pk)
+                .join(
+                    DocumentState,
+                    (DocumentState.document_id == ChunkRecord.document_id)
+                    & (DocumentState.active_generation_id == ChunkRecord.generation_id),
+                )
+                .where(
+                    EntityRecord.workspace_id == self.workspace_id,
+                    EntityRecord.tombstoned.is_(False),
+                    DocumentState.workspace_id == self.workspace_id,
+                    DocumentState.status == "indexed",
+                )
+                .distinct()
+            )
+
+        def relation_statement():
+            return (
+                select(RelationRecord)
+                .join(
+                    RelationChunkEvidence,
+                    RelationChunkEvidence.relation_pk == RelationRecord.relation_pk,
+                )
+                .join(ChunkRecord, ChunkRecord.chunk_pk == RelationChunkEvidence.chunk_pk)
+                .join(
+                    DocumentState,
+                    (DocumentState.document_id == ChunkRecord.document_id)
+                    & (DocumentState.active_generation_id == ChunkRecord.generation_id),
+                )
+                .where(
+                    RelationRecord.workspace_id == self.workspace_id,
+                    RelationRecord.tombstoned.is_(False),
+                    DocumentState.workspace_id == self.workspace_id,
+                    DocumentState.status == "indexed",
+                )
+                .distinct()
+            )
+
+        try:
+            async with self._sessions() as session:
+                seed_entity_rows = (
+                    list(
+                        (
+                            await session.scalars(
+                                entity_statement().where(
+                                    EntityRecord.entity_id.in_(ordered_entity_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                    if ordered_entity_ids
+                    else []
+                )
+                seed_relation_rows = (
+                    list(
+                        (
+                            await session.scalars(
+                                relation_statement().where(
+                                    RelationRecord.relation_id.in_(ordered_relation_ids)
+                                )
+                            )
+                        ).all()
+                    )
+                    if ordered_relation_ids
+                    else []
+                )
+
+                seed_entities_by_id = {row.entity_id: row for row in seed_entity_rows}
+                seed_relations_by_id = {row.relation_id: row for row in seed_relation_rows}
+                seed_names = {row.normalized_name for row in seed_entity_rows}
+                seed_names.update(
+                    endpoint
+                    for row in seed_relation_rows
+                    for endpoint in (row.canonical_source, row.canonical_target)
+                )
+
+                first_relation_rows = (
+                    list(
+                        (
+                            await session.scalars(
+                                relation_statement().where(
+                                    or_(
+                                        RelationRecord.canonical_source.in_(seed_names),
+                                        RelationRecord.canonical_target.in_(seed_names),
+                                    )
+                                )
+                            )
+                        ).all()
+                    )
+                    if seed_names
+                    else []
+                )
+                endpoint_names = {
+                    endpoint
+                    for row in first_relation_rows
+                    for endpoint in (row.canonical_source, row.canonical_target)
+                }
+                degree_relation_rows = (
+                    list(
+                        (
+                            await session.scalars(
+                                relation_statement().where(
+                                    or_(
+                                        RelationRecord.canonical_source.in_(endpoint_names),
+                                        RelationRecord.canonical_target.in_(endpoint_names),
+                                    )
+                                )
+                            )
+                        ).all()
+                    )
+                    if endpoint_names
+                    else []
+                )
+                endpoint_entity_rows = (
+                    list(
+                        (
+                            await session.scalars(
+                                entity_statement().where(
+                                    EntityRecord.normalized_name.in_(endpoint_names)
+                                )
+                            )
+                        ).all()
+                    )
+                    if endpoint_names
+                    else []
+                )
+
+                degrees: dict[str, int] = {}
+                seen_relations: set[str] = set()
+                for row in degree_relation_rows:
+                    if row.relation_id in seen_relations:
+                        continue
+                    seen_relations.add(row.relation_id)
+                    degrees[row.canonical_source] = degrees.get(row.canonical_source, 0) + 1
+                    degrees[row.canonical_target] = degrees.get(row.canonical_target, 0) + 1
+
+                def project_entity(row: EntityRecord) -> ActiveGraphEntity:
+                    return ActiveGraphEntity(
+                        entity_id=row.entity_id,
+                        normalized_name=row.normalized_name,
+                        display_name=row.display_name,
+                        entity_type=row.entity_type,
+                        description=row.description,
+                        degree=degrees.get(row.normalized_name, 0),
+                    )
+
+                def project_relation(row: RelationRecord) -> ActiveGraphRelation:
+                    return ActiveGraphRelation(
+                        relation_id=row.relation_id,
+                        canonical_source=row.canonical_source,
+                        canonical_target=row.canonical_target,
+                        keywords=tuple(
+                            keyword.strip() for keyword in row.keywords.split(",") if keyword.strip()
+                        ),
+                        description=row.description,
+                        weight=row.weight,
+                        endpoint_degree=(
+                            degrees.get(row.canonical_source, 0)
+                            + degrees.get(row.canonical_target, 0)
+                        ),
+                    )
+
+                seed_entities = tuple(
+                    project_entity(seed_entities_by_id[entity_id])
+                    for entity_id in ordered_entity_ids
+                    if entity_id in seed_entities_by_id
+                )
+                seed_relations = tuple(
+                    project_relation(seed_relations_by_id[relation_id])
+                    for relation_id in ordered_relation_ids
+                    if relation_id in seed_relations_by_id
+                )
+                projected_relations = {
+                    row.relation_id: project_relation(row) for row in first_relation_rows
+                }
+                incident_relations = {
+                    entity.entity_id: tuple(
+                        sorted(
+                            (
+                                relation
+                                for relation in projected_relations.values()
+                                if entity.normalized_name
+                                in (relation.canonical_source, relation.canonical_target)
+                            ),
+                            key=lambda relation: (
+                                -relation.endpoint_degree,
+                                -relation.weight,
+                                relation.relation_id,
+                            ),
+                        )
+                    )
+                    for entity in seed_entities
+                }
+                endpoint_entities_by_name = {
+                    row.normalized_name: project_entity(row) for row in endpoint_entity_rows
+                }
+                endpoint_entities = {
+                    relation.relation_id: tuple(
+                        endpoint_entities_by_name[name]
+                        for name in (relation.canonical_source, relation.canonical_target)
+                        if name in endpoint_entities_by_name
+                    )
+                    for relation in seed_relations
+                }
+                return GraphNeighborhood(
+                    seed_entities=seed_entities,
+                    seed_relations=seed_relations,
+                    incident_relations=incident_relations,
+                    endpoint_entities=endpoint_entities,
+                    missing_entity_ids=tuple(
+                        entity_id
+                        for entity_id in ordered_entity_ids
+                        if entity_id not in seed_entities_by_id
+                    ),
+                    missing_relation_ids=tuple(
+                        relation_id
+                        for relation_id in ordered_relation_ids
+                        if relation_id not in seed_relations_by_id
+                    ),
+                )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not load the active graph neighborhood.") from error
 
     async def _assert_lease(
         self, session: AsyncSession, grant: LeaseGrant, now: datetime

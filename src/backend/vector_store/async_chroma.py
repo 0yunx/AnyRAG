@@ -139,6 +139,45 @@ class AsyncChromaVectorStore:
         except Exception as error:
             raise AsyncVectorStoreError("Chroma vector search failed.") from error
 
+    async def search_subset(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        workspace_id: str,
+        record_ids: Sequence[str],
+        top_k: int,
+    ) -> Sequence[VectorSearchResult]:
+        if not record_ids:
+            return ()
+        validate_vector(query_embedding)
+        if top_k < 1:
+            raise AsyncVectorStoreError("Vector search top_k must be positive.")
+        logical_ids = list(dict.fromkeys(record_ids))
+        try:
+            raw = await asyncio.to_thread(
+                self.collection.query,
+                query_embeddings=[list(query_embedding)],
+                n_results=top_k,
+                where={
+                    "$and": [
+                        {"workspace_id": workspace_id},
+                        {"logical_id": {"$in": logical_ids}},
+                    ]
+                },
+                include=["metadatas", "distances"],
+            )
+            ids = (raw.get("ids") or [[]])[0]
+            metadatas = (raw.get("metadatas") or [[]])[0]
+            distances = (raw.get("distances") or [[]])[0]
+            return tuple(
+                self._result(physical_id, metadata, distance)
+                for physical_id, metadata, distance in zip(ids, metadatas, distances, strict=True)
+            )
+        except AsyncVectorStoreError:
+            raise
+        except Exception as error:
+            raise AsyncVectorStoreError("Chroma vector subset search failed.") from error
+
     async def _get(self, *, record_ids: Sequence[str], workspace_id: str) -> Sequence[VectorSearchResult]:
         if not record_ids:
             return ()

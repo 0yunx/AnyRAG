@@ -83,6 +83,15 @@ class AsyncVectorStore(Protocol):
         top_k: int,
     ) -> Sequence[VectorSearchResult]: ...
 
+    async def search_subset(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        workspace_id: str,
+        record_ids: Sequence[str],
+        top_k: int,
+    ) -> Sequence[VectorSearchResult]: ...
+
     async def get_by_id(
         self, *, record_id: str, workspace_id: str
     ) -> VectorSearchResult | None: ...

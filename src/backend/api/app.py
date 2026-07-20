@@ -157,6 +157,15 @@ class ReindexJobResponse(BaseModel):
     items: list[ReindexItemResponse]
 
 
+class GraphMatchResponse(BaseModel):
+    route: Literal["entity", "relation"]
+    kind: Literal["entity", "relation"]
+    logical_id: str
+    origin: Literal["vector", "expanded"]
+    expanded_from: str | None = None
+    vector_score: float | None = None
+
+
 class SourceCitation(BaseModel):
     document_id: str
     chunk_id: str
@@ -166,6 +175,36 @@ class SourceCitation(BaseModel):
     retrieval_paths: list[str] = Field(default_factory=list)
     matched_logical_ids: list[str] = Field(default_factory=list)
     route_scores: dict[str, float] = Field(default_factory=dict)
+    graph_matches: list[GraphMatchResponse] = Field(default_factory=list)
+
+
+class GraphEntityContextResponse(BaseModel):
+    entity_id: str
+    display_name: str
+    entity_type: str | None
+    description: str = Field(max_length=2000)
+    degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: list[str] = Field(default_factory=list)
+    vector_score: float | None = None
+
+
+class GraphRelationContextResponse(BaseModel):
+    relation_id: str
+    canonical_source: str
+    canonical_target: str
+    keywords: list[str]
+    description: str = Field(max_length=2000)
+    weight: int
+    endpoint_degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: list[str] = Field(default_factory=list)
+    vector_score: float | None = None
+
+
+class GraphContextResponse(BaseModel):
+    entities: list[GraphEntityContextResponse] = Field(default_factory=list)
+    relations: list[GraphRelationContextResponse] = Field(default_factory=list)
 
 
 class RetrievalDiagnosticResponse(BaseModel):
@@ -188,6 +227,7 @@ class RagResponse(BaseModel):
     degraded: bool = False
     retrieval: RetrievalDiagnosticResponse | None = None
     reranker: RerankerDiagnosticResponse | None = None
+    graph_context: GraphContextResponse | None = None
 
 
 class DocumentSummaryResponse(BaseModel):
@@ -231,6 +271,17 @@ def _response(answer: RagAnswer) -> RagResponse:
                 retrieval_paths=list(source.retrieval_paths),
                 matched_logical_ids=list(source.matched_logical_ids),
                 route_scores=dict(source.route_scores or {}),
+                graph_matches=[
+                    GraphMatchResponse(
+                        route=match.route,
+                        kind=match.kind,
+                        logical_id=match.logical_id,
+                        origin=match.origin,
+                        expanded_from=match.expanded_from,
+                        vector_score=match.vector_score,
+                    )
+                    for match in source.graph_matches
+                ],
             )
             for source in answer.sources
         ],
@@ -252,6 +303,40 @@ def _response(answer: RagAnswer) -> RagResponse:
                 reason=answer.reranker.reason,
             )
             if answer.reranker is not None
+            else None
+        ),
+        graph_context=(
+            GraphContextResponse(
+                entities=[
+                    GraphEntityContextResponse(
+                        entity_id=entity.entity_id,
+                        display_name=entity.display_name,
+                        entity_type=entity.entity_type,
+                        description=entity.description[:2000],
+                        degree=entity.degree,
+                        origin=entity.origin,
+                        expanded_from=list(entity.expanded_from),
+                        vector_score=entity.vector_score,
+                    )
+                    for entity in answer.graph_context.entities
+                ],
+                relations=[
+                    GraphRelationContextResponse(
+                        relation_id=relation.relation_id,
+                        canonical_source=relation.canonical_source,
+                        canonical_target=relation.canonical_target,
+                        keywords=list(relation.keywords),
+                        description=relation.description[:2000],
+                        weight=relation.weight,
+                        endpoint_degree=relation.endpoint_degree,
+                        origin=relation.origin,
+                        expanded_from=list(relation.expanded_from),
+                        vector_score=relation.vector_score,
+                    )
+                    for relation in answer.graph_context.relations
+                ],
+            )
+            if answer.graph_context is not None
             else None
         ),
     )

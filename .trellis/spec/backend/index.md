@@ -13,6 +13,7 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 | [Directory structure](./directory-structure.md) | RAG module ownership |
 | [Database](./database-guidelines.md) | SQLite metadata and migrations |
 | [Embedding and storage](./embedding-storage-guidelines.md) | OpenAI-compatible BGE-M3, persistent Chroma, and SQLite coordination |
+| [Graph-aware retrieval](./graph-retrieval-guidelines.md) | SQL-authoritative one-hop expansion, subset selection, provenance, and prompt budgets |
 | [FastAPI API](./api-guidelines.md) | MVP routes, DTOs, lifespan, and HTTP error mapping |
 | [Application configuration](../../../docs/application-configuration-design.md) | `.env` keys and composition boundary |
 | [Errors](./error-handling.md) | Domain and HTTP failures |
@@ -31,6 +32,8 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 - Read database guidance before changing persisted metadata.
 - Read `embedding-storage-guidelines.md` before changing embedding, Chroma, or
   SQLite ingestion coordination.
+- Read `graph-retrieval-guidelines.md` before changing graph query expansion,
+  mixed retrieval, graph-related chunk selection, or structured graph prompts.
 - Read `api-guidelines.md` before changing FastAPI routes, DTOs, or lifespan
   dependencies.
 - Load provider credentials and connection strings from .env; never commit them.

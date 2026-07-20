@@ -7,7 +7,7 @@ import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Literal, Mapping
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 
 class RagConfigurationError(ValueError):
     """Raised before serving when required runtime configuration is invalid."""
+
+
+SERVER_MAX_INPUT_TOKENS = 12000
+RESERVED_ANSWER_TOKENS = 1200
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,10 @@ class GraphSettings:
     chunk_score_threshold: float | None
     entity_score_threshold: float | None
     relation_score_threshold: float | None
+    aware_retrieval_enabled: bool
+    related_chunk_selection: Literal["VECTOR", "WEIGHT"]
+    entity_context_max_tokens: int
+    relation_context_max_tokens: int
     gc_retention_hours: int
     gc_retention_versions: int
 
@@ -273,6 +281,35 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     source_metadata_policy = environment.get("GRAPH_SOURCE_METADATA_POLICY", "KEEP").upper()
     if source_metadata_policy not in {"KEEP", "FIFO"}:
         raise RagConfigurationError("GRAPH_SOURCE_METADATA_POLICY must be KEEP or FIFO.")
+    raw_related_chunk_selection = environment.get(
+        "GRAPH_RELATED_CHUNK_SELECTION", "VECTOR"
+    ).strip().upper()
+    if raw_related_chunk_selection not in {"VECTOR", "WEIGHT"}:
+        raise RagConfigurationError("GRAPH_RELATED_CHUNK_SELECTION must be VECTOR or WEIGHT.")
+    related_chunk_selection: Literal["VECTOR", "WEIGHT"] = (
+        "VECTOR" if raw_related_chunk_selection == "VECTOR" else "WEIGHT"
+    )
+    entity_context_max_tokens = _defaulted_int(
+        environment,
+        name="GRAPH_ENTITY_CONTEXT_MAX_TOKENS",
+        default=2000,
+        minimum=1,
+        maximum=SERVER_MAX_INPUT_TOKENS - RESERVED_ANSWER_TOKENS - 1,
+    )
+    relation_context_max_tokens = _defaulted_int(
+        environment,
+        name="GRAPH_RELATION_CONTEXT_MAX_TOKENS",
+        default=3000,
+        minimum=1,
+        maximum=SERVER_MAX_INPUT_TOKENS - RESERVED_ANSWER_TOKENS - 1,
+    )
+    if (
+        entity_context_max_tokens + relation_context_max_tokens
+        >= SERVER_MAX_INPUT_TOKENS - RESERVED_ANSWER_TOKENS
+    ):
+        raise RagConfigurationError(
+            "Graph context token limits must leave room for the question and source chunks."
+        )
     graph = GraphSettings(
         workspace_id=workspace_id,
         chunk_collection=environment.get("CHUNK_COLLECTION_NAME", "anyrag_chunks_graph_v1"),
@@ -294,6 +331,12 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         chunk_score_threshold=_optional_threshold(environment, "CHUNK_SCORE_THRESHOLD"),
         entity_score_threshold=_optional_threshold(environment, "ENTITY_SCORE_THRESHOLD"),
         relation_score_threshold=_optional_threshold(environment, "RELATION_SCORE_THRESHOLD"),
+        aware_retrieval_enabled=_boolean(
+            environment, "GRAPH_AWARE_RETRIEVAL_ENABLED", default=True
+        ),
+        related_chunk_selection=related_chunk_selection,
+        entity_context_max_tokens=entity_context_max_tokens,
+        relation_context_max_tokens=relation_context_max_tokens,
         gc_retention_hours=_defaulted_int(
             environment, name="GC_RETENTION_HOURS", default=24, minimum=24, maximum=8760
         ),
@@ -494,6 +537,8 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             chunk_score_threshold=settings.graph.chunk_score_threshold,
             entity_score_threshold=settings.graph.entity_score_threshold,
             relation_score_threshold=settings.graph.relation_score_threshold,
+            graph_aware_enabled=settings.graph.aware_retrieval_enabled,
+            related_chunk_selection=settings.graph.related_chunk_selection,
         ),
     )
     local = (
@@ -557,8 +602,10 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         reranker=FallbackReranker(remote=remote, local=local),
         budgeter=ContextBudgeter(
             tokenizer=Tokenizer(),
-            server_max_input_tokens=12000,
-            reserved_answer_tokens=1200,
+            server_max_input_tokens=SERVER_MAX_INPUT_TOKENS,
+            reserved_answer_tokens=RESERVED_ANSWER_TOKENS,
+            entity_max_tokens=settings.graph.entity_context_max_tokens,
+            relation_max_tokens=settings.graph.relation_context_max_tokens,
         ),
         generator=OpenAICompatibleAnswerGenerator(settings.llm),
     )

@@ -53,6 +53,48 @@ class QueryOptions:
 
 
 @dataclass(frozen=True)
+class GraphMatchReport:
+    route: Literal["entity", "relation"]
+    kind: Literal["entity", "relation"]
+    logical_id: str
+    origin: Literal["vector", "expanded"]
+    expanded_from: str | None = None
+    vector_score: float | None = None
+
+
+@dataclass(frozen=True)
+class GraphEntityContext:
+    entity_id: str
+    display_name: str
+    entity_type: str | None
+    description: str
+    degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: tuple[str, ...] = ()
+    vector_score: float | None = None
+
+
+@dataclass(frozen=True)
+class GraphRelationContext:
+    relation_id: str
+    canonical_source: str
+    canonical_target: str
+    keywords: tuple[str, ...]
+    description: str
+    weight: int
+    endpoint_degree: int
+    origin: Literal["vector", "expanded"]
+    expanded_from: tuple[str, ...] = ()
+    vector_score: float | None = None
+
+
+@dataclass(frozen=True)
+class GraphContextReport:
+    entities: Sequence[GraphEntityContext]
+    relations: Sequence[GraphRelationContext]
+
+
+@dataclass(frozen=True)
 class RagSource:
     """Safe provenance returned outside the LlamaIndex workflow boundary."""
 
@@ -64,6 +106,7 @@ class RagSource:
     retrieval_paths: tuple[str, ...] = ()
     matched_logical_ids: tuple[str, ...] = ()
     route_scores: Mapping[str, float] | None = None
+    graph_matches: tuple[GraphMatchReport, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -91,6 +134,7 @@ class RagAnswer:
     degraded: bool = False
     retrieval: RetrievalReport | None = None
     reranker: RerankerReport | None = None
+    graph_context: GraphContextReport | None = None
 
 
 class RagRetrievalError(RuntimeError):

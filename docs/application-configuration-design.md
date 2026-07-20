@@ -13,6 +13,13 @@ class InvocationLogSettings:
     directory: Path
 
 @dataclass(frozen=True)
+class GraphSettings:
+    aware_retrieval_enabled: bool
+    related_chunk_selection: Literal["VECTOR", "WEIGHT"]
+    entity_context_max_tokens: int
+    relation_context_max_tokens: int
+
+@dataclass(frozen=True)
 class AppSettings:
     # Added composition contract: all runtime endpoints, models, secrets, and paths enter here.
     llm_base_url: str
@@ -26,6 +33,7 @@ class AppSettings:
     sqlite_database_url: str
     rerank: RerankSettings
     invocation_log: InvocationLogSettings
+    graph: GraphSettings
 ```
 
 ## 2. Required `.env` keys
@@ -51,6 +59,15 @@ class AppSettings:
 | `LOCAL_RERANKER_PINNED_REVISION` | immutable installer revision | exactly `953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e` |
 | `LOCAL_RERANKER_DOWNLOAD_ENABLED` | permit explicit admin installation | boolean; default `false` |
 | `ADMIN_API_TOKEN` | admin-only health, recovery, GC, and model management | optional non-blank secret; never log/return |
+| `GRAPH_AWARE_RETRIEVAL_ENABLED` | enable one-hop expansion and structured graph prompting | boolean; default `true`; `false` restores legacy graph-route mapping and Sources-only prompts |
+| `GRAPH_RELATED_CHUNK_SELECTION` | select graph-evidence chunks by restricted vector search or deterministic weighted polling | `VECTOR` or `WEIGHT`; default `VECTOR`; vector failures automatically use weighted fallback |
+| `GRAPH_ENTITY_CONTEXT_MAX_TOKENS` | independent intermediate entity-context cap | integer from 1 to 10,799; default `2000` |
+| `GRAPH_RELATION_CONTEXT_MAX_TOKENS` | independent intermediate relation-context cap | integer from 1 to 10,799; default `3000` |
+
+The two graph context caps must sum to less than `10,800`, leaving room in the
+12,000-token server input limit after the 1,200-token answer reservation.
+Unused graph allowance flows to source chunks; clients cannot raise these
+server-owned limits.
 
 `data/documents/` is intentionally absent: the Markdown source root is a fixed project contract, not deployment configuration. Chroma and SQLite paths are `.env` settings so different local/deployment volumes can be selected without source edits.
 

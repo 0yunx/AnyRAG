@@ -3,7 +3,12 @@
 import asyncio
 from typing import Any, Sequence
 
-from backend.persistence.graph_repository import AuthoritativeChunk
+from backend.persistence.graph_repository import (
+    ActiveGraphEntity,
+    ActiveGraphRelation,
+    AuthoritativeChunk,
+    GraphNeighborhood,
+)
 import pytest
 
 from backend.retrievers.mixed_retriever import (
@@ -36,6 +41,29 @@ class FakeRepository:
             for index, chunk_id in enumerate(chunk_ids)
         )
 
+    async def graph_neighborhood(
+        self,
+        *,
+        entity_ids: Sequence[str] = (),
+        relation_ids: Sequence[str] = (),
+    ) -> GraphNeighborhood:
+        entities = tuple(
+            ActiveGraphEntity(entity_id, entity_id, entity_id, "concept", "entity", 0)
+            for entity_id in entity_ids
+        )
+        relations = tuple(
+            ActiveGraphRelation(relation_id, "source", "target", (), "relation", 1, 0)
+            for relation_id in relation_ids
+        )
+        return GraphNeighborhood(
+            seed_entities=entities,
+            seed_relations=relations,
+            incident_relations={entity.entity_id: () for entity in entities},
+            endpoint_entities={relation.relation_id: () for relation in relations},
+            missing_entity_ids=(),
+            missing_relation_ids=(),
+        )
+
 
 class FakeStore:
     def __init__(self, kind: str, record_id: str) -> None:
@@ -48,6 +76,19 @@ class FakeStore:
     ) -> Sequence[VectorSearchResult]:
         self.embeddings.append(query_embedding)
         return [VectorSearchResult(self.record_id, f"physical-{self.record_id}", 0.8, {})]
+
+    async def search_subset(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        record_ids: Sequence[str],
+        **_: Any,
+    ) -> Sequence[VectorSearchResult]:
+        self.embeddings.append(query_embedding)
+        return [
+            VectorSearchResult(record_id, f"physical-{record_id}", 0.7, {})
+            for record_id in record_ids
+        ]
 
 
 class MissingCollectionStore(FakeStore):
@@ -160,5 +201,253 @@ def test_optional_collection_loss_degrades_mix_but_direct_loss_fails_closed() ->
         with pytest.raises(RetrievalRouteUnavailableError) as caught:
             await direct_loss.retrieve(question="How does Azure authentication work?", mode="mix")
         assert "private" not in str(caught.value)
+
+    asyncio.run(scenario())
+
+
+def test_graph_aware_expansion_merges_overlap_and_preserves_provenance() -> None:
+    class Repository(FakeRepository):
+        async def source_chunk_ids(
+            self, *, kind: str, logical_ids: Sequence[str]
+        ) -> dict[str, tuple[str, ...]]:
+            values = {
+                ("entity", "ent-a"): ("chunk-shared",),
+                ("entity", "ent-b"): ("chunk-relation",),
+                ("relation", "rel-neighbor"): ("chunk-shared", "chunk-neighbor"),
+                ("relation", "rel-seed"): ("chunk-shared",),
+            }
+            return {
+                logical_id: values[(kind, logical_id)]
+                for logical_id in logical_ids
+                if (kind, logical_id) in values
+            }
+
+        async def graph_neighborhood(
+            self,
+            *,
+            entity_ids: Sequence[str] = (),
+            relation_ids: Sequence[str] = (),
+        ) -> GraphNeighborhood:
+            ent_a = ActiveGraphEntity("ent-a", "a", "A", "service", "A entity", 2)
+            ent_b = ActiveGraphEntity("ent-b", "b", "B", "service", "B entity", 1)
+            neighbor = ActiveGraphRelation(
+                "rel-neighbor", "a", "c", ("uses",), "A uses C", 3, 3
+            )
+            seed = ActiveGraphRelation("rel-seed", "a", "b", ("owns",), "A owns B", 2, 3)
+            return GraphNeighborhood(
+                seed_entities=(ent_a,) if entity_ids else (),
+                seed_relations=(seed,) if relation_ids else (),
+                incident_relations={"ent-a": (neighbor,)} if entity_ids else {},
+                endpoint_entities={"rel-seed": (ent_a, ent_b)} if relation_ids else {},
+                missing_entity_ids=(),
+                missing_relation_ids=(),
+            )
+
+    class Store(FakeStore):
+        def __init__(self, kind: str, record_id: str) -> None:
+            super().__init__(kind, record_id)
+            self.subsets: list[tuple[tuple[str, ...], Sequence[float]]] = []
+
+        async def search_subset(
+            self,
+            *,
+            query_embedding: Sequence[float],
+            record_ids: Sequence[str],
+            **_: Any,
+        ) -> Sequence[VectorSearchResult]:
+            self.subsets.append((tuple(record_ids), query_embedding))
+            return tuple(
+                VectorSearchResult(record_id, f"physical-{record_id}", 0.7, {})
+                for record_id in record_ids
+            )
+
+    async def scenario() -> None:
+        chunk_store = Store("chunk", "chunk-shared")
+        keyword_model = FakeKeywordModel()
+        retriever = MixedRetriever(
+            repository=Repository(),  # type: ignore[arg-type]
+            chunk_store=chunk_store,  # type: ignore[arg-type]
+            entity_store=Store("entity", "ent-a"),  # type: ignore[arg-type]
+            relation_store=Store("relation", "rel-seed"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=keyword_model,
+            settings=RetrievalSettings(candidate_top_k=5, oversample_factor=1, candidate_cap=5),
+        )
+
+        result = await retriever.retrieve(
+            question="How does Azure authentication work?", mode="mix"
+        )
+
+        shared = next(
+            context for context in result.contexts if context.chunk.chunk_id == "chunk-shared"
+        )
+        assert shared.retrieval_paths == ("direct", "entity", "relation")
+        assert {
+            (match.route, match.kind, match.logical_id, match.origin, match.expanded_from)
+            for match in shared.graph_matches
+        } == {
+            ("entity", "entity", "ent-a", "vector", None),
+            ("entity", "relation", "rel-neighbor", "expanded", "ent-a"),
+            ("relation", "relation", "rel-seed", "vector", None),
+            ("relation", "entity", "ent-a", "expanded", "rel-seed"),
+        }
+        assert [(entity.entity_id, entity.origin, entity.expanded_from) for entity in result.entities] == [
+            ("ent-a", "vector", ("rel-seed",)),
+            ("ent-b", "expanded", ("rel-seed",)),
+        ]
+        assert [(relation.relation_id, relation.origin) for relation in result.relations] == [
+            ("rel-neighbor", "expanded"),
+            ("rel-seed", "vector"),
+        ]
+        assert {call[0] for call in chunk_store.subsets} == {
+            ("chunk-shared", "chunk-neighbor"),
+            ("chunk-shared", "chunk-relation"),
+        }
+        assert all(call[1] == [2.0] * 1024 for call in chunk_store.subsets)
+
+        chunk_store.subsets.clear()
+        relation_only = await retriever.retrieve(
+            question="How does Azure authentication work?", mode="relation"
+        )
+        assert relation_only.diagnostics.effective_routes == ("relation",)
+        assert all(context.retrieval_paths == ("relation",) for context in relation_only.contexts)
+        assert [entity.entity_id for entity in relation_only.entities] == ["ent-a", "ent-b"]
+        assert all(call[1] == [1.0] * 1024 for call in chunk_store.subsets)
+
+        chunk_store.subsets.clear()
+        direct_only = await retriever.retrieve(
+            question="How does Azure authentication work?", mode="direct"
+        )
+        assert direct_only.diagnostics.effective_routes == ("direct",)
+        assert [context.chunk.chunk_id for context in direct_only.contexts] == ["chunk-shared"]
+        assert direct_only.entities == () and direct_only.relations == ()
+        assert not chunk_store.subsets
+
+    asyncio.run(scenario())
+
+
+def test_subset_failure_uses_deterministic_weighted_fallback() -> None:
+    class Repository(FakeRepository):
+        async def source_chunk_ids(
+            self, *, kind: str, logical_ids: Sequence[str]
+        ) -> dict[str, tuple[str, ...]]:
+            values = {
+                ("entity", "ent-a"): ("chunk-shared", "chunk-entity"),
+                ("relation", "rel-neighbor"): ("chunk-shared", "chunk-neighbor"),
+            }
+            return {
+                logical_id: values[(kind, logical_id)]
+                for logical_id in logical_ids
+                if (kind, logical_id) in values
+            }
+
+        async def graph_neighborhood(
+            self,
+            *,
+            entity_ids: Sequence[str] = (),
+            relation_ids: Sequence[str] = (),
+        ) -> GraphNeighborhood:
+            del relation_ids
+            entity = ActiveGraphEntity("ent-a", "a", "A", None, "A", 1)
+            relation = ActiveGraphRelation("rel-neighbor", "a", "b", (), "A-B", 1, 1)
+            return GraphNeighborhood(
+                seed_entities=(entity,) if entity_ids else (),
+                seed_relations=(),
+                incident_relations={"ent-a": (relation,)},
+                endpoint_entities={},
+                missing_entity_ids=(),
+                missing_relation_ids=(),
+            )
+
+    class FailingSubsetStore(FakeStore):
+        async def search_subset(self, **_: Any) -> Sequence[VectorSearchResult]:
+            raise AsyncVectorStoreError("private collection details")
+
+    async def scenario() -> None:
+        retriever = MixedRetriever(
+            repository=Repository(),  # type: ignore[arg-type]
+            chunk_store=FailingSubsetStore("chunk", "unused"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "ent-a"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(candidate_top_k=3, oversample_factor=1, candidate_cap=3),
+        )
+
+        result = await retriever.retrieve(
+            question="How does Azure authentication work?", mode="entity"
+        )
+
+        assert [context.chunk.chunk_id for context in result.contexts] == [
+            "chunk-shared",
+            "chunk-entity",
+            "chunk-neighbor",
+        ]
+        assert result.diagnostics.reasons == ("entity:chunk_selection:AsyncVectorStoreError",)
+        assert result.diagnostics.degraded
+
+    asyncio.run(scenario())
+
+
+def test_graph_kill_switch_uses_legacy_mapping_without_neighborhood_or_subset() -> None:
+    class Repository(FakeRepository):
+        async def graph_neighborhood(self, **_: Any) -> GraphNeighborhood:
+            raise AssertionError("kill switch must bypass graph expansion")
+
+    class Store(FakeStore):
+        async def search_subset(self, **_: Any) -> Sequence[VectorSearchResult]:
+            raise AssertionError("kill switch must bypass subset search")
+
+    async def scenario() -> None:
+        result = await MixedRetriever(
+            repository=Repository(),  # type: ignore[arg-type]
+            chunk_store=Store("chunk", "unused"),  # type: ignore[arg-type]
+            entity_store=Store("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=Store("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(
+                candidate_top_k=1,
+                oversample_factor=1,
+                candidate_cap=1,
+                graph_aware_enabled=False,
+            ),
+        ).retrieve(question="How does Azure authentication work?", mode="entity")
+
+        assert [context.chunk.chunk_id for context in result.contexts] == ["chunk-entity"]
+        assert result.entities == ()
+        assert result.relations == ()
+        assert result.contexts[0].graph_matches == ()
+
+    asyncio.run(scenario())
+
+
+def test_graph_expansion_failure_degrades_mix_without_mutating_active_state() -> None:
+    class Repository(FakeRepository):
+        def __init__(self) -> None:
+            self.active_generation = "baseline"
+
+        async def graph_neighborhood(self, **_: Any) -> GraphNeighborhood:
+            raise RuntimeError("private SQL details")
+
+    async def scenario() -> None:
+        repository = Repository()
+        result = await MixedRetriever(
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=FakeStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(candidate_top_k=1, oversample_factor=1, candidate_cap=1),
+        ).retrieve(question="How does Azure authentication work?", mode="mix")
+
+        assert [context.chunk.chunk_id for context in result.contexts] == ["chunk-direct"]
+        assert result.diagnostics.effective_routes == ("direct",)
+        assert result.diagnostics.reasons == (
+            "entity:RuntimeError",
+            "relation:RuntimeError",
+        )
+        assert repository.active_generation == "baseline"
 
     asyncio.run(scenario())
