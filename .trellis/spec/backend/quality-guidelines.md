@@ -23,6 +23,72 @@ Direct ChromaDB calls from routers/agents, scattered provider conditionals, sile
 
 No lint/type/test commands exist yet. The first backend feature must add them to pyproject.toml and run them; do not claim passing checks that do not exist.
 
+## Scenario: Executable FastAPI entry point and runtime composition imports
+
+### 1. Scope / Trigger
+
+Use this contract when adding or changing the local backend process entry point,
+or when a lifespan dependency is constructed inside `backend.composition`.
+
+### 2. Signatures
+
+```python
+# src/backend/main.py
+app: FastAPI
+def main() -> None: ...
+```
+
+The documented local command is `uv run python -m backend.main` after
+`PYTHONPATH=src` has been set.
+
+### 3. Contracts
+
+- `backend.main.app` is created through `backend.api.app.create_app`; entry points
+  never duplicate routes, lifespan setup, or infrastructure construction.
+- `main()` starts Uvicorn on `127.0.0.1:8000`.
+- Every symbol instantiated at runtime by a composition function must have a
+  runtime import in that function or module. A matching import under
+  `if TYPE_CHECKING:` is only for static analysis and does not bind the name at runtime.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| entry module imported | exposes a `FastAPI` application without starting a server |
+| entry module executed | starts Uvicorn on `127.0.0.1:8000` |
+| lifespan runtime symbol missing | fail the quality gate; do not accept type-check success alone |
+| valid local configuration | startup completes and `GET /health` returns HTTP 200 |
+
+### 5. Good / Base / Bad Cases
+
+- Good: `python -m backend.main` starts the factory-created app and `/health` responds.
+- Base: importing `backend.main` for an ASGI server exposes `app` without calling `main()`.
+- Bad: duplicate `create_app` logic in the entry point, or rely on a `TYPE_CHECKING`
+  import for a class instantiated during lifespan startup.
+
+### 6. Tests Required
+
+- Unit-test that `backend.main.app` is a `FastAPI` application.
+- Monkeypatch `uvicorn.run` and assert the exact app, host, and port passed by `main()`.
+- Run a local startup smoke check through lifespan and assert `GET /health` returns 200.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: GraphGcRunner does not exist at runtime.
+if TYPE_CHECKING:
+    from backend.workflows.gc_runtime import GraphGcRunner
+
+def build_graph_dependencies(...):
+    return GraphGcRunner(...)
+
+# Correct: import the runtime dependency where the composition graph is built.
+def build_graph_dependencies(...):
+    from backend.workflows.gc_runtime import GraphGcRunner
+
+    return GraphGcRunner(...)
+```
+
 ## Scenario: Crash recovery matrix and opt-in live smoke tests
 
 ### 1. Scope / Trigger

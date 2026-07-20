@@ -478,6 +478,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.vector_store.contracts import VectorCollectionIdentity
     from backend.workflows.context_budget import ContextBudgeter
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
+    from backend.workflows.gc_runtime import GraphGcRunner
     from backend.workflows.graph_indexing import GraphIndexingResult, index_graph_document
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.health.providers import OpenAICompatibleProviderProbe

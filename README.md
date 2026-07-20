@@ -8,7 +8,7 @@ Local RAG development service with a React inspection console.
 uv sync --frozen
 $env:PYTHONPATH = "src"
 uv run alembic upgrade head
-uv run uvicorn main:app --host 127.0.0.1 --port 8000
+uv run python -m backend.main
 ```
 
 Open `http://127.0.0.1:8000/docs` for the API documentation. The backend is API-only and does not serve the frontend build.

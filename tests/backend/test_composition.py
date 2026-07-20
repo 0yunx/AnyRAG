@@ -1,8 +1,11 @@
 """Configuration validation stays offline and never reads a developer's `.env`."""
 
+from pathlib import Path
+
 import pytest
 
-from backend.composition import RagConfigurationError, load_settings
+from backend.composition import RagConfigurationError, build_graph_dependencies, load_settings
+from backend.workflows.gc_runtime import GraphGcRunner
 
 
 def _environment(**overrides: str) -> dict[str, str]:
@@ -79,3 +82,18 @@ def test_settings_validate_graph_aware_retrieval_options() -> None:
                 GRAPH_RELATION_CONTEXT_MAX_TOKENS="5000",
             )
         )
+
+
+def test_graph_composition_builds_runtime_gc_runner(tmp_path: Path) -> None:
+    settings = load_settings(
+        _environment(
+            CHROMA_PERSIST_DIRECTORY=str(tmp_path / "chroma"),
+            SQLITE_DATABASE_URL=f"sqlite:///{(tmp_path / 'anyrag.sqlite3').as_posix()}",
+            INVOCATION_LOG_DIRECTORY=str(tmp_path / "logs"),
+            LOCAL_RERANKER_MODEL_PATH=str(tmp_path / "models"),
+        )
+    )
+
+    dependencies = build_graph_dependencies(settings)
+
+    assert isinstance(dependencies.gc_runner, GraphGcRunner)
