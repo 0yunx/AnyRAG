@@ -470,3 +470,37 @@ Added deterministic crash/restart coverage for SQL and vector publication, works
 ### Next Steps
 
 - None - task complete
+
+
+## Session 15: Graph-aware retrieval expansion
+
+**Date**: 2026-07-20
+**Task**: Graph-aware retrieval expansion
+**Branch**: `master`
+
+### Summary
+
+Implemented SQL-authoritative one-hop graph expansion, restricted vector and weighted chunk selection, structured graph prompt budgets, additive API diagnostics, configuration, tests, documentation, and ignored generated pytest directories.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3d2095b` | (see git log) |
+| `061bd94` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

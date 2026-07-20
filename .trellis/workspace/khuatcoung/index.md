@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 14
-- **Last Active**: 2026-07-19
+- **Total Sessions**: 15
+- **Last Active**: 2026-07-20
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~472 | Active |
+| `journal-1.md` | ~506 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 15 | 2026-07-20 | Graph-aware retrieval expansion | `3d2095b`, `061bd94` | `master` |
 | 14 | 2026-07-19 | Complete recovery and live verification | `17bedcf` | `master` |
 | 13 | 2026-07-19 | Health admin and resumable reindex | `03005d6` | `master` |
 | 12 | 2026-07-19 | Complete persistence and LLM reliability subtasks | `869ecd8`, `859f33f` | `master` |
