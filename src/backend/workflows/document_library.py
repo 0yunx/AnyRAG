@@ -9,7 +9,7 @@ from typing import List
 
 from llama_index.core import VectorStoreIndex
 
-from backend.chunkers.markdown_chunker import chunk_markdown
+from backend.chunkers.markdown_chunker import MarkdownChunker
 from backend.core.contracts import MarkdownChunk
 from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders import markdown_source
@@ -21,7 +21,7 @@ from backend.workflows.document_indexing import IndexDocumentResult, index_docum
 from backend.workflows.graph_indexing import GraphIndexingResult
 
 GraphIndexer = Callable[
-    [MarkdownDocument, Sequence[MarkdownChunk], bool], Awaitable[GraphIndexingResult]
+    [MarkdownDocument, Sequence[MarkdownChunk], bool, str], Awaitable[GraphIndexingResult]
 ]
 
 
@@ -53,7 +53,7 @@ class DocumentDetail:
 class DocumentLibrary:
     def __init__(
         self, *, repository: DocumentRepository, vector_store: ChromaDocumentStore,
-        identity: CollectionIdentity, index: VectorStoreIndex,
+        identity: CollectionIdentity, index: VectorStoreIndex, chunker: MarkdownChunker,
         graph_indexer: GraphIndexer | None = None,
         async_repository: AsyncGraphRepository | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
@@ -62,6 +62,7 @@ class DocumentLibrary:
         self._vector_store = vector_store
         self._identity = identity
         self._index = index
+        self._chunker = chunker
         self._graph_indexer = graph_indexer
         self._async_repository = async_repository
         self._workspace_id = workspace_id
@@ -163,8 +164,8 @@ class DocumentLibrary:
             file_name=file_name, root=self._document_root()
         )
         chunks = tuple(
-            {"chunk_id": chunk.chunk_id, "chunk_index": chunk.chunk_index, "text": chunk.text}
-            for chunk in chunk_markdown(document=document)
+            self._chunk_detail(chunk)
+            for chunk in self._chunker.chunk(document)
         )
         return DocumentDetail(
             self._summary(file_name, self._repository.get_record(document_id)), chunks
@@ -176,7 +177,7 @@ class DocumentLibrary:
             file_name=file_name, root=self._document_root()
         )
         return index_document(
-            document=document, chunks=chunk_markdown(document=document), identity=self._identity,
+            document=document, chunks=self._chunker.chunk(document), identity=self._identity,
             repository=self._repository, vector_store=self._vector_store, index=self._index,
         )
 
@@ -192,8 +193,8 @@ class DocumentLibrary:
             file_name=file_name, root=self._document_root()
         )
         document = replace(document, document_id=document_id)
-        chunks = chunk_markdown(document=document)
-        return await graph_indexer(document, chunks, False)
+        chunks = self._chunker.chunk(document)
+        return await graph_indexer(document, chunks, False, self._chunker.policy_version)
 
     def delete(self, document_id: str) -> None:
         file_name = self._file_name(document_id)
@@ -214,8 +215,8 @@ class DocumentLibrary:
         )
         document = replace(document, document_id=document_id)
         chunks = tuple(
-            {"chunk_id": chunk.chunk_id, "chunk_index": chunk.chunk_index, "text": chunk.text}
-            for chunk in chunk_markdown(document=document)
+            self._chunk_detail(chunk)
+            for chunk in self._chunker.chunk(document)
         )
         record = await async_repository.get_document_record(document_id)
         return DocumentDetail(self._summary(file_name, record), chunks)
@@ -237,8 +238,21 @@ class DocumentLibrary:
             file_name=file_name, root=self._document_root()
         )
         document = replace(document, document_id=document_id)
-        await graph_indexer(document, (), True)
+        await graph_indexer(document, (), True, self._chunker.policy_version)
         path: Path = markdown_source.resolve_markdown_path(
             file_name=file_name, root=self._document_root()
         )
         path.unlink()
+
+    @staticmethod
+    def _chunk_detail(chunk: MarkdownChunk) -> dict[str, object]:
+        return {
+            "chunk_id": chunk.chunk_id,
+            "chunk_index": chunk.chunk_index,
+            "text": chunk.text,
+            "token_count": chunk.token_count,
+            "heading_path": list(chunk.heading_path),
+            "start_offset": chunk.start_offset,
+            "end_offset": chunk.end_offset,
+            "chunking_policy_version": chunk.chunking_policy_version,
+        }

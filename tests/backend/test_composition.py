@@ -30,6 +30,9 @@ def _environment(**overrides: str) -> dict[str, str]:
 def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     settings = load_settings(_environment())
     assert settings.embedding.batch_size == 8
+    assert settings.chunking.tokenizer_path == Path("data/models/bge-m3/tokenizer.json")
+    assert settings.chunking.max_tokens == 800
+    assert settings.chunking.overlap_tokens == 100
     assert settings.storage.sqlite_database_url == "sqlite:///data/anyrag.sqlite3"
     assert settings.llm.model == "test-chat-model"
     assert settings.rerank.candidate_top_k == 20
@@ -50,6 +53,8 @@ def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
         load_settings(_environment(EMBEDDING_BASE_URL="http://example.test/v1"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(LLM_BASE_URL="http://example.test/v1"))
+    with pytest.raises(RagConfigurationError):
+        load_settings(_environment(CHUNK_MAX_TOKENS="100", CHUNK_OVERLAP_TOKENS="100"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(RERANK_CANDIDATE_TOP_K="51"))
     with pytest.raises(RagConfigurationError):

@@ -181,6 +181,7 @@ dependencies = [
     { name = "openai" },
     { name = "python-dotenv" },
     { name = "sqlalchemy" },
+    { name = "tokenizers" },
     { name = "uvicorn" },
 ]
 
@@ -213,6 +214,7 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "sentence-transformers", marker = "extra == 'local-reranker'", specifier = ">=5.1.0" },
     { name = "sqlalchemy", specifier = ">=2.0.51" },
+    { name = "tokenizers", specifier = ">=0.22.2" },
     { name = "uvicorn", specifier = ">=0.51.0" },
 ]
 provides-extras = ["local-reranker"]

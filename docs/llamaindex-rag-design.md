@@ -101,7 +101,7 @@ class RagAnswer:
 
 | Type | Required invariant | Failure |
 | --- | --- | --- |
-| `MarkdownChunk` | `document_id` is the SHA-256 of `source_path`; `chunk_id` is `{document_id}:{content_hash[:12]}:{chunk_index}`; `chunk_index` is contiguous and zero-based; `text` is a non-blank exact contiguous raw Markdown source slice; `source_path` is normalized, POSIX-style, and relative to fixed `data/documents/`; `content_hash` is the SHA-256 of raw UTF-8 text; `chunking_policy_version` identifies tokenizer and chunk rules | `RagIngestionError` |
+| `MarkdownChunk` | `document_id` is the SHA-256 of `source_path`; `chunk_id` is `{document_id}:{content_hash[:12]}:{chunk_index}`; `chunk_index` is contiguous and zero-based; `text` is a non-blank exact contiguous cleaned Markdown slice; `source_path` is normalized, POSIX-style, and relative to fixed `data/documents/`; `content_hash` is the SHA-256 of raw UTF-8 text; `token_count`, `heading_path`, and raw half-open `start_offset`/`end_offset` preserve model budget and provenance; `chunking_policy_version` identifies tokenizer, cleaning, and chunk rules | `RagIngestionError` |
 | `RagSettings` | LLM values plus the linked embedding/storage contracts are valid; Chroma is the fixed local persistent collection | `RagConfigurationError` at startup |
 | `RagDependencies` | all objects target the same embedding dimension and collection policy | `RagConfigurationError` |
 | `RagAnswer` | status is `answered` or explicit `no_match`; source IDs refer to indexed project chunks; no raw LlamaIndex type escapes | `RagSynthesisError` |

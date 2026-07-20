@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from llama_index.core import VectorStoreIndex
 
     from backend.agents.rag_agent import AgentChatWorkflow
+    from backend.chunkers.markdown_chunker import MarkdownChunker
     from backend.extractors.openai_compatible import OpenAICompatibleDescriptionSummarizer
     from backend.persistence.graph_repository import AsyncGraphRepository
     from backend.persistence.repository import DocumentRepository
@@ -47,6 +48,15 @@ class EmbeddingSettings:
     base_url: str
     model: str
     batch_size: int
+
+
+@dataclass(frozen=True)
+class ChunkingSettings:
+    """Local tokenizer asset and deterministic chunk policy settings."""
+
+    tokenizer_path: Path
+    max_tokens: int
+    overlap_tokens: int
 
 
 @dataclass(frozen=True)
@@ -124,6 +134,7 @@ class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
     embedding: EmbeddingSettings
+    chunking: ChunkingSettings
     storage: StorageSettings
     llm: LlmSettings
     rerank: RerankSettings
@@ -139,6 +150,7 @@ class IndexingDependencies:
 
     settings: AppSettings
     identity: "CollectionIdentity"
+    chunker: "MarkdownChunker"
     repository: "DocumentRepository"
     vector_store: "ChromaDocumentStore"
     index: "VectorStoreIndex"
@@ -254,6 +266,22 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         model=model,
         batch_size=batch_size,
     )
+    tokenizer_path_value = environment.get(
+        "EMBEDDING_TOKENIZER_PATH", "data/models/bge-m3/tokenizer.json"
+    )
+    if not tokenizer_path_value.strip():
+        raise RagConfigurationError("EMBEDDING_TOKENIZER_PATH must not be empty.")
+    max_chunk_tokens = _defaulted_int(
+        environment, name="CHUNK_MAX_TOKENS", default=800, minimum=1, maximum=8192
+    )
+    overlap_tokens = _defaulted_int(
+        environment,
+        name="CHUNK_OVERLAP_TOKENS",
+        default=100,
+        minimum=0,
+        maximum=max_chunk_tokens - 1,
+    )
+    chunking = ChunkingSettings(Path(tokenizer_path_value), max_chunk_tokens, overlap_tokens)
     chroma_path = Path(_required(environment, "CHROMA_PERSIST_DIRECTORY"))
     if not str(chroma_path):
         raise RagConfigurationError("CHROMA_PERSIST_DIRECTORY must not be empty.")
@@ -368,6 +396,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     admin_token = environment.get("ADMIN_API_TOKEN")
     return AppSettings(
         embedding=embedding,
+        chunking=chunking,
         storage=StorageSettings(chroma_path, sqlite_database_url),
         llm=llm,
         rerank=rerank,
@@ -390,13 +419,29 @@ def load_storage_settings() -> StorageSettings:
 
 def build_indexing_dependencies() -> IndexingDependencies:
     """Construct the explicit persistent-indexing graph without global LlamaIndex state."""
+    from backend.chunkers.markdown_chunker import (
+        ChunkPolicy,
+        HuggingFaceMarkdownTokenizer,
+        MarkdownChunker,
+    )
     from backend.embeddings.openai_compatible import build_llamaindex_embedding
     from backend.persistence.repository import DocumentRepository
     from backend.vector_store.chroma_store import CollectionIdentity, build_chroma_store
     from backend.workflows.llamaindex_index import create_storage_context, create_vector_index
 
     settings = load_settings()
-    identity = CollectionIdentity(embedding_model=settings.embedding.model)
+    tokenizer = HuggingFaceMarkdownTokenizer.from_file(
+        model_id=settings.embedding.model,
+        tokenizer_path=settings.chunking.tokenizer_path,
+    )
+    chunker = MarkdownChunker(
+        tokenizer,
+        ChunkPolicy(settings.chunking.max_tokens, settings.chunking.overlap_tokens),
+    )
+    identity = CollectionIdentity(
+        embedding_model=settings.embedding.model,
+        chunking_policy_version=chunker.policy_version,
+    )
     vector_store = build_chroma_store(
         embedding=settings.embedding, storage=settings.storage, identity=identity
     )
@@ -407,6 +452,7 @@ def build_indexing_dependencies() -> IndexingDependencies:
     return IndexingDependencies(
         settings=settings,
         identity=identity,
+        chunker=chunker,
         repository=DocumentRepository(
             settings.storage.sqlite_database_url,
             workspace_id=settings.graph.workspace_id,
@@ -615,10 +661,12 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         document: MarkdownDocument,
         chunks: Sequence[MarkdownChunk],
         tombstone: bool,
+        chunking_policy_version: str,
     ) -> GraphIndexingResult:
         return await index_graph_document(
             document=document,
             chunks=chunks,
+            chunking_policy_version=chunking_policy_version,
             repository=repository,
             chunk_store=chunk_store,
             entity_store=entity_store,

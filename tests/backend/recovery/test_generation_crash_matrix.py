@@ -186,6 +186,10 @@ def _source(version: str) -> tuple[MarkdownDocument, tuple[MarkdownChunk, ...]]:
             "guide.md",
             content_hash,
             CHUNKING_POLICY_VERSION,
+            max(1, len(text.split())),
+            ("Guide",),
+            0,
+            len(text),
         ),
     )
 
@@ -206,6 +210,7 @@ async def _index(
     await index_graph_document(
         document=document,
         chunks=chunks,
+        chunking_policy_version=CHUNKING_POLICY_VERSION,
         repository=repository,
         chunk_store=stores["chunk"],  # type: ignore[arg-type]
         entity_store=stores["entity"],  # type: ignore[arg-type]

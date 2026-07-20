@@ -57,6 +57,11 @@ export const documentDetailSchema = z.object({
       chunk_id: z.string(),
       chunk_index: z.number(),
       text: z.string(),
+      token_count: z.number(),
+      heading_path: z.array(z.string()),
+      start_offset: z.number(),
+      end_offset: z.number(),
+      chunking_policy_version: z.string(),
     }),
   ),
 })

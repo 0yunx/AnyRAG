@@ -56,7 +56,19 @@ def _document() -> MarkdownDocument:
 
 
 def _chunk() -> MarkdownChunk:
-    return MarkdownChunk("doc", "doc:hash:0", 0, "# guide", "guide.md", "hash", "markdown-heading-character-v1")
+    return MarkdownChunk(
+        "doc",
+        "doc:hash:0",
+        0,
+        "# guide",
+        "guide.md",
+        "hash",
+        "markdown-clean-bge-v2:test",
+        2,
+        ("guide",),
+        0,
+        7,
+    )
 
 
 def _state(
@@ -108,6 +120,47 @@ def test_compatible_indexed_document_is_a_noop_without_vector_access() -> None:
     )
     assert result.status == "unchanged"
     assert repository.unchanged and not store.deleted
+
+
+def test_policy_change_reindexes_even_when_content_is_unchanged() -> None:
+    identity = CollectionIdentity(chunking_policy_version="markdown-clean-bge-v2:new")
+    repository, store = FakeRepository(
+        _state(
+            content_hash="hash",
+            chunking_policy_version="markdown-clean-bge-v2:old",
+            collection_name=identity.name,
+            embedding_model=identity.embedding_model,
+            embedding_dimension=identity.embedding_dimension,
+            status="indexed",
+        )
+    ), FakeStore()
+
+    result = index_document(
+        document=_document(),
+        chunks=[_chunk()],
+        identity=identity,
+        repository=repository,
+        vector_store=store,
+        index=_index(),
+    )
+
+    assert result.status == "indexed"
+    assert store.deleted == ["doc"]
+
+
+def test_collection_name_changes_with_chunking_policy() -> None:
+    old_identity = CollectionIdentity(chunking_policy_version="markdown-clean-bge-v2:old")
+    new_identity = CollectionIdentity(chunking_policy_version="markdown-clean-bge-v2:new")
+
+    assert old_identity.name != new_identity.name
+    assert ":" not in old_identity.name
+    assert old_identity.name == CollectionIdentity(
+        chunking_policy_version="markdown-clean-bge-v2:old"
+    ).name
+    assert old_identity.name != CollectionIdentity(
+        embedding_dimension=2048,
+        chunking_policy_version=old_identity.chunking_policy_version,
+    ).name
 
 
 def test_vector_failure_is_recorded_for_retry() -> None:

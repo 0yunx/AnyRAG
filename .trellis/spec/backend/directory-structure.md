@@ -24,8 +24,9 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
 ## Ownership
 
 - api validates HTTP and maps results/errors; it does not call ChromaDB or provider SDKs directly.
-- Loaders return sources; parsers are format-specific future boundaries; the
-  Markdown MVP chunker emits `MarkdownChunk` without cleaning.
+- Loaders return raw sources; `parsers/` classifies Markdown structure,
+  `preprocess/` performs pure offset-mapped cleanup, and `chunkers/` emits the
+  completed `MarkdownChunk` contract.
 - embeddings owns the OpenAI-compatible provider protocol and the BGE-M3
   adapter; do not add a vendor-specific SiliconFlow module.
 - Only vector_store imports ChromaDB. Retrievers depend on its interface, not client objects.

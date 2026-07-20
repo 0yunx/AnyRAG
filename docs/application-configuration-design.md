@@ -50,6 +50,9 @@ class AppSettings:
 | `EMBEDDING_API_KEY` | embedding endpoint secret | non-empty; never log/return |
 | `EMBEDDING_MODEL` | embedding model | exactly `BAAI/bge-m3` for MVP |
 | `EMBEDDING_BATCH_SIZE` | texts per API request | positive integer; default `32` |
+| `EMBEDDING_TOKENIZER_PATH` | preloaded local BGE-M3 `tokenizer.json` | non-blank local path; startup never downloads it |
+| `CHUNK_MAX_TOKENS` | maximum real embedding tokens per chunk | integer `1..8192`; default `800` |
+| `CHUNK_OVERLAP_TOKENS` | token overlap for oversized block windows | integer `0..CHUNK_MAX_TOKENS-1`; default `100` |
 | `CHROMA_PERSIST_DIRECTORY` | local persistent Chroma location | non-empty relative/absolute writable path; never request input |
 | `SQLITE_DATABASE_URL` | SQLite metadata database location | `sqlite:///...` URL only |
 | `INVOCATION_LOG_DIRECTORY` | local sensitive invocation JSON root | optional non-blank path; default `data/logs`; never request input |
@@ -81,8 +84,10 @@ Missing/invalid values, invalid path scheme, unsupported embedding model, invali
 reranking configuration, or incompatible Chroma collection raise
 `RagConfigurationError` during lifespan startup. The process serves no ready
 API. Changing embedding model, returned vector dimension, or chunk policy
-requires a new compatible Chroma collection and re-index; configuration must
-never silently reuse an incompatible collection.
+requires a new compatible Chroma collection and re-index. The direct chunk
+collection name is derived from the complete policy identity, and graph startup
+queues only indexed policy mismatches; configuration never silently reuses an
+incompatible collection.
 
 The local reranker installer is the only path permitted to publish the model
 directory. It requires both feature/download switches, `ADMIN_API_TOKEN`, an

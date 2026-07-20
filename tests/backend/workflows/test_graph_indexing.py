@@ -27,6 +27,7 @@ class FakeRepository:
         self.events: list[str] = []
         self.failed: str | None = None
         self.pointers: Sequence[object] = ()
+        self.begin_kwargs: dict[str, object] = {}
 
     async def current_document_state(self, _: str) -> ActiveDocumentState:
         return ActiveDocumentState(None, None, None, None)
@@ -37,8 +38,9 @@ class FakeRepository:
 
         return LeaseGrant("doc", "worker", 1, datetime.now(timezone.utc))
 
-    async def begin_generation(self, **_: object) -> GenerationSnapshot:
+    async def begin_generation(self, **kwargs: object) -> GenerationSnapshot:
         self.events.append("begin")
+        self.begin_kwargs = kwargs
         return GenerationSnapshot("generation", "doc", "PREPARING", 1, False)
 
     async def store_chunks(self, **_: object) -> None:
@@ -151,10 +153,15 @@ def test_generation_publishes_only_after_one_embedding_batch_and_vector_readback
             "guide.md",
             "hash",
             CHUNKING_POLICY_VERSION,
+            2,
+            ("Guide",),
+            0,
+            len("# Guide"),
         )
         result = await index_graph_document(
             document=document,
             chunks=[chunk],
+            chunking_policy_version=CHUNKING_POLICY_VERSION,
             repository=repository,  # type: ignore[arg-type]
             chunk_store=chunk_store,  # type: ignore[arg-type]
             entity_store=entity_store,  # type: ignore[arg-type]
@@ -177,5 +184,33 @@ def test_generation_publishes_only_after_one_embedding_batch_and_vector_readback
             "released",
         ]
         assert len(repository.pointers) == 4
+
+    asyncio.run(scenario())
+
+
+def test_empty_document_generation_receives_explicit_current_policy() -> None:
+    async def summarize(_: str, __: str, values: Sequence[str]) -> str:
+        return "\n".join(values)
+
+    async def scenario() -> None:
+        repository = FakeRepository()
+        stores = (FakeStore("chunk"), FakeStore("entity"), FakeStore("relation"))
+        result = await index_graph_document(
+            document=MarkdownDocument("doc", "empty.md", "empty.md", "hash", ""),
+            chunks=(),
+            chunking_policy_version="markdown-clean-bge-v2:empty-policy",
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=stores[0],  # type: ignore[arg-type]
+            entity_store=stores[1],  # type: ignore[arg-type]
+            relation_store=stores[2],  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            extractor=FakeExtractor(),
+            summarize=summarize,
+            owner_id="worker",
+        )
+        assert result.status == "indexed"
+        assert repository.begin_kwargs["chunking_policy_version"] == (
+            "markdown-clean-bge-v2:empty-policy"
+        )
 
     asyncio.run(scenario())

@@ -11,15 +11,17 @@
 POST /documents/index {file_name}
   → resolve fixed directory path
   → read UTF-8 Markdown text
-  → heading-first / 800-token chunker
+  → fence-aware line parser
+  → conservative cleanup with raw offset mapping
+  → BGE-M3 tokenizer / heading-and-block-first chunker
   → MarkdownChunk[]
   → LlamaIndex TextNode[]
   → ChromaDB + SQLite metadata
 ```
 
-No cleaning, extraction, parser abstraction, directory scan, batch import,
-background job, LangExtract, PDF/HTML reader, object storage, or rollback is
-part of this contract.
+No semantic/LLM cleaning, directory scan, batch import, background job,
+LangExtract, PDF/HTML reader, object storage, or rollback is part of this
+contract.
 
 ## 1. Constants and shared types
 
@@ -36,7 +38,8 @@ MVP_DOCUMENT_DIRECTORY = Path("data/documents")
 # Added for predictable RAG context size; callers may not hide alternate literals.
 DEFAULT_MAX_CHUNK_TOKENS = 800
 DEFAULT_CHUNK_OVERLAP_TOKENS = 100
-CHUNKING_POLICY_VERSION = "markdown-heading-v1"
+# Runtime identity is a digest of rule versions, tokenizer bytes, and limits.
+CHUNKING_POLICY_VERSION = "markdown-clean-bge-v2:<digest>"
 
 
 @dataclass(frozen=True)
@@ -59,18 +62,21 @@ class MarkdownChunk:
     source_path: str
     content_hash: str
     chunking_policy_version: str
+    token_count: int
+    heading_path: tuple[str, ...]
+    start_offset: int
+    end_offset: int
 
 
 @dataclass(frozen=True)
 class TokenizedText:
     token_ids: Sequence[int]
-    # len(character_boundaries) == len(token_ids) + 1; offsets into input text.
-    character_boundaries: Sequence[int]
+    offsets: Sequence[tuple[int, int]]
 
 
 class MarkdownTokenizer(Protocol):
     # Project-owned injected boundary; the chunker owns selection and configuration.
-    def tokenize(self, text: str) -> TokenizedText: ...
+    def encode(self, text: str) -> TokenizedText: ...
 
 
 @dataclass(frozen=True)
@@ -88,7 +94,8 @@ class IndexDocumentResult:
 | `MarkdownDocument.relative_path` / `MarkdownChunk.source_path` | the same normalized POSIX-style path relative to `data/documents/`; for this one-filename MVP it equals `file_name` |
 | `MarkdownDocument.content_hash` | SHA-256 of raw UTF-8 file text; no normalization before hashing |
 | `MarkdownChunk` | field names, field order, and invariants exactly match `docs/llamaindex-rag-design.md` |
-| `MarkdownChunk.text` | non-blank exact source substring; never tokenizer-decoded, cleaned, summarized, or structurally extracted |
+| `MarkdownChunk.text` | non-blank exact substring of cleaned Markdown; never tokenizer-decoded or summarized |
+| `MarkdownChunk.start_offset/end_offset` | half-open raw-source span mapped from cleaned boundaries |
 | `MarkdownChunk.chunk_id` | `{document_id}:{content_hash[:12]}:{chunk_index}` |
 
 ## 2. Source-resolution interface
@@ -158,37 +165,32 @@ def chunk_markdown(
 | Parameter | Contract |
 | --- | --- |
 | `document` | output of `read_markdown_document`; this function never opens files |
-| `tokenizer` | deterministic project-injected tokenizer; `tokenize(text)` returns ordered token IDs plus monotonic character boundaries into that exact input |
+| `tokenizer` | deterministic project-injected BGE-M3 tokenizer; `encode(text)` returns ordered token IDs plus monotonic offset pairs into that exact input |
 | `max_tokens` | default `800`; positive integer; maximum token count returned for `chunk.text` |
 | `overlap_tokens` | default `100`; `0 <= overlap_tokens < max_tokens` |
 | return | ordered `MarkdownChunk` sequence with contiguous zero-based `chunk_index`; empty only for no indexable text |
 
 ### 3.1 Text fidelity and token offsets
 
-The tokenizer must represent every input character through the boundary map;
-it may not drop leading/trailing whitespace or otherwise normalize before
-producing offsets. Token counts and offsets come from
-`tokenizer.tokenize(source_substring)`. `token_ids` are ordered, and
-`character_boundaries` has exactly one more entry, starts at `0`, ends at
-`len(source_substring)`, and is monotonic. Token window offsets are half-open
-offsets `[token_start, token_end)` into `token_ids`; the corresponding source
-span is `[character_boundaries[token_start],
-character_boundaries[token_end])`. These are internal chunker values, not
-`MarkdownChunk` metadata. Token text reconstruction must never become chunk
-output.
+Token counts and offset pairs come from `tokenizer.encode(cleaned_substring)`.
+Token IDs and offset starts must be ordered and stay within the exact input.
+Whitespace gaps between tokenizer offsets are assigned deterministically to
+adjacent token windows; every candidate substring is retokenized before emit.
+Token text reconstruction must never become chunk output.
 
-For every emitted chunk, the chunker uses tokenizer-provided character
-boundaries to return that exact contiguous substring of
-`MarkdownDocument.text`. It must verify both:
+For every emitted chunk, the chunker returns an exact contiguous substring of
+`CleanedMarkdown.text`, then maps its boundaries back to the raw document. It
+must verify:
 
 ```python
-chunk.text == document.text[source_start:source_end]
-len(tokenizer.tokenize(chunk.text).token_ids) <= max_tokens
+chunk.text == cleaned.text[clean_start:clean_end]
+(chunk.start_offset, chunk.end_offset) == cleaned.source_span(clean_start, clean_end)
+len(tokenizer.encode(chunk.text).token_ids) <= max_tokens
 ```
 
-No character may be normalized, synthesized, or reordered. Overlap intentionally
-repeats an exact source substring between adjacent windows; outside that overlap,
-concatenating source spans in order covers all indexable source text.
+Cleaning may remove only the documented noise classes and always preserves a
+raw boundary map. Overlap intentionally repeats an exact cleaned substring
+between adjacent windows.
 
 ### 3.2 Heading-first section definition
 
@@ -198,6 +200,12 @@ and indented code are not boundaries in the MVP. Fence tracking recognizes
 CommonMark-style backtick or tilde fences opened with up to three leading spaces
 and closes only on a matching fence character with at least the opening length.
 The heading line remains verbatim at the start of its section.
+
+After fence-aware line classification, a stateful pass recognizes pipe tables
+from a valid delimiter row even when the header/body omit leading or trailing
+pipes. It also keeps lazy and indented list continuation lines, including
+indented content after internal blank lines, attached until a new top-level
+block. This prevents block-first splitting from fragmenting valid structures.
 
 Sections are formed deterministically:
 
@@ -213,17 +221,18 @@ Sections are formed deterministically:
    exact combined source span is at most `max_tokens`. Never skip intervening
    text or reorder sections. Start a new group before the first section that
    would exceed the limit.
-6. A section whose exact source span exceeds `max_tokens` is never packed with a
-   neighbor. Split it into token windows of at most `max_tokens`; after the first
-   window, each window starts `overlap_tokens` tokens before the prior window's
-   exclusive end. Clamp mapped character boundaries so each output is non-blank,
-   advances beyond the prior start, and satisfies the token maximum. Continue
-   until the section's final source character is included.
+6. A section whose cleaned span exceeds `max_tokens` is never packed with a
+   neighbor. First split it at compatible Markdown block boundaries (fenced
+   code, table, list, quote, indented code, HTML, or prose) and greedily pack
+   under-limit blocks. Only a block that itself exceeds the limit uses token
+   windows. After the first window, each window starts `overlap_tokens` tokens
+   before the prior exclusive end. Clamp mapped character boundaries so each
+   output is non-blank, advances, and satisfies the token maximum.
 
 If attaching a non-indexable edge section would make its neighbor oversized,
 the combined exact span is treated as one oversized section and uses the same
-window rule. Packing does not add overlap; overlap applies only within an
-oversized section. These rules produce identical chunks for identical text,
+block-first rule. Packing does not add overlap; overlap applies only within an
+oversized block. These rules produce identical chunks for identical text,
 tokenizer, limits, and policy version.
 
 ### 3.3 Empty and non-indexable documents
@@ -236,16 +245,16 @@ deletes its prior vectors before recording success.
 
 For every emitted chunk, set `source_path=document.relative_path`, copy
 `document_id` and `content_hash`, set
-`chunking_policy_version=CHUNKING_POLICY_VERSION`, and derive `chunk_id` from the
-document ID, first 12 content-hash characters, and `chunk_index`.
+`chunking_policy_version` to the computed policy identity, and derive `chunk_id`
+from the document ID, first 12 content-hash characters, and `chunk_index`.
 
 Raise `ChunkingError` for invalid limits, tokenizer failure, inability to map a
 token boundary back to an exact advancing source span, or any postcondition
 violation.
 
-**Forbidden:** cleaning whitespace, tokenizer-decoded output, deduplicating
-content, extracting headings/links/tables into metadata, LangExtract, semantic
-splitting, LLM calls, or LlamaIndex `NodeParser` / `IngestionPipeline`.
+**Forbidden:** tokenizer-decoded output, non-adjacent/semantic deduplication,
+rewriting code/table/list structure, LangExtract, semantic splitting, LLM calls,
+or LlamaIndex `NodeParser` / `IngestionPipeline`.
 
 ## 4. LlamaIndex handoff interface
 
@@ -434,7 +443,7 @@ claim those checks have run.
 
 | Future capability | New boundary required before enabling |
 | --- | --- |
-| cleaning / normalization | `MarkdownChunk` → `CleanChunk` transformer |
+| semantic or model-driven cleaning | separately designed transformer after the conservative preprocess layer |
 | LangExtract | structured-extraction stage after a separate design/task |
 | PDF / HTML | format-specific parser contract |
 | batch / directory ingestion | document-discovery and job/result contract |

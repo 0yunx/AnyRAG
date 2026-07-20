@@ -52,6 +52,42 @@ describe("api client", () => {
     })
   })
 
+  it("decodes document chunk provenance metadata", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            summary: {
+              document_id: "doc-1",
+              file_name: "guide.md",
+              status: "indexed",
+              chunk_count: 1,
+              updated_at: null,
+              content_hash: "hash",
+              error_code: null,
+            },
+            chunks: [
+              {
+                chunk_id: "chunk-1",
+                chunk_index: 0,
+                text: "# Guide\nText",
+                token_count: 4,
+                heading_path: ["Guide"],
+                start_offset: 0,
+                end_offset: 12,
+                chunking_policy_version: "markdown-clean-bge-v2:test",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    const result = await api.document("doc-1")
+
+    expect(result.data.chunks[0].heading_path).toEqual(["Guide"])
+    expect(result.data.chunks[0].end_offset).toBe(12)
+  })
+
   it("sends admin tokens only in reranker management requests", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
         new Response(

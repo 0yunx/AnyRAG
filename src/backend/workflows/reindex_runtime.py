@@ -31,7 +31,7 @@ class ReindexDocumentService(Protocol):
 
 
 class ReindexCoordinator:
-    """Create only explicit jobs and advance them with bounded concurrency."""
+    """Create admin or policy jobs and advance them with bounded concurrency."""
 
     worker_kind = "reindex"
 
@@ -76,6 +76,24 @@ class ReindexCoordinator:
         else:
             selected = list(document_ids)
         return await self._repository.create_reindex_job(selected, requested_by="admin")
+
+    async def reconcile_policy(self, policy_version: str) -> ReindexJobSnapshot | None:
+        """Queue indexed documents whose active generation uses an older policy."""
+        if not policy_version.strip():
+            raise ValueError("Chunking policy version must not be blank.")
+        records = await self._repository.list_documents()
+        selected = [
+            record.document_id
+            for record in records
+            if record.status == "indexed"
+            and record.chunking_policy_version != policy_version
+        ]
+        if not selected:
+            return None
+        return await self._repository.create_reindex_job_if_absent(
+            selected,
+            requested_by=f"policy:{policy_version}",
+        )
 
     async def status(self, job_id: str) -> ReindexJobSnapshot | None:
         return await self._repository.get_reindex_job(job_id)

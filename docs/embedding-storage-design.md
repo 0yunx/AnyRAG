@@ -34,8 +34,8 @@ retry clean up Chroma state first.
 from dataclasses import dataclass
 from pathlib import Path
 
-# Added runtime setting: vector data is local, but its volume is selected through .env.
-MVP_CHROMA_COLLECTION = "anyrag_markdown_bge_m3_v1"
+# The suffix is a filesystem-safe digest of the complete chunk policy identity.
+MVP_CHROMA_COLLECTION = "anyrag_markdown_bge_m3_<policy-digest>"
 EMBEDDING_PROTOCOL = "openai-compatible-v1"
 EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
@@ -83,9 +83,10 @@ defaults to `32` and must be positive. The API key, base URL, or full provider
 payload must never be logged, returned, or stored in Chroma/SQLite.
 
 `CollectionIdentity` is stored as Chroma collection metadata and copied into
-SQLite document records. A model, dimension, or Markdown chunk-policy change is
-incompatible with existing vectors: create/use a differently named collection
-and rebuild documents instead of mixing vectors.
+SQLite document records. Its collection name includes a deterministic digest
+of the complete chunk policy. A model, dimension, or Markdown chunk-policy
+change therefore opens a differently named collection and rebuilds documents
+instead of mutating metadata or mixing vectors.
 
 ## 2. Embedding interface
 
@@ -119,7 +120,7 @@ def validate_embedding_vectors(
 
 | Input / outcome | Contract |
 | --- | --- |
-| `texts` | non-empty, ordered, non-blank `MarkdownChunk.text` values; caller batches at `batch_size`; text is not cleaned or re-tokenized here |
+| `texts` | non-empty, ordered, non-blank cleaned `MarkdownChunk.text` values; caller batches at `batch_size`; this layer does not clean or re-tokenize |
 | request | issue the OpenAI-compatible embeddings request with the configured `model` and input batch; no fallback model or endpoint |
 | success | one finite 1024-dimensional vector per input, preserving input order |
 | invalid startup settings | missing key/base URL, non-HTTPS base URL outside explicitly approved local development, other model, or non-positive batch size → `EmbeddingConfigurationError` |
@@ -190,7 +191,7 @@ def build_chroma_document_store(
 | existing collection | read its metadata before use; a missing/unequal required value raises `CollectionCompatibilityError`, never silently overwrites metadata |
 | vector ID | always `MarkdownChunk.chunk_id`; LlamaIndex node ID is identical |
 | Chroma document | exact `MarkdownChunk.text`; Chroma may store it for retrieval, but SQLite never duplicates full text |
-| Chroma metadata | only `document_id`, `chunk_index`, `source_path`, `content_hash`, and `chunking_policy_version`; values are scalar and safe to log |
+| Chroma metadata | `document_id`, `chunk_index`, `source_path`, `content_hash`, `chunking_policy_version`, `token_count`, JSON `heading_path`, `start_offset`, and `end_offset`; values are scalar and safe to log |
 | write | only `VectorStoreIndex.insert_nodes()` through the returned LlamaIndex adapter; routers and repositories never call raw `upsert` |
 | deletion | direct collection deletion filters on `document_id`; it occurs before every non-no-op write attempt, including retry and changed-to-empty indexing |
 | Chroma fault | connection, persistence, filter, or write failure becomes a typed `VectorStore...Error` with chained cause and safe IDs only |

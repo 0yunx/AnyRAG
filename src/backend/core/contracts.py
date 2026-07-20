@@ -1,22 +1,36 @@
 """Small, framework-neutral values crossing the chunker → RAG boundary."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal, Mapping, Sequence
 
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
-CHUNKING_POLICY_VERSION = "markdown-heading-character-v1"
+CHUNKING_POLICY_VERSION = "markdown-clean-bge-v2"
 
 
 @dataclass(frozen=True)
 class CollectionIdentity:
     """Compatibility identity for the existing direct-chunk collection."""
 
-    name: str = "anyrag_markdown_bge_m3_v1"
     embedding_protocol: str = "openai-compatible-v1"
     embedding_model: str = MVP_EMBEDDING_MODEL
     embedding_dimension: int = EMBEDDING_DIMENSION
     chunking_policy_version: str = CHUNKING_POLICY_VERSION
+
+    @property
+    def name(self) -> str:
+        """Use a fresh physical collection whenever compatibility changes."""
+        compatibility_key = "\0".join(
+            (
+                self.embedding_protocol,
+                self.embedding_model,
+                str(self.embedding_dimension),
+                self.chunking_policy_version,
+            )
+        )
+        identity_digest = sha256(compatibility_key.encode("utf-8")).hexdigest()[:16]
+        return f"anyrag_markdown_bge_m3_{identity_digest}"
 
     def metadata(self) -> dict[str, str | int]:
         return {
@@ -33,7 +47,7 @@ class RagIngestionError(ValueError):
 
 @dataclass(frozen=True)
 class MarkdownChunk:
-    """Added MVP input: one exact, non-blank Markdown slice with provenance."""
+    """One cleaned, model-tokenized Markdown slice with raw-source provenance."""
 
     document_id: str
     chunk_id: str
@@ -42,6 +56,10 @@ class MarkdownChunk:
     source_path: str
     content_hash: str
     chunking_policy_version: str
+    token_count: int
+    heading_path: tuple[str, ...]
+    start_offset: int
+    end_offset: int
 
 
 @dataclass(frozen=True)

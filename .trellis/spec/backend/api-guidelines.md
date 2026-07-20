@@ -291,9 +291,10 @@ Correct: the admin installer atomically selects a verified immutable version;
 
 ### 1. Scope / Trigger
 
-Use this contract when exposing dependency readiness or an administrator-driven
-recovery, GC, rebuild, or batch reindex operation. Startup may resume a
-persisted explicit job, but must never create an implicit all-document job.
+Use this contract when exposing dependency readiness, an administrator-driven
+recovery/GC/rebuild, or automatic chunk-policy reconciliation. Startup may
+resume an explicit job or create one policy-scoped job for exact indexed
+mismatches; it must never create an unfiltered all-document job.
 
 ### 2. Signatures
 
@@ -303,6 +304,8 @@ POST /api/admin/rebuild -> 202 ReindexJobResponse
 GET  /api/admin/reindex/{job_id} -> ReindexJobResponse
 
 create_reindex_job(document_ids, requested_by="admin") -> ReindexJobSnapshot
+create_reindex_job_if_absent(document_ids, requested_by="policy:<version>") -> ReindexJobSnapshot
+reconcile_policy(policy_version) -> ReindexJobSnapshot | None
 claim_reindex_items(worker_id, limit, max_retries) -> tuple[ReindexItemClaim, ...]
 renew_reindex_item_claim(claim) -> ReindexItemClaim
 mark_reindex_item_succeeded(claim) / mark_reindex_item_failed(claim, error_code)
@@ -328,6 +331,10 @@ summary-only; `GET /health/detail` requires `X-Admin-Token`.
 - A long-running document renews its item claim and worker heartbeat before the
   stale interval. Cancellation may leave `RUNNING`; a later worker safely
   resets stale work and issues a new token.
+- Lifespan reconciliation runs before the worker starts. It selects only
+  `status="indexed"` documents whose stored `chunking_policy_version` differs
+  from the current policy, uses `requested_by="policy:<version>"`, and reuses an
+  existing `PENDING`/`RUNNING` job for that requester across restarts.
 - The frontend keeps the admin token only in component state and request
   headers, never in URLs, local storage, logs, or TanStack Query keys.
 
@@ -343,15 +350,17 @@ summary-only; `GET /health/detail` requires `X-Admin-Token`.
 | SQL/Chroma/embedding/LLM probe failure | readiness 503 / `unready` |
 | stale worker attempts completion | reject CAS with `StaleFencingTokenError` |
 | document exception | persist allowlisted safe code; retry to configured bound |
+| no indexed policy mismatch at startup | create no job; start the worker normally |
+| active job already exists for current policy | reuse it; do not duplicate work |
 
 ### 5. Good / Base / Bad Cases
 
-- Good: an admin creates a two-document job; bounded workers renew claims,
-  persist one success and one bounded failure, and return `PARTIAL_FAILED`.
-- Base: restart finds an explicit pending/stale job, resumes it with new claim
-  tokens, and does not create any new job. An empty rebuild completes at 100%.
-- Bad: startup/query silently reindexes all documents, a timestamp fences
-  workers, an API returns raw exception text, or a token enters a query key.
+- Good: startup finds two indexed old-policy documents, creates one policy job
+  for those IDs, and a restart reuses that active job.
+- Base: no policy mismatch creates no job; an explicit empty admin rebuild
+  completes at 100%.
+- Bad: startup reindexes current/failed documents, duplicates an active policy
+  job, a timestamp fences workers, or an API returns raw exception text.
 
 ### 6. Tests Required
 
@@ -359,7 +368,8 @@ summary-only; `GET /health/detail` requires `X-Admin-Token`.
   claim renewal, restart recovery, old-token rejection, retry counts, terminal
   partial success, workspace scoping, heartbeat, and recovery backlog.
 - Worker tests use fake documents/providers and assert bounded concurrency,
-  safe error classification, explicit scope, and no network.
+  safe error classification, explicit admin scope, exact policy-mismatch scope,
+  active-job reuse, and no network.
 - API tests assert root/API aliases, omitted additive fields, token rejection,
   404, 202, safe progress projection, and no secret/stack leakage.
 - Health tests assert timeout concurrency, required/optional HTTP semantics,
@@ -370,8 +380,9 @@ summary-only; `GET /health/detail` requires `X-Admin-Token`.
 ### 7. Wrong vs Correct
 
 Wrong: `UPDATE reindex_job_items ... WHERE updated_at = :claimed_at`, then run a
-full rebuild automatically during lifespan startup.
+full rebuild of every document during lifespan startup.
 
 Correct: persist a random `claim_token`, renew its stale clock during work, CAS
-terminal writes by token, and only resume jobs that an administrator explicitly
-created.
+terminal writes by token, and reconcile with
+`status == "indexed" and stored_policy != current_policy` before reusing one
+active `policy:<version>` job.

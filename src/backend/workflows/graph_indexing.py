@@ -65,14 +65,13 @@ def _is_unchanged(
     state: ActiveDocumentState,
     *,
     document: MarkdownDocument,
-    chunks: Sequence[MarkdownChunk],
+    chunking_policy_version: str,
     collection_identity: str,
 ) -> bool:
-    policy = chunks[0].chunking_policy_version if chunks else "markdown-heading-character-v1"
     return (
         state.status == "indexed"
         and state.content_hash == document.content_hash
-        and state.chunking_policy_version == policy
+        and state.chunking_policy_version == chunking_policy_version
         and state.collection_identity == collection_identity
     )
 
@@ -103,6 +102,7 @@ async def index_graph_document(
     *,
     document: MarkdownDocument,
     chunks: Sequence[MarkdownChunk],
+    chunking_policy_version: str,
     repository: AsyncGraphRepository,
     chunk_store: AsyncVectorStore,
     entity_store: AsyncVectorStore,
@@ -123,7 +123,7 @@ async def index_graph_document(
     if not tombstone and _is_unchanged(
         state,
         document=document,
-        chunks=chunks,
+        chunking_policy_version=chunking_policy_version,
         collection_identity=collection_identity,
     ):
         return GraphIndexingResult(
@@ -135,12 +135,11 @@ async def index_graph_document(
     )
     generation: GenerationSnapshot | None = None
     try:
-        policy = chunks[0].chunking_policy_version if chunks else "markdown-heading-character-v1"
         generation = await repository.begin_generation(
             grant=grant,
             source_path=document.relative_path,
             content_hash=document.content_hash,
-            chunking_policy_version=policy,
+            chunking_policy_version=chunking_policy_version,
             collection_identity=collection_identity,
             tombstone=tombstone,
         )
@@ -273,6 +272,11 @@ async def index_graph_document(
                     "document_id": chunk.document_id,
                     "generation_id": generation.generation_id,
                     "source_path": chunk.source_path,
+                    "token_count": chunk.token_count,
+                    "heading_path": list(chunk.heading_path),
+                    "start_offset": chunk.start_offset,
+                    "end_offset": chunk.end_offset,
+                    "chunking_policy_version": chunk.chunking_policy_version,
                     "source_ids": [chunk.chunk_id],
                 },
             )

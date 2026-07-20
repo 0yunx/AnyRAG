@@ -58,6 +58,10 @@ def test_fenced_generation_publish_and_authoritative_chunk_read(tmp_path: Path) 
                         "guide.md",
                         "content-hash",
                         CHUNKING_POLICY_VERSION,
+                        2,
+                        ("Guide",),
+                        0,
+                        7,
                     )
                 ],
             )
@@ -74,6 +78,9 @@ def test_fenced_generation_publish_and_authoritative_chunk_read(tmp_path: Path) 
             assert committed.state == "COMMITTED"
             chunks = await repository.get_active_chunks(["doc:hash:0"])
             assert len(chunks) == 1 and chunks[0].text == "# Guide"
+            assert chunks[0].heading_path == ("Guide",)
+            assert (chunks[0].start_offset, chunks[0].end_offset) == (0, 7)
+            assert chunks[0].token_count == 2
             assert await repository.active_physical_ids(
                 kind="chunk", physical_ids=["stale", "physical-1"]
             ) == {"physical-1"}
@@ -284,6 +291,10 @@ def test_active_chunks_and_vector_pointers_are_workspace_isolated(tmp_path: Path
                     "guide.md",
                     f"hash-{repository.workspace_id}",
                     CHUNKING_POLICY_VERSION,
+                    max(1, len(text.split())),
+                    (),
+                    0,
+                    len(text),
                 )
             ],
         )
@@ -406,6 +417,37 @@ def test_stale_gc_worker_cannot_complete_claim_or_change_active_pointer(tmp_path
     asyncio.run(scenario())
 
 
+def test_policy_reindex_job_reuses_only_an_active_request(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'policy-reindex.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        try:
+            first = await repository.create_reindex_job_if_absent(
+                ["doc-a"], requested_by="policy:policy-v2"
+            )
+            repeated = await repository.create_reindex_job_if_absent(
+                ["doc-a"], requested_by="policy:policy-v2"
+            )
+            assert repeated.job_id == first.job_id
+
+            claim = (
+                await repository.claim_reindex_items(
+                    worker_id="worker", limit=1, max_retries=1
+                )
+            )[0]
+            await repository.mark_reindex_item_succeeded(claim, max_retries=1)
+            replacement = await repository.create_reindex_job_if_absent(
+                ["doc-a"], requested_by="policy:policy-v2"
+            )
+            assert replacement.job_id != first.job_id
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
 def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
     tmp_path: Path,
 ) -> None:
@@ -426,10 +468,12 @@ def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
             )
             chunks = [
                 MarkdownChunk(
-                    "doc", "chunk-1", 0, "Azure uses OAuth", "guide.md", "hash", CHUNKING_POLICY_VERSION
+                    "doc", "chunk-1", 0, "Azure uses OAuth", "guide.md", "hash", CHUNKING_POLICY_VERSION,
+                    3, (), 0, len("Azure uses OAuth")
                 ),
                 MarkdownChunk(
-                    "doc", "chunk-2", 1, "OAuth works with Entra", "guide.md", "hash", CHUNKING_POLICY_VERSION
+                    "doc", "chunk-2", 1, "OAuth works with Entra", "guide.md", "hash", CHUNKING_POLICY_VERSION,
+                    4, (), 0, len("OAuth works with Entra")
                 ),
             ]
             await repository.store_chunks(generation=generation, chunks=chunks)

@@ -16,6 +16,8 @@ def _chunk(**overrides: object) -> MarkdownChunk:
         "document_id": "document-1", "chunk_id": "document-1:abcdef123456:0",
         "chunk_index": 0, "text": "# Hello\n\nAnyRAG", "source_path": "guide.md",
         "content_hash": "abcdef123456", "chunking_policy_version": "markdown-heading-v1",
+        "token_count": 5, "heading_path": ("Hello",), "start_offset": 0,
+        "end_offset": len("# Hello\n\nAnyRAG"),
     }
     values.update(overrides)
     return MarkdownChunk(**values)  # type: ignore[arg-type]
@@ -26,6 +28,8 @@ def test_chunk_maps_to_traceable_text_node() -> None:
     assert node.node_id == "document-1:abcdef123456:0"
     assert node.text == "# Hello\n\nAnyRAG"
     assert node.metadata["source_path"] == "guide.md"
+    assert node.metadata["heading_path"] == '["Hello"]'
+    assert node.metadata["start_offset"] == 0
 
 
 @pytest.mark.parametrize("overrides", [{"text": "  "}, {"source_path": "../secret.md"}])

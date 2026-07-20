@@ -2,12 +2,15 @@
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
+from sqlalchemy import insert
 
 from backend.persistence.graph_repository import AsyncGraphRepository
+from backend.persistence.models import DocumentState
 from backend.workflows.reindex_runtime import ReindexCoordinator
 
 
@@ -80,6 +83,80 @@ def test_reindex_create_with_explicit_documents_does_not_expand_scope(tmp_path: 
             assert [item.document_id for item in job.items] == ["doc-ok"]
             await coordinator.run_once()
             assert documents.calls == ["doc-ok"]
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
+def test_startup_reconciliation_queues_only_indexed_policy_mismatches(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'policy-runtime.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        coordinator = ReindexCoordinator(repository=repository, documents=FakeDocuments())
+        now = datetime.now(timezone.utc)
+        try:
+            await repository.ensure_workspace()
+            async with repository._sessions.begin() as session:
+                await session.execute(
+                    insert(DocumentState),
+                    [
+                        {
+                            "document_id": "doc-old",
+                            "workspace_id": repository.workspace_id,
+                            "source_path": "old.md",
+                            "active_generation_id": "generation-old",
+                            "current_content_hash": "hash-old",
+                            "chunking_policy_version": "policy-v1",
+                            "collection_name": "chunks-v1",
+                            "embedding_model": "BAAI/bge-m3",
+                            "embedding_dimension": 1024,
+                            "chunk_count": 1,
+                            "status": "indexed",
+                            "last_error_code": None,
+                            "updated_at": now,
+                        },
+                        {
+                            "document_id": "doc-current",
+                            "workspace_id": repository.workspace_id,
+                            "source_path": "current.md",
+                            "active_generation_id": "generation-current",
+                            "current_content_hash": "hash-current",
+                            "chunking_policy_version": "policy-v2",
+                            "collection_name": "chunks-v1",
+                            "embedding_model": "BAAI/bge-m3",
+                            "embedding_dimension": 1024,
+                            "chunk_count": 1,
+                            "status": "indexed",
+                            "last_error_code": None,
+                            "updated_at": now,
+                        },
+                        {
+                            "document_id": "doc-failed",
+                            "workspace_id": repository.workspace_id,
+                            "source_path": "failed.md",
+                            "active_generation_id": None,
+                            "current_content_hash": "hash-failed",
+                            "chunking_policy_version": "policy-v1",
+                            "collection_name": "chunks-v1",
+                            "embedding_model": "BAAI/bge-m3",
+                            "embedding_dimension": 1024,
+                            "chunk_count": 0,
+                            "status": "failed",
+                            "last_error_code": "indexing_unavailable",
+                            "updated_at": now,
+                        },
+                    ],
+                )
+
+            first = await coordinator.reconcile_policy("policy-v2")
+            repeated = await coordinator.reconcile_policy("policy-v2")
+            assert first is not None and repeated is not None
+            assert repeated.job_id == first.job_id
+            assert first.requested_by == "policy:policy-v2"
+            assert [item.document_id for item in first.items] == ["doc-old"]
         finally:
             await repository.close()
 

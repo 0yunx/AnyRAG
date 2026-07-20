@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import json
 from datetime import datetime, timedelta, timezone
 from typing import Literal, cast
 from uuid import uuid4
@@ -117,6 +118,10 @@ class AuthoritativeChunk:
     chunk_index: int
     text: str
     source_path: str
+    token_count: int = 0
+    heading_path: tuple[str, ...] = ()
+    start_offset: int = 0
+    end_offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -602,6 +607,12 @@ class AsyncGraphRepository:
                             document_id=chunk.document_id,
                             chunk_id=chunk.chunk_id,
                             chunk_index=chunk.chunk_index,
+                            token_count=chunk.token_count,
+                            heading_path=json.dumps(
+                                chunk.heading_path, ensure_ascii=False, separators=(",", ":")
+                            ),
+                            start_offset=chunk.start_offset,
+                            end_offset=chunk.end_offset,
                             text=chunk.text,
                             source_path=chunk.source_path,
                             content_hash=chunk.content_hash,
@@ -1000,6 +1011,35 @@ class AsyncGraphRepository:
         job_id: str | None = None,
     ) -> ReindexJobSnapshot:
         """Persist an explicit per-document reindex plan before any work begins."""
+        return await self._create_reindex_job(
+            document_ids,
+            requested_by=requested_by,
+            job_id=job_id,
+            reuse_active=False,
+        )
+
+    async def create_reindex_job_if_absent(
+        self,
+        document_ids: Sequence[str],
+        *,
+        requested_by: str,
+    ) -> ReindexJobSnapshot:
+        """Reuse an active policy job so repeated startups do not duplicate work."""
+        return await self._create_reindex_job(
+            document_ids,
+            requested_by=requested_by,
+            job_id=None,
+            reuse_active=True,
+        )
+
+    async def _create_reindex_job(
+        self,
+        document_ids: Sequence[str],
+        *,
+        requested_by: str,
+        job_id: str | None,
+        reuse_active: bool,
+    ) -> ReindexJobSnapshot:
         if not requested_by.strip():
             raise ValueError("Reindex requester must not be blank.")
         normalized = tuple(dict.fromkeys(document_id.strip() for document_id in document_ids))
@@ -1010,33 +1050,48 @@ class AsyncGraphRepository:
         initial_state = "PENDING" if normalized else "COMPLETED"
         try:
             async with self._sessions.begin() as session:
-                session.add(
-                    ReindexJob(
-                        job_id=selected_job_id,
-                        workspace_id=self.workspace_id,
-                        state=initial_state,
-                        requested_by=requested_by[:255],
-                        created_at=now,
-                        updated_at=now,
-                        finished_at=now if not normalized else None,
+                active_job: ReindexJob | None = None
+                if reuse_active:
+                    active_job = await session.scalar(
+                        select(ReindexJob)
+                        .where(
+                            ReindexJob.workspace_id == self.workspace_id,
+                            ReindexJob.requested_by == requested_by[:255],
+                            ReindexJob.state.in_(("PENDING", "RUNNING")),
+                        )
+                        .order_by(ReindexJob.created_at)
+                        .limit(1)
                     )
-                )
-                for document_id in normalized:
+                    if active_job is not None:
+                        selected_job_id = active_job.job_id
+                if not reuse_active or active_job is None:
                     session.add(
-                        ReindexJobItem(
-                            item_id=stable_hash(
-                                f"{self.workspace_id}\0{selected_job_id}\0{document_id}"
-                            ),
+                        ReindexJob(
                             job_id=selected_job_id,
-                            document_id=document_id[:255],
-                            state="PENDING",
-                            retry_count=0,
-                            error_code=None,
-                            claim_token=None,
-                            claimed_by=None,
+                            workspace_id=self.workspace_id,
+                            state=initial_state,
+                            requested_by=requested_by[:255],
+                            created_at=now,
                             updated_at=now,
+                            finished_at=now if not normalized else None,
                         )
                     )
+                    for document_id in normalized:
+                        session.add(
+                            ReindexJobItem(
+                                item_id=stable_hash(
+                                    f"{self.workspace_id}\0{selected_job_id}\0{document_id}"
+                                ),
+                                job_id=selected_job_id,
+                                document_id=document_id[:255],
+                                state="PENDING",
+                                retry_count=0,
+                                error_code=None,
+                                claim_token=None,
+                                claimed_by=None,
+                                updated_at=now,
+                            )
+                        )
         except IntegrityError as error:
             raise GraphMetadataStoreError("The reindex job already exists.") from error
         except SQLAlchemyError as error:
@@ -1672,6 +1727,10 @@ class AsyncGraphRepository:
                         row.chunk_index,
                         row.text,
                         row.source_path,
+                        row.token_count,
+                        tuple(cast(list[str], json.loads(row.heading_path))),
+                        row.start_offset,
+                        row.end_offset,
                     )
                     for row in rows
                 )

@@ -6,6 +6,7 @@ from typing import cast
 from llama_index.core import VectorStoreIndex
 
 from backend.loaders import markdown_source
+from backend.chunkers.markdown_chunker import MarkdownChunker, TokenizedText
 from backend.persistence.repository import DocumentRecord, DocumentRepository
 from backend.vector_store.chroma_store import (
     ChromaDocumentStore,
@@ -21,6 +22,9 @@ class FakeRepository:
     def list_documents(self) -> list[DocumentRecord]:
         return []
 
+    def get_record(self, _: str) -> DocumentRecord | None:
+        return None
+
     def delete_document(self, document_id: str) -> None:
         self.deleted.append(document_id)
 
@@ -31,6 +35,20 @@ class FakeVectorStore:
 
     def delete_document(self, *, document_id: str) -> None:
         self.deleted.append(document_id)
+
+
+class FakeTokenizer:
+    model_id = "test/offset"
+    fingerprint = "offset-v1"
+
+    def encode(self, text: str) -> TokenizedText:
+        return TokenizedText(
+            tuple(range(len(text))), tuple((index, index + 1) for index in range(len(text)))
+        )
+
+
+def _chunker() -> MarkdownChunker:
+    return MarkdownChunker(FakeTokenizer())
 
 
 def test_document_ids_are_stable_and_workspace_scoped() -> None:
@@ -52,6 +70,7 @@ def test_non_default_workspace_uses_an_isolated_source_directory(
         vector_store=cast(ChromaDocumentStore, FakeVectorStore()),
         identity=CollectionIdentity(),
         index=cast(VectorStoreIndex, object()),
+        chunker=_chunker(),
         workspace_id="tenant",
     )
 
@@ -74,6 +93,7 @@ def test_delete_removes_vector_metadata_and_one_markdown_file(
         vector_store=cast(ChromaDocumentStore, vector_store),
         identity=CollectionIdentity(),
         index=cast(VectorStoreIndex, object()),
+        chunker=_chunker(),
     )
     document_id = DocumentLibrary._document_id("guide.md")
 
@@ -82,3 +102,27 @@ def test_delete_removes_vector_metadata_and_one_markdown_file(
     assert vector_store.deleted == [document_id]
     assert repository.deleted == [document_id]
     assert not source.exists()
+
+
+def test_detail_exposes_chunk_policy_structure_and_raw_offsets(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    source = tmp_path / "guide.md"
+    source.write_text("# Guide\nText\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    library = DocumentLibrary(
+        repository=cast(DocumentRepository, FakeRepository()),
+        vector_store=cast(ChromaDocumentStore, FakeVectorStore()),
+        identity=CollectionIdentity(),
+        index=cast(VectorStoreIndex, object()),
+        chunker=_chunker(),
+    )
+
+    detail = library.detail(DocumentLibrary._document_id("guide.md"))
+
+    assert detail.chunks[0]["heading_path"] == ["Guide"]
+    assert detail.chunks[0]["start_offset"] == 0
+    assert detail.chunks[0]["end_offset"] == len("# Guide\nText\n")
+    assert str(detail.chunks[0]["chunking_policy_version"]).startswith(
+        "markdown-clean-bge-v2:"
+    )

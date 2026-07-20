@@ -244,6 +244,11 @@ class DocumentChunkResponse(BaseModel):
     chunk_id: str
     chunk_index: int
     text: str
+    token_count: int
+    heading_path: list[str]
+    start_offset: int
+    end_offset: int
+    chunking_policy_version: str
 
 
 class DocumentDetailResponse(BaseModel):
@@ -477,6 +482,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 vector_store=dependencies.indexing.vector_store,
                 identity=dependencies.indexing.identity,
                 index=dependencies.indexing.index,
+                chunker=dependencies.indexing.chunker,
                 graph_indexer=dependencies.graph.index_document,
                 async_repository=dependencies.graph.repository,
                 workspace_id=dependencies.graph.repository.workspace_id,
@@ -486,6 +492,9 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             reindex_service = ReindexCoordinator(
                 repository=dependencies.graph.repository,
                 documents=document_library,
+            )
+            await reindex_service.reconcile_policy(
+                dependencies.indexing.chunker.policy_version
             )
             await reindex_service.start()
 
