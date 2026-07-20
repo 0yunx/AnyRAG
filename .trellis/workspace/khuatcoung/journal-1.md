@@ -504,3 +504,36 @@ Implemented SQL-authoritative one-hop graph expansion, restricted vector and wei
 ### Next Steps
 
 - None - task complete
+
+
+## Session 16: Backend FastAPI executable entry
+
+**Date**: 2026-07-20
+**Task**: Backend FastAPI executable entry
+**Branch**: `master`
+
+### Summary
+
+Added backend.main Uvicorn entry on 127.0.0.1:8000, fixed the runtime GraphGcRunner composition import, documented the startup command, and added offline regression coverage. Ruff, mypy, and 139 backend tests pass.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `81a7b7d` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
