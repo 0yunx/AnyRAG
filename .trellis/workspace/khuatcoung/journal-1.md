@@ -537,3 +537,36 @@ Added backend.main Uvicorn entry on 127.0.0.1:8000, fixed the runtime GraphGcRun
 ### Next Steps
 
 - None - task complete
+
+
+## Session 17: Harden Markdown chunking and cleaning
+
+**Date**: 2026-07-21
+**Task**: Harden Markdown chunking and cleaning
+**Branch**: `master`
+
+### Summary
+
+Implemented deterministic BGE-M3 token chunking, offset-mapped Markdown cleaning, structure-aware parsing, provenance persistence, policy reindexing, API metadata, and regression coverage.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3bce403` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
