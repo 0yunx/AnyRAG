@@ -7,6 +7,7 @@ data/chroma/
 data/*.sqlite3
 data/logs/
 .pytest_cache/
+tests/tmp_*/
 .ruff_cache/
 __pycache__/
 .mypy_cache/
