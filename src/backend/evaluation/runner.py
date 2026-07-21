@@ -1,0 +1,186 @@
+"""Offline-fixture and local-HTTP evaluation execution."""
+
+import json
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from backend.evaluation.dataset import (
+    EvaluationDataError,
+    EvaluationDataset,
+    EvidenceSpan,
+    parse_span,
+)
+from backend.evaluation.metrics import CaseObservation
+
+
+class EvaluationRunError(RuntimeError):
+    """Raised when an evaluation target cannot return a valid safe response."""
+
+
+def load_fixture_observations(
+    path: Path,
+    *,
+    dataset: EvaluationDataset,
+    workspace_root: Path,
+) -> tuple[CaseObservation, ...]:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as error:
+        raise EvaluationDataError("Fixture observations are unavailable.") from error
+    observations: list[CaseObservation] = []
+    for line_number, line in enumerate(lines, start=1):
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise EvaluationDataError(
+                f"Invalid JSON on fixture line {line_number}."
+            ) from error
+        if not isinstance(payload, dict):
+            raise EvaluationDataError("Fixture observation must be an object.")
+        case_id = payload.get("case_id")
+        retrieved = payload.get("retrieved")
+        citations = payload.get("citations")
+        no_result = payload.get("no_result")
+        response = payload.get("response", "")
+        if not isinstance(case_id, str) or not isinstance(retrieved, list):
+            raise EvaluationDataError("Fixture observation identity/retrieval is invalid.")
+        if not isinstance(citations, list) or not isinstance(no_result, bool):
+            raise EvaluationDataError("Fixture citation/no-result fields are invalid.")
+        if not isinstance(response, str):
+            raise EvaluationDataError("Fixture response must be a string.")
+        observations.append(
+            CaseObservation(
+                case_id=case_id,
+                retrieved=tuple(
+                    parse_span(
+                        item,
+                        workspace_root=workspace_root,
+                        corpus_root=workspace_root / "evals" / "corpus",
+                    )
+                    for item in retrieved
+                ),
+                citations=tuple(
+                    parse_span(
+                        item,
+                        workspace_root=workspace_root,
+                        corpus_root=workspace_root / "evals" / "corpus",
+                    )
+                    for item in citations
+                ),
+                no_result=no_result,
+                response=response,
+                retrieved_contexts=tuple(
+                    _span_text(
+                        parse_span(
+                            item,
+                            workspace_root=workspace_root,
+                            corpus_root=workspace_root / "evals" / "corpus",
+                        ),
+                        workspace_root / "evals" / "corpus",
+                    )
+                    for item in retrieved
+                ),
+            )
+        )
+    expected_ids = {case.case_id for case in dataset.cases}
+    observed_ids = [item.case_id for item in observations]
+    if set(observed_ids) != expected_ids or len(observed_ids) != len(set(observed_ids)):
+        raise EvaluationDataError("Fixture observations must match the dataset exactly once.")
+    return tuple(observations)
+
+
+def _span_text(span: EvidenceSpan, corpus_root: Path) -> str:
+    path = corpus_root / Path(span.source_path)
+    text = path.read_text(encoding="utf-8")
+    return text[span.start_offset : span.end_offset]
+
+
+class LocalApiEvaluationClient:
+    def __init__(self, *, base_url: str, timeout_seconds: float = 30.0) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout_seconds
+        self.configuration: dict[str, object] = {}
+
+    def run(self, dataset: EvaluationDataset) -> tuple[CaseObservation, ...]:
+        return tuple(self._case(case) for case in dataset.cases)
+
+    def _case(self, case: Any) -> CaseObservation:
+        request_payload = {
+            "question": case.question,
+            "similarity_top_k": 5,
+            "retrieval_mode": case.retrieval_mode,
+        }
+        retrieval = self._post("/api/rag/retrieve", request_payload)
+        if not self.configuration:
+            configuration = retrieval.get("configuration")
+            budget = retrieval.get("budget")
+            if not isinstance(configuration, dict) or not isinstance(budget, dict):
+                raise EvaluationRunError("Retrieval response has no configuration identity.")
+            self.configuration = {
+                **configuration,
+                "similarity_top_k": retrieval.get("similarity_top_k"),
+                "candidate_top_k": retrieval.get("candidate_top_k"),
+                "server_max_input_tokens": budget.get("server_max_input_tokens"),
+                "reserved_answer_tokens": budget.get("reserved_answer_tokens"),
+            }
+        answer = self._post("/api/rag/ask", request_payload)
+        candidates = [
+            item
+            for item in retrieval.get("candidates", [])
+            if isinstance(item, dict) and item.get("post_rerank_rank") is not None
+        ]
+        candidates.sort(key=lambda item: int(item["post_rerank_rank"]))
+        spans_by_chunk: dict[str, EvidenceSpan] = {}
+        retrieved: list[EvidenceSpan] = []
+        contexts: list[str] = []
+        for item in candidates:
+            try:
+                span = EvidenceSpan(
+                    str(item["source_path"]),
+                    int(item["start_offset"]),
+                    int(item["end_offset"]),
+                )
+                chunk_id = str(item["chunk_id"])
+                excerpt = str(item.get("excerpt", ""))
+            except (KeyError, TypeError, ValueError) as error:
+                raise EvaluationRunError("Retrieval response has invalid candidates.") from error
+            retrieved.append(span)
+            if item.get("included_in_context") is True:
+                contexts.append(excerpt)
+            spans_by_chunk[chunk_id] = span
+        citations = tuple(
+            spans_by_chunk.get(
+                str(source.get("chunk_id", "")),
+                EvidenceSpan(str(source.get("source_path", "")), 0, 0),
+            )
+            for source in answer.get("sources", [])
+            if isinstance(source, dict)
+        )
+        return CaseObservation(
+            case_id=case.case_id,
+            retrieved=tuple(retrieved),
+            citations=citations,
+            no_result=retrieval.get("status") == "no_match",
+            response=str(answer.get("answer", "")),
+            retrieved_contexts=tuple(contexts),
+        )
+
+    def _post(self, path: str, payload: dict[str, object]) -> dict[str, Any]:
+        request = Request(
+            self._base_url + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self._timeout) as response:  # noqa: S310
+                value = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+            raise EvaluationRunError(f"Local evaluation API failed for {path}.") from error
+        if not isinstance(value, dict):
+            raise EvaluationRunError("Local evaluation API returned an invalid object.")
+        return value

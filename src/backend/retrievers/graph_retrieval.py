@@ -45,6 +45,8 @@ class RouteCandidate:
     logical_id: str | None = None
     graph_matches: tuple[GraphMatch, ...] = ()
     selection_score: float | None = None
+    rank: int = 0
+    occurrence_count: int = 1
 
 
 @dataclass
@@ -55,6 +57,8 @@ class FusedCandidate:
     route_scores: dict[RetrievalRoute, float] = field(default_factory=dict)
     graph_matches: list[GraphMatch] = field(default_factory=list)
     selection_scores: dict[RetrievalRoute, float] = field(default_factory=dict)
+    route_ranks: dict[RetrievalRoute, int] = field(default_factory=dict)
+    occurrence_count: int = 0
 
 
 def _normalized_keywords(value: object, *, limit: int) -> tuple[str, ...]:
@@ -172,8 +176,13 @@ def round_robin_fuse(
                 current = FusedCandidate(chunk_id=candidate.chunk_id)
                 fused[candidate.chunk_id] = current
                 output.append(current)
+            current.occurrence_count += candidate.occurrence_count
             if route not in current.retrieval_paths:
                 current.retrieval_paths.append(route)
+            if candidate.rank > 0:
+                current.route_ranks[route] = min(
+                    candidate.rank, current.route_ranks.get(route, candidate.rank)
+                )
             current.route_scores[route] = max(
                 candidate.score, current.route_scores.get(route, candidate.score)
             )

@@ -10,18 +10,11 @@ from backend.core.contracts import (
     QueryOptions,
     RagAnswer,
     RagSource,
-    RagRetrievalError,
     RagSynthesisError,
-    RetrievalReport,
 )
 from backend.logging import InvocationContext
-from backend.rerankers import FallbackReranker
-from backend.retrievers.mixed_retriever import (
-    MixedRetriever,
-    RetrievedGraphEntity,
-    RetrievedGraphRelation,
-)
-from backend.workflows.context_budget import ContextBudgeter
+from backend.retrievers.mixed_retriever import RetrievedGraphEntity, RetrievedGraphRelation
+from backend.workflows.retrieve_rag import RetrieveRagWorkflow
 
 _NO_MATCH = "No relevant project source was found for this question."
 
@@ -34,59 +27,35 @@ class MixedAnswerWorkflow:
     def __init__(
         self,
         *,
-        retriever: MixedRetriever,
-        reranker: FallbackReranker,
-        budgeter: ContextBudgeter,
+        retrieval: RetrieveRagWorkflow,
         generator: AnswerGenerator,
     ) -> None:
-        self._retriever = retriever
-        self._reranker = reranker
-        self._budgeter = budgeter
+        self._retrieval = retrieval
         self._generator = generator
 
     async def answer(
         self, *, question: str, options: QueryOptions, context: InvocationContext
     ) -> RagAnswer:
-        del context
-        try:
-            retrieval = await self._retriever.retrieve(
-                question=question, mode=options.retrieval_mode
-            )
-        except RagRetrievalError:
-            raise
-        except Exception as error:
-            raise RagRetrievalError("The retrieval workflow is unavailable.") from error
-        reranked = await self._reranker.rerank(
+        retrieval = await self._retrieval.retrieve(
             question=question,
-            contexts=retrieval.contexts,
-            top_n=options.similarity_top_k,
+            options=options,
+            context=context,
         )
-        budgeted = self._budgeter.build(
-            question=question,
-            contexts=reranked.contexts,
-            entities=retrieval.entities,
-            relations=retrieval.relations,
-        )
-        report = RetrievalReport(
-            requested_mode=retrieval.diagnostics.requested_mode,
-            effective_routes=retrieval.diagnostics.effective_routes,
-            degraded=retrieval.diagnostics.degraded,
-            reasons=retrieval.diagnostics.reasons,
-        )
-        degraded = report.degraded or reranked.report.degraded
-        graph_context = self._graph_context(budgeted.entities, budgeted.relations)
-        if not budgeted.contexts:
+        graph_context = self._graph_context(retrieval.entities, retrieval.relations)
+        if not retrieval.contexts:
             return RagAnswer(
                 "no_match",
                 _NO_MATCH,
                 (),
-                degraded=degraded,
-                retrieval=report,
-                reranker=reranked.report,
+                degraded=retrieval.degraded,
+                retrieval=retrieval.retrieval,
+                reranker=retrieval.reranker,
                 graph_context=graph_context,
             )
         try:
-            answer = (await self._generator.generate(question=question, prompt=budgeted.prompt)).strip()
+            answer = (
+                await self._generator.generate(question=question, prompt=retrieval.prompt)
+            ).strip()
         except RagSynthesisError:
             raise
         except Exception as error:
@@ -115,15 +84,15 @@ class MixedAnswerWorkflow:
                     for match in item.graph_matches
                 ),
             )
-            for item in budgeted.contexts
+            for item in retrieval.contexts
         )
         return RagAnswer(
             "answered",
             answer,
             sources,
-            degraded=degraded,
-            retrieval=report,
-            reranker=reranked.report,
+            degraded=retrieval.degraded,
+            retrieval=retrieval.retrieval,
+            reranker=retrieval.reranker,
             graph_context=graph_context,
         )
 

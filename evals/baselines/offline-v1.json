@@ -1,0 +1,223 @@
+{
+  "cases": [
+    {
+      "case_id": "ranking-recall",
+      "citations": [
+        {
+          "end_offset": 123,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 39
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 123,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 39
+        },
+        {
+          "end_offset": 121,
+          "source_path": "operations-guide.md",
+          "start_offset": 50
+        }
+      ]
+    },
+    {
+      "case_id": "ranking-mrr",
+      "citations": [
+        {
+          "end_offset": 211,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 124
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 211,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 124
+        }
+      ]
+    },
+    {
+      "case_id": "budget-reserve",
+      "citations": [
+        {
+          "end_offset": 312,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 232
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 312,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 232
+        }
+      ]
+    },
+    {
+      "case_id": "budget-exclusion",
+      "citations": [
+        {
+          "end_offset": 393,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 313
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 393,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 313
+        }
+      ]
+    },
+    {
+      "case_id": "citation-overlap",
+      "citations": [
+        {
+          "end_offset": 488,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 409
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 488,
+          "source_path": "retrieval-guide.md",
+          "start_offset": 409
+        }
+      ]
+    },
+    {
+      "case_id": "question-limit",
+      "citations": [
+        {
+          "end_offset": 121,
+          "source_path": "operations-guide.md",
+          "start_offset": 50
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 121,
+          "source_path": "operations-guide.md",
+          "start_offset": 50
+        }
+      ]
+    },
+    {
+      "case_id": "candidate-limit",
+      "citations": [
+        {
+          "end_offset": 199,
+          "source_path": "operations-guide.md",
+          "start_offset": 122
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 199,
+          "source_path": "operations-guide.md",
+          "start_offset": 122
+        }
+      ]
+    },
+    {
+      "case_id": "baseline-regression",
+      "citations": [
+        {
+          "end_offset": 368,
+          "source_path": "operations-guide.md",
+          "start_offset": 291
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": 368,
+          "source_path": "operations-guide.md",
+          "start_offset": 291
+        }
+      ]
+    },
+    {
+      "case_id": "unanswerable-qdrant",
+      "citations": [],
+      "no_result": true,
+      "retrieved": []
+    },
+    {
+      "case_id": "unanswerable-pdf",
+      "citations": [],
+      "no_result": true,
+      "retrieved": []
+    }
+  ],
+  "configuration": {
+    "chunking_policy_version": "markdown-clean-bge-v2",
+    "embedding_model": "BAAI/bge-m3",
+    "reranker_model": "fixture",
+    "similarity_top_k": 5
+  },
+  "dataset": {
+    "hash": "1488cfdc03e6e5d6d83779e945867b2eb6518ab5da336000904c9c9244a45e24",
+    "version": "rag-v1"
+  },
+  "generated_at": "2026-07-21T04:46:48.303249+00:00",
+  "git": {
+    "dirty": true,
+    "revision": "3ebba052724cb03bb9a6e8509639e060f56f198f"
+  },
+  "metrics": {
+    "citation_correctness": {
+      "denominator": 8,
+      "numerator": 8.0,
+      "value": 1.0
+    },
+    "metric_schema_version": "rag-retrieval-v1",
+    "mrr": {
+      "denominator": 8,
+      "numerator": 8.0,
+      "value": 1.0
+    },
+    "no_result_accuracy": {
+      "denominator": 10,
+      "numerator": 10,
+      "value": 1.0
+    },
+    "no_result_rate": {
+      "denominator": 10,
+      "numerator": 2,
+      "value": 0.2
+    },
+    "recall_at_k": {
+      "1": {
+        "denominator": 8,
+        "numerator": 8.0,
+        "value": 1.0
+      },
+      "3": {
+        "denominator": 8,
+        "numerator": 8.0,
+        "value": 1.0
+      },
+      "5": {
+        "denominator": 8,
+        "numerator": 8.0,
+        "value": 1.0
+      }
+    }
+  },
+  "mode": "fixture",
+  "ragas": null,
+  "result_schema_version": "anyrag-evaluation-result-v1"
+}

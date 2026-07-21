@@ -386,3 +386,69 @@ Correct: persist a random `claim_token`, renew its stale clock during work, CAS
 terminal writes by token, and reconcile with
 `status == "indexed" and stored_policy != current_policy` before reusing one
 active `policy:<version>` job.
+
+## Scenario: Retrieval diagnostics and context-budget API
+
+### 1. Scope / Trigger
+
+Use when exposing retrieval evidence before answer synthesis or changing the
+RAG retrieve/answer boundary.
+
+### 2. Signatures
+
+```python
+POST /api/rag/retrieve -> RagRetrieveResponse
+POST /rag/retrieve     -> RagRetrieveResponse
+
+RetrieveRagWorkflow.retrieve(
+    *, question: str, options: QueryOptions, context: InvocationContext
+) -> RagRetrievalResult
+```
+
+### 3. Contracts
+
+- The route invokes one injected retrieval workflow and never calls the answer generator.
+- Requests accept the existing bounded question/mode/final top-k plus optional
+  `candidate_top_k` and `max_input_tokens`; clients may reduce, never raise,
+  composition-owned ceilings.
+- Responses expose active vector route, stable logical record ID, one-based raw
+  rank, raw score, mapped chunk IDs, fused candidates, pre/post rerank ranks,
+  positive-is-upward rank delta, dedup occurrence count, route scores, source
+  offsets, and inclusion/exclusion reason.
+- Candidate excerpts are at most 500 characters. Do not return prompts, full
+  chunks, physical vector IDs, absolute paths, provider bodies, or exceptions.
+- `RagAnswer` reuses the same retrieval result and cites only budget-included
+  chunks; reranker/provider failure is never converted to `no_match`.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| invalid question or Pydantic bounds | 422 / `validation_error` |
+| final top-k exceeds effective candidates | 422 / `rerank_candidate_limit_exceeded` |
+| max input tokens is not above answer reserve or exceeds server max | 422 / `context_budget_limit_exceeded` |
+| missing injected retrieval service | 503 / `rag_unavailable` |
+| vector/retrieval failure | 503 / `rag_unavailable`; never empty success |
+
+### 5. Good / Base / Bad Cases
+
+- Good: `/rag/retrieve` returns raw route scores and ranks, rerank movement,
+  dedup metadata, and a budget total without a generation call.
+- Base: no budgeted chunks returns `no_match` while explaining candidate
+  exclusion as `context_budget`.
+- Bad: query Chroma/SQL from the router, return full prompt text, or silently
+  use vector order after reranker failure.
+
+### 6. Tests Required
+
+- Test both aliases, no generator invocation, request-ID propagation, 500-char
+  excerpt, all limit boundaries, rank delta, dedup count, budget exclusion, and
+  safe errors.
+- Preserve existing `/rag/ask` and Agent response tests.
+
+### 7. Wrong vs Correct
+
+Wrong: `router -> Chroma.search(...)` and `return source_nodes[:top_k]`.
+
+Correct: `router -> injected RetrieveRagWorkflow -> bounded DTO projection`;
+`MixedAnswerWorkflow` consumes that same result before generation.

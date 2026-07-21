@@ -17,6 +17,7 @@ from backend.retrievers.mixed_retriever import (
 )
 from backend.workflows.context_budget import ContextBudgeter
 from backend.workflows.mixed_answer import MixedAnswerWorkflow
+from backend.workflows.retrieve_rag import RetrieveRagWorkflow
 
 
 class Words:
@@ -83,7 +84,7 @@ class Generator:
 def test_answer_projects_budgeted_graph_context_and_chunk_only_sources() -> None:
     async def scenario() -> None:
         generator = Generator()
-        workflow = MixedAnswerWorkflow(
+        retrieval = RetrieveRagWorkflow(
             retriever=Retriever(),  # type: ignore[arg-type]
             reranker=FallbackReranker(remote=Reranker(), local=None),  # type: ignore[arg-type]
             budgeter=ContextBudgeter(
@@ -93,6 +94,9 @@ def test_answer_projects_budgeted_graph_context_and_chunk_only_sources() -> None
                 entity_max_tokens=20,
                 relation_max_tokens=20,
             ),
+        )
+        workflow = MixedAnswerWorkflow(
+            retrieval=retrieval,
             generator=generator,
         )
 

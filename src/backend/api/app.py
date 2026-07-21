@@ -14,12 +14,15 @@ from uuid import uuid4
 from fastapi import Body, Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, field_validator
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
 from backend.agents.rag_agent import AgentChatWorkflow, AgentGroundingError
 from backend.core.contracts import (
+    CHUNKING_POLICY_VERSION,
+    ContextBudgetLimitError,
+    MVP_EMBEDDING_MODEL,
     QueryOptions,
     RagAnswer,
     RagRetrievalError,
@@ -27,6 +30,8 @@ from backend.core.contracts import (
     RerankCandidateLimitError,
     RerankerNetworkError,
     RerankerServiceError,
+    RESERVED_ANSWER_TOKENS,
+    SERVER_MAX_INPUT_TOKENS,
 )
 from backend.logging import InvocationContext
 from backend.logging.trace_reader import TraceReader
@@ -60,6 +65,7 @@ from backend.workflows.document_library import (
     DocumentSizeError,
 )
 from backend.workflows.rag_answer import AnswerRagWorkflow
+from backend.workflows.retrieve_rag import RagRetrievalResult, RetrieveRagWorkflow
 from backend.health import DependencyProbe, HealthProbeError, HealthReport, HealthService
 
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -104,6 +110,20 @@ class AppServices:
     collect_graph: Callable[[], Awaitable[GcRunResult]] | None = None
     local_reranker: LocalRerankerService | None = None
     reindex: ReindexService | None = None
+    retrieve_rag: RetrieveRagWorkflow | None = None
+    retrieval_candidate_top_k: int | None = None
+    max_input_tokens: int = SERVER_MAX_INPUT_TOKENS
+    reserved_answer_tokens: int = RESERVED_ANSWER_TOKENS
+    embedding_model: str = MVP_EMBEDDING_MODEL
+    chunking_policy_version: str = CHUNKING_POLICY_VERSION
+    reranker_model: str | None = None
+
+    @property
+    def effective_candidate_top_k(self) -> int:
+        """Use one candidate ceiling across retrieval, answer, and Agent paths."""
+        if self.retrieval_candidate_top_k is None:
+            return self.rerank_candidate_top_k
+        return min(self.rerank_candidate_top_k, self.retrieval_candidate_top_k)
 
 
 class AskRagRequest(BaseModel):
@@ -111,9 +131,21 @@ class AskRagRequest(BaseModel):
     similarity_top_k: int = Field(default=5, ge=1, le=50)
     retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
 
+    @field_validator("question")
+    @classmethod
+    def validate_question(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Question must not be blank.")
+        return value
+
 
 class AgentChatRequest(AskRagRequest):
     """Stateless Agent chat accepts the same bounded RAG request shape."""
+
+
+class RetrieveRagRequest(AskRagRequest):
+    candidate_top_k: int | None = Field(default=None, ge=1, le=100)
+    max_input_tokens: int | None = Field(default=None, ge=1)
 
 
 class LocalRerankerInstallRequest(BaseModel):
@@ -228,6 +260,59 @@ class RagResponse(BaseModel):
     retrieval: RetrievalDiagnosticResponse | None = None
     reranker: RerankerDiagnosticResponse | None = None
     graph_context: GraphContextResponse | None = None
+
+
+class VectorRecallResponse(BaseModel):
+    route: Literal["direct", "entity", "relation"]
+    record_kind: Literal["chunk", "entity", "relation"]
+    record_id: str
+    rank: int = Field(ge=1)
+    score: float
+    source_chunk_ids: list[str]
+
+
+class RetrievalCandidateResponse(BaseModel):
+    document_id: str
+    chunk_id: str
+    source_path: str
+    start_offset: int = Field(ge=0)
+    end_offset: int = Field(ge=0)
+    excerpt: str = Field(max_length=500)
+    pre_rerank_rank: int = Field(ge=1)
+    post_rerank_rank: int | None = Field(default=None, ge=1)
+    rank_change: int | None = None
+    duplicate_occurrences: int = Field(ge=1)
+    retrieval_paths: list[str]
+    route_scores: dict[str, float]
+    included_in_context: bool
+    exclusion_reason: Literal["rerank_not_selected", "context_budget"] | None = None
+
+
+class ContextBudgetResponse(BaseModel):
+    server_max_input_tokens: int = Field(ge=1)
+    requested_max_input_tokens: int = Field(ge=1)
+    reserved_answer_tokens: int = Field(ge=0)
+    available_prompt_tokens: int = Field(ge=1)
+    used_input_tokens: int = Field(ge=0)
+
+
+class RetrievalConfigurationResponse(BaseModel):
+    embedding_model: str
+    chunking_policy_version: str
+    reranker_model: str | None = None
+
+
+class RagRetrieveResponse(BaseModel):
+    status: Literal["matched", "no_match"]
+    similarity_top_k: int = Field(ge=1)
+    candidate_top_k: int = Field(ge=1)
+    vector_recall: list[VectorRecallResponse]
+    candidates: list[RetrievalCandidateResponse]
+    degraded: bool
+    retrieval: RetrievalDiagnosticResponse
+    reranker: RerankerDiagnosticResponse
+    budget: ContextBudgetResponse
+    configuration: RetrievalConfigurationResponse
 
 
 class DocumentSummaryResponse(BaseModel):
@@ -347,6 +432,68 @@ def _response(answer: RagAnswer) -> RagResponse:
     )
 
 
+def _retrieve_response(
+    result: RagRetrievalResult,
+    *,
+    similarity_top_k: int,
+    candidate_top_k: int,
+    services: AppServices,
+) -> RagRetrieveResponse:
+    return RagRetrieveResponse(
+        status=cast(Literal["matched", "no_match"], result.status),
+        similarity_top_k=similarity_top_k,
+        candidate_top_k=candidate_top_k,
+        vector_recall=[
+            VectorRecallResponse(
+                route=item.route,
+                record_kind=item.record_kind,
+                record_id=item.record_id,
+                rank=item.rank,
+                score=item.score,
+                source_chunk_ids=list(item.source_chunk_ids),
+            )
+            for item in result.vector_recall
+        ],
+        candidates=[
+            RetrievalCandidateResponse(
+                document_id=item.document_id,
+                chunk_id=item.chunk_id,
+                source_path=item.source_path,
+                start_offset=item.start_offset,
+                end_offset=item.end_offset,
+                excerpt=item.excerpt,
+                pre_rerank_rank=item.pre_rerank_rank,
+                post_rerank_rank=item.post_rerank_rank,
+                rank_change=item.rank_change,
+                duplicate_occurrences=item.duplicate_occurrences,
+                retrieval_paths=list(item.retrieval_paths),
+                route_scores=dict(item.route_scores),
+                included_in_context=item.included_in_context,
+                exclusion_reason=item.exclusion_reason,
+            )
+            for item in result.candidates
+        ],
+        degraded=result.degraded,
+        retrieval=RetrievalDiagnosticResponse(
+            requested_mode=result.retrieval.requested_mode,
+            effective_routes=list(result.retrieval.effective_routes),
+            degraded=result.retrieval.degraded,
+            reasons=list(result.retrieval.reasons),
+        ),
+        reranker=RerankerDiagnosticResponse(
+            status=result.reranker.status,
+            degraded=result.reranker.degraded,
+            reason=result.reranker.reason,
+        ),
+        budget=ContextBudgetResponse(**asdict(result.budget)),
+        configuration=RetrievalConfigurationResponse(
+            embedding_model=services.embedding_model,
+            chunking_policy_version=services.chunking_policy_version,
+            reranker_model=services.reranker_model,
+        ),
+    )
+
+
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
     return JSONResponse(
         status_code=status_code, content={"error": {"code": code, "message": message}}
@@ -420,10 +567,27 @@ def get_services(request: Request) -> AppServices:
 
 
 def _validate_rerank_limit(*, similarity_top_k: int, services: AppServices) -> None:
-    if similarity_top_k > services.rerank_candidate_top_k:
+    if similarity_top_k > services.effective_candidate_top_k:
         raise RerankCandidateLimitError(
             "The requested result count exceeds the reranking candidate pool."
         )
+
+
+def _retrieve_limits(
+    *, request_body: RetrieveRagRequest, services: AppServices
+) -> tuple[int, int | None]:
+    ceiling = services.effective_candidate_top_k
+    candidates = request_body.candidate_top_k or ceiling
+    if candidates > ceiling or request_body.similarity_top_k > candidates:
+        raise RerankCandidateLimitError(
+            "The requested result count exceeds the retrieval candidate pool."
+        )
+    max_input_tokens = request_body.max_input_tokens
+    if max_input_tokens is not None and not (
+        services.reserved_answer_tokens < max_input_tokens <= services.max_input_tokens
+    ):
+        raise ContextBudgetLimitError("The requested input-token budget is invalid.")
+    return candidates, max_input_tokens
 
 
 def _local_install_error(error: LocalRerankerInstallError) -> JSONResponse:
@@ -502,6 +666,15 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 answer_rag=dependencies.answer_rag,
                 chat_agent=dependencies.chat_agent,
                 rerank_candidate_top_k=dependencies.indexing.settings.rerank.candidate_top_k,
+                retrieve_rag=dependencies.graph.retrieve_rag,
+                retrieval_candidate_top_k=(
+                    dependencies.indexing.settings.graph.candidate_top_k
+                ),
+                max_input_tokens=SERVER_MAX_INPUT_TOKENS,
+                reserved_answer_tokens=RESERVED_ANSWER_TOKENS,
+                embedding_model=dependencies.indexing.settings.embedding.model,
+                chunking_policy_version=dependencies.indexing.chunker.policy_version,
+                reranker_model=dependencies.indexing.settings.rerank.model,
                 documents=document_library,
                 traces=TraceReader(dependencies.indexing.settings.invocation_log.directory),
                 health=HealthService(
@@ -605,6 +778,21 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return _error(
             "rerank_candidate_limit_exceeded",
             "Requested result count exceeds the reranking limit.",
+            422,
+        )
+
+    @app.exception_handler(ContextBudgetLimitError)
+    async def context_budget_limit_error(
+        request: Request, error: ContextBudgetLimitError
+    ) -> JSONResponse:
+        _logger.warning(
+            "context budget rejected: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
+        return _error(
+            "context_budget_limit_exceeded",
+            "Requested input-token budget exceeds the server limit.",
             422,
         )
 
@@ -864,6 +1052,36 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             return _error("admin_unavailable", "Local reranker management is unavailable.", 503)
         return JSONResponse(status_code=200, content=asdict(await services.local_reranker.cancel()))
 
+    @app.post("/api/rag/retrieve", response_model=RagRetrieveResponse)
+    @app.post("/rag/retrieve", response_model=RagRetrieveResponse)
+    async def retrieve_rag(
+        request: Request,
+        request_body: RetrieveRagRequest,
+        services: Annotated[AppServices, Depends(get_services)],
+    ) -> RagRetrieveResponse:
+        candidate_top_k, max_input_tokens = _retrieve_limits(
+            request_body=request_body,
+            services=services,
+        )
+        if services.retrieve_rag is None:
+            raise RagRetrievalError("The retrieval workflow is unavailable.")
+        result = await services.retrieve_rag.retrieve(
+            question=request_body.question,
+            options=QueryOptions(
+                similarity_top_k=request_body.similarity_top_k,
+                retrieval_mode=request_body.retrieval_mode,
+                candidate_top_k=candidate_top_k,
+                max_input_tokens=max_input_tokens,
+            ),
+            context=InvocationContext(request.state.request_id, "/rag/retrieve"),
+        )
+        return _retrieve_response(
+            result,
+            similarity_top_k=request_body.similarity_top_k,
+            candidate_top_k=candidate_top_k,
+            services=services,
+        )
+
     @app.post("/api/rag/ask", response_model=RagResponse)
     @app.post("/rag/ask", response_model=RagResponse)
     async def ask_rag(
@@ -881,6 +1099,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 options=QueryOptions(
                     similarity_top_k=request_body.similarity_top_k,
                     retrieval_mode=request_body.retrieval_mode,
+                    candidate_top_k=services.effective_candidate_top_k,
                 ),
                 context=InvocationContext(request.state.request_id, "/rag/ask"),
             )
@@ -903,6 +1122,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 options=QueryOptions(
                     similarity_top_k=request_body.similarity_top_k,
                     retrieval_mode=request_body.retrieval_mode,
+                    candidate_top_k=services.effective_candidate_top_k,
                 ),
                 context=InvocationContext(request.state.request_id, "/agent/chat"),
             )

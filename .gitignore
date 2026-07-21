@@ -6,6 +6,7 @@ test
 data/chroma/
 data/*.sqlite3
 data/logs/
+evals/results/
 .pytest_cache/
 tests/tmp_*/
 .ruff_cache/

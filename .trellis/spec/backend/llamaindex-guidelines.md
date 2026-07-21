@@ -57,3 +57,57 @@ of global `Settings` mutation. Default tests must not contact external APIs.
 > is intentionally absent. Foundation tests must pass an injected fake and
 > assert that the cached global setting was not written, rather than accessing
 > the public default-resolving property.
+
+## Scenario: Explicit retrieve before answer synthesis
+
+### 1. Scope / Trigger
+
+Use when adding retrieval observability, evaluation, or a debug query endpoint.
+
+### 2. Signatures
+
+```python
+RetrieveRagWorkflow.retrieve(...) -> RagRetrievalResult
+MixedAnswerWorkflow.answer(...) -> RagAnswer
+```
+
+### 3. Contracts
+
+- Retrieval owns vector recall, fusion/dedup, reranking, and `ContextBudgeter`.
+- Answer synthesis receives the already-budgeted prompt and used contexts; it
+  must not repeat retrieval, reranking, or token counting.
+- Raw vector ranks/scores and source offsets are project DTOs. LlamaIndex or
+  Chroma response objects do not cross into API/evaluation code.
+- Invocation context remains explicit for both answer and debug requests.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| no used context after budget | typed `no_match` retrieval result |
+| invalid input-token budget | typed validation error at API boundary |
+| vector/provider failure | typed retrieval failure; no silent empty result |
+| answer generation failure | typed synthesis failure after retrieval result exists |
+
+### 5. Good / Base / Bad Cases
+
+- Good: one retrieval call produces diagnostics and the answer workflow uses its
+  exact budgeted contexts.
+- Base: debug mode stops before the answer model while preserving reranker and
+  budget diagnostics.
+- Bad: build a second query engine in the router or let the answer workflow
+  perform a second retrieval pass.
+
+### 6. Tests Required
+
+- Fake retriever/reranker/budgeter tests assert one call per stage, rank mapping,
+  budget inclusion, no-match, and source projection.
+- API tests assert debug requests never invoke the generator.
+
+### 7. Wrong vs Correct
+
+Wrong: `ask()` calls retriever, and `/rag/retrieve` independently reimplements
+the same provider/storage calls.
+
+Correct: both handlers depend on one `RetrieveRagWorkflow`; only `ask()` adds
+the injected answer generator.

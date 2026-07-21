@@ -282,6 +282,7 @@ def test_graph_aware_expansion_merges_overlap_and_preserves_provenance() -> None
             context for context in result.contexts if context.chunk.chunk_id == "chunk-shared"
         )
         assert shared.retrieval_paths == ("direct", "entity", "relation")
+        assert shared.duplicate_occurrences == 5
         assert {
             (match.route, match.kind, match.logical_id, match.origin, match.expanded_from)
             for match in shared.graph_matches
@@ -304,6 +305,14 @@ def test_graph_aware_expansion_merges_overlap_and_preserves_provenance() -> None
             ("chunk-shared", "chunk-relation"),
         }
         assert all(call[1] == [2.0] * 1024 for call in chunk_store.subsets)
+        assert [
+            (item.route, item.record_id, item.rank, item.source_chunk_ids)
+            for item in result.vector_recall
+        ] == [
+            ("direct", "chunk-shared", 1, ("chunk-shared",)),
+            ("entity", "ent-a", 1, ("chunk-shared",)),
+            ("relation", "rel-seed", 1, ("chunk-shared",)),
+        ]
 
         chunk_store.subsets.clear()
         relation_only = await retriever.retrieve(

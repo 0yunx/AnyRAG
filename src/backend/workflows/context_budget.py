@@ -26,6 +26,10 @@ class BudgetedPrompt:
     relations: tuple[RetrievedGraphRelation, ...]
     input_tokens: int
     budget: int
+    server_max_input_tokens: int = 0
+    requested_max_input_tokens: int = 0
+    reserved_answer_tokens: int = 0
+    excluded_context_ids: tuple[str, ...] = ()
 
 
 class ContextBudgeter:
@@ -57,12 +61,19 @@ class ContextBudgeter:
         relations: Sequence[RetrievedGraphRelation] = (),
         client_max_input_tokens: int | None = None,
     ) -> BudgetedPrompt:
-        requested = client_max_input_tokens or self._server_max
-        budget = min(self._server_max, requested) - self._reserved
+        requested = self._server_max if client_max_input_tokens is None else min(
+            self._server_max, client_max_input_tokens
+        )
+        budget = requested - self._reserved
         if budget < 1:
             raise ValueError("Client input budget leaves no room for context.")
         if not entities and not relations:
-            return self._build_chunk_only(question=question, contexts=contexts, budget=budget)
+            return self._build_chunk_only(
+                question=question,
+                contexts=contexts,
+                budget=budget,
+                requested=requested,
+            )
         prefix = f"Question:\n{question}\n\nEntities:\n"
         relation_header = "Relations:\n"
         source_header = "Sources:\n"
@@ -177,6 +188,14 @@ class ContextBudgeter:
             tuple(included_relations),
             input_tokens,
             budget,
+            self._server_max,
+            requested,
+            self._reserved,
+            tuple(
+                context.chunk.chunk_id
+                for context in contexts
+                if context not in included_contexts
+            ),
         )
 
     def _build_chunk_only(
@@ -185,6 +204,7 @@ class ContextBudgeter:
         question: str,
         contexts: Sequence[RetrievedContext],
         budget: int,
+        requested: int,
     ) -> BudgetedPrompt:
         """Preserve the pre-graph prompt for direct mode and the server kill switch."""
         prefix = f"Question:\n{question}\n\nSources:\n"
@@ -221,7 +241,22 @@ class ContextBudgeter:
         if input_tokens > budget:
             prompt = self._tokenizer.truncate(prompt, budget)
             input_tokens = self._tokenizer.count(prompt)
-        return BudgetedPrompt(prompt, tuple(included), (), (), input_tokens, budget)
+        return BudgetedPrompt(
+            prompt,
+            tuple(included),
+            (),
+            (),
+            input_tokens,
+            budget,
+            self._server_max,
+            requested,
+            self._reserved,
+            tuple(
+                context.chunk.chunk_id
+                for context in contexts
+                if context not in included
+            ),
+        )
 
     def _fit_json_line(
         self,

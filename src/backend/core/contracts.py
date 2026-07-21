@@ -7,6 +7,8 @@ from typing import Literal, Mapping, Sequence
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
 CHUNKING_POLICY_VERSION = "markdown-clean-bge-v2"
+SERVER_MAX_INPUT_TOKENS = 12_000
+RESERVED_ANSWER_TOKENS = 1_200
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,51 @@ class QueryOptions:
 
     similarity_top_k: int = 5
     retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
+    candidate_top_k: int | None = None
+    max_input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class VectorRecallItem:
+    """Safe per-route vector recall information for diagnostics."""
+
+    route: Literal["direct", "entity", "relation"]
+    record_kind: Literal["chunk", "entity", "relation"]
+    record_id: str
+    rank: int
+    score: float
+    source_chunk_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RetrievalCandidateReport:
+    """A fused chunk with rerank, deduplication, and budget decisions."""
+
+    document_id: str
+    chunk_id: str
+    source_path: str
+    start_offset: int
+    end_offset: int
+    excerpt: str
+    pre_rerank_rank: int
+    post_rerank_rank: int | None
+    rank_change: int | None
+    duplicate_occurrences: int
+    retrieval_paths: tuple[str, ...]
+    route_scores: Mapping[str, float]
+    included_in_context: bool
+    exclusion_reason: Literal["rerank_not_selected", "context_budget"] | None = None
+
+
+@dataclass(frozen=True)
+class ContextBudgetReport:
+    """Token accounting exposed by the retrieval debug contract."""
+
+    server_max_input_tokens: int
+    requested_max_input_tokens: int
+    reserved_answer_tokens: int
+    available_prompt_tokens: int
+    used_input_tokens: int
 
 
 @dataclass(frozen=True)
@@ -173,3 +220,7 @@ class RerankerServiceError(RuntimeError):
 
 class RerankCandidateLimitError(ValueError):
     """Raised when the requested final count exceeds the configured candidate pool."""
+
+
+class ContextBudgetLimitError(ValueError):
+    """Raised when a client requests an invalid input-token budget."""

@@ -10,6 +10,7 @@ import pytest
 from backend.agents.rag_agent import AgentChatWorkflow, RagTool
 from backend.api.app import AppServices, create_app
 from backend.core.contracts import (
+    ContextBudgetReport,
     GraphContextReport,
     GraphEntityContext,
     GraphMatchReport,
@@ -18,8 +19,12 @@ from backend.core.contracts import (
     RagAnswer,
     RagSource,
     RagSynthesisError,
+    RerankerReport,
+    RetrievalCandidateReport,
+    RetrievalReport,
     RerankerNetworkError,
     RerankerServiceError,
+    VectorRecallItem,
 )
 from backend.logging import InvocationContext
 from backend.health import DependencyProbe, HealthProbeError, HealthService
@@ -27,6 +32,7 @@ from backend.persistence.graph_repository import ReindexJobItemSnapshot, Reindex
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.workflows.gc_runtime import GcRunResult
+from backend.workflows.retrieve_rag import RagRetrievalResult
 from backend.rerankers.local_installer import (
     ALLOWED_MODEL_REPOSITORY,
     PINNED_MODEL_REVISION,
@@ -46,6 +52,21 @@ class FakeAnswerWorkflow:
         self.last_options = options
         if isinstance(self.result, Exception):
             raise self.result
+        return self.result
+
+
+@dataclass
+class FakeRetrieveWorkflow:
+    result: RagRetrievalResult
+    last_options: QueryOptions | None = None
+    calls: int = 0
+
+    async def retrieve(
+        self, *, question: str, options: QueryOptions, context: InvocationContext
+    ) -> RagRetrievalResult:
+        assert question and context.trace_id
+        self.calls += 1
+        self.last_options = options
         return self.result
 
 
@@ -148,6 +169,37 @@ def _answer() -> RagAnswer:
     )
 
 
+def _retrieval() -> RagRetrievalResult:
+    return RagRetrievalResult(
+        status="matched",
+        vector_recall=(VectorRecallItem("direct", "chunk", "chunk", 1, 0.8, ("chunk",)),),
+        candidates=(
+            RetrievalCandidateReport(
+                document_id="doc",
+                chunk_id="chunk",
+                source_path="guide.md",
+                start_offset=10,
+                end_offset=20,
+                excerpt="x" * 500,
+                pre_rerank_rank=2,
+                post_rerank_rank=1,
+                rank_change=1,
+                duplicate_occurrences=2,
+                retrieval_paths=("direct", "entity"),
+                route_scores={"direct": 0.8, "entity": 0.9},
+                included_in_context=True,
+            ),
+        ),
+        prompt="private prompt",
+        contexts=(),
+        entities=(),
+        relations=(),
+        retrieval=RetrievalReport("mix", ("direct", "entity")),
+        reranker=RerankerReport("remote"),
+        budget=ContextBudgetReport(12_000, 5_000, 1_200, 3_800, 100),
+    )
+
+
 def _client(
     answer: RagAnswer | Exception, *, documents: DocumentLibrary | None = None
 ) -> TestClient:
@@ -189,6 +241,139 @@ def test_retrieval_mode_is_additive_and_defaults_to_mix() -> None:
     defaulted = client.post("/rag/ask", json={"question": "What is indexed?"})
     assert defaulted.status_code == 200
     assert rag.last_options is not None and rag.last_options.retrieval_mode == "mix"
+
+
+def test_answer_and_agent_share_the_effective_candidate_ceiling() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    retrieval = FakeRetrieveWorkflow(_retrieval())
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                retrieve_rag=retrieval,  # type: ignore[arg-type]
+                retrieval_candidate_top_k=7,
+            )
+        )
+    )
+
+    for path in ("/rag/ask", "/agent/chat"):
+        response = client.post(path, json={"question": "What is indexed?"})
+        assert response.status_code == 200
+        assert rag.last_options is not None
+        assert rag.last_options.candidate_top_k == 7
+
+    response = client.post("/rag/retrieve", json={"question": "What is indexed?"})
+    assert response.status_code == 200
+    assert retrieval.last_options is not None
+    assert retrieval.last_options.candidate_top_k == 7
+
+
+def test_legacy_answer_service_keeps_its_rerank_candidate_ceiling() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    client = TestClient(create_app(AppServices(rag, agent, rerank_candidate_top_k=50)))
+
+    response = client.post(
+        "/rag/ask",
+        json={"question": "What is indexed?", "similarity_top_k": 21},
+    )
+
+    assert response.status_code == 200
+    assert rag.last_options is not None
+    assert rag.last_options.candidate_top_k == 50
+
+
+@pytest.mark.parametrize("path", ("/rag/retrieve", "/rag/ask", "/agent/chat"))
+def test_rag_routes_reject_whitespace_only_questions(path: str) -> None:
+    response = _client(_answer()).post(path, json={"question": "   "})
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "validation_error"
+
+
+def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    retrieval = FakeRetrieveWorkflow(_retrieval())
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                retrieve_rag=retrieval,  # type: ignore[arg-type]
+                retrieval_candidate_top_k=20,
+            )
+        )
+    )
+
+    for path in ("/rag/retrieve", "/api/rag/retrieve"):
+        response = client.post(
+            path,
+            json={
+                "question": "What is indexed?",
+                "similarity_top_k": 2,
+                "candidate_top_k": 3,
+                "max_input_tokens": 5_000,
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "matched"
+        assert payload["vector_recall"][0]["score"] == 0.8
+        assert payload["candidates"][0]["rank_change"] == 1
+        assert payload["candidates"][0]["duplicate_occurrences"] == 2
+        assert len(payload["candidates"][0]["excerpt"]) == 500
+        assert payload["budget"]["requested_max_input_tokens"] == 5_000
+        assert payload["configuration"] == {
+            "embedding_model": "BAAI/bge-m3",
+            "chunking_policy_version": "markdown-clean-bge-v2",
+            "reranker_model": None,
+        }
+        assert "private prompt" not in response.text
+
+    assert retrieval.calls == 2
+    assert retrieval.last_options == QueryOptions(
+        similarity_top_k=2,
+        retrieval_mode="mix",
+        candidate_top_k=3,
+        max_input_tokens=5_000,
+    )
+
+
+def test_retrieve_route_rejects_candidate_and_context_budget_overrides() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    retrieval = FakeRetrieveWorkflow(_retrieval())
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                retrieve_rag=retrieval,  # type: ignore[arg-type]
+                retrieval_candidate_top_k=10,
+            )
+        )
+    )
+
+    candidates = client.post(
+        "/rag/retrieve",
+        json={"question": "q", "similarity_top_k": 2, "candidate_top_k": 1},
+    )
+    budget = client.post(
+        "/rag/retrieve",
+        json={"question": "q", "max_input_tokens": 1_200},
+    )
+
+    assert candidates.status_code == 422
+    assert candidates.json()["error"]["code"] == "rerank_candidate_limit_exceeded"
+    assert budget.status_code == 422
+    assert budget.json()["error"]["code"] == "context_budget_limit_exceeded"
+    assert retrieval.calls == 0
 
 
 def test_graph_diagnostics_are_additive_bounded_and_keep_sources_chunk_only() -> None:
@@ -234,6 +419,7 @@ def test_graph_diagnostics_are_additive_bounded_and_keep_sources_chunk_only() ->
             ),
         ),
     )
+
 
     response = _client(answer).post("/rag/ask", json={"question": "What is indexed?"})
 

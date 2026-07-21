@@ -31,12 +31,17 @@ dev = [
 ]
 
 [project.optional-dependencies]
+evaluation = [
+    "ragas==0.4.3",
+]
 local-reranker = [
     "sentence-transformers>=5.1.0",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+testpaths = ["tests"]
+norecursedirs = ["tmp_*"]
 markers = [
     "live: explicit opt-in smoke tests that may access paid network providers",
 ]

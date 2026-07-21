@@ -12,7 +12,11 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-from backend.core.contracts import MVP_EMBEDDING_MODEL
+from backend.core.contracts import (
+    MVP_EMBEDDING_MODEL,
+    RESERVED_ANSWER_TOKENS,
+    SERVER_MAX_INPUT_TOKENS,
+)
 
 if TYPE_CHECKING:
     from llama_index.core import VectorStoreIndex
@@ -30,14 +34,11 @@ if TYPE_CHECKING:
     from backend.workflows.document_library import GraphIndexer
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
+    from backend.workflows.retrieve_rag import RetrieveRagWorkflow
 
 
 class RagConfigurationError(ValueError):
     """Raised before serving when required runtime configuration is invalid."""
-
-
-SERVER_MAX_INPUT_TOKENS = 12000
-RESERVED_ANSWER_TOKENS = 1200
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ class GraphDependencies:
     chunk_store: "AsyncChromaVectorStore"
     entity_store: "AsyncChromaVectorStore"
     relation_store: "AsyncChromaVectorStore"
+    retrieve_rag: "RetrieveRagWorkflow"
     answer_rag: "MixedAnswerWorkflow"
     extractor: "RetryingCachedGraphExtractor"
     summarize: "OpenAICompatibleDescriptionSummarizer"
@@ -527,6 +529,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.workflows.gc_runtime import GraphGcRunner
     from backend.workflows.graph_indexing import GraphIndexingResult, index_graph_document
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
+    from backend.workflows.retrieve_rag import RetrieveRagWorkflow
     from backend.health.providers import OpenAICompatibleProviderProbe
     from backend.health import HealthProbeError
 
@@ -644,7 +647,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         def truncate(self, text: str, max_tokens: int) -> str:
             return tokenizer_encoding.decode(tokenizer_encoding.encode(text)[:max_tokens])
 
-    answer = MixedAnswerWorkflow(
+    retrieval = RetrieveRagWorkflow(
         retriever=retriever,
         reranker=FallbackReranker(remote=remote, local=local),
         budgeter=ContextBudgeter(
@@ -654,6 +657,9 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             entity_max_tokens=settings.graph.entity_context_max_tokens,
             relation_max_tokens=settings.graph.relation_context_max_tokens,
         ),
+    )
+    answer = MixedAnswerWorkflow(
+        retrieval=retrieval,
         generator=OpenAICompatibleAnswerGenerator(settings.llm),
     )
 
@@ -684,6 +690,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         chunk_store=chunk_store,
         entity_store=entity_store,
         relation_store=relation_store,
+        retrieve_rag=retrieval,
         answer_rag=answer,
         extractor=extraction,
         summarize=summarizer,

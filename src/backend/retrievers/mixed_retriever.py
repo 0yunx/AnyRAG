@@ -41,6 +41,9 @@ class RetrievedContext:
     matched_logical_ids: tuple[str, ...]
     route_scores: dict[RetrievalRoute, float]
     graph_matches: tuple[GraphMatch, ...] = ()
+    pre_rerank_rank: int = 0
+    duplicate_occurrences: int = 1
+    route_ranks: dict[RetrievalRoute, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -80,9 +83,20 @@ class RetrievalDiagnostics:
 
 
 @dataclass(frozen=True)
+class RawVectorRecall:
+    route: RetrievalRoute
+    record_id: str
+    rank: int
+    score: float
+    source_chunk_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class MixedRetrievalResult:
     contexts: tuple[RetrievedContext, ...]
     diagnostics: RetrievalDiagnostics
+    raw_candidates: tuple[RouteCandidate, ...] = ()
+    vector_recall: tuple[RawVectorRecall, ...] = ()
     entities: tuple[RetrievedGraphEntity, ...] = ()
     relations: tuple[RetrievedGraphRelation, ...] = ()
 
@@ -110,6 +124,7 @@ class _GraphBucket:
 @dataclass(frozen=True)
 class _RouteSearchResult:
     candidates: tuple[RouteCandidate, ...]
+    vector_recall: tuple[RawVectorRecall, ...] = ()
     entities: tuple[RetrievedGraphEntity, ...] = ()
     relations: tuple[RetrievedGraphRelation, ...] = ()
     reasons: tuple[str, ...] = ()
@@ -138,10 +153,17 @@ class MixedRetriever:
         self._settings = settings
 
     async def retrieve(
-        self, *, question: str, mode: RetrievalMode = "mix"
+        self,
+        *,
+        question: str,
+        mode: RetrievalMode = "mix",
+        candidate_top_k: int | None = None,
     ) -> MixedRetrievalResult:
         if not question.strip():
             raise ValueError("Retrieval question must not be blank.")
+        effective_candidate_top_k = candidate_top_k or self._settings.candidate_top_k
+        if not 1 <= effective_candidate_top_k <= self._settings.candidate_top_k:
+            raise ValueError("candidate_top_k exceeds the configured retrieval limit.")
         keywords = KeywordGroups()
         reasons: list[str] = []
         requested_routes: list[RetrievalRoute] = []
@@ -198,9 +220,9 @@ class MixedRetriever:
                 kind=kind,
                 query_embedding=vectors[route_text_indexes[route]],
                 workspace_id=self._repository.workspace_id,
-                top_k=self._settings.candidate_top_k,
+                top_k=effective_candidate_top_k,
                 initial_candidates=(
-                    self._settings.candidate_top_k * self._settings.oversample_factor
+                    effective_candidate_top_k * self._settings.oversample_factor
                 ),
                 candidate_cap=self._settings.candidate_cap,
             )
@@ -215,15 +237,31 @@ class MixedRetriever:
             if route == "direct":
                 return _RouteSearchResult(
                     tuple(
-                        RouteCandidate(result.record_id, route, result.score)
-                        for result in filtered
-                    )
+                        RouteCandidate(
+                            result.record_id,
+                            route,
+                            result.score,
+                            rank=index,
+                        )
+                        for index, result in enumerate(filtered, start=1)
+                    ),
+                    vector_recall=tuple(
+                        RawVectorRecall(
+                            route,
+                            result.record_id,
+                            index,
+                            result.score,
+                            (result.record_id,),
+                        )
+                        for index, result in enumerate(filtered, start=1)
+                    ),
                 )
             if self._settings.graph_aware_enabled:
                 return await self._graph_route(
                     route=route,
                     vector_results=filtered,
                     question_embedding=vectors[route_text_indexes["direct"]],
+                    candidate_top_k=effective_candidate_top_k,
                 )
             source_ids = await self._repository.source_chunk_ids(
                 kind=route,
@@ -231,10 +269,26 @@ class MixedRetriever:
             )
             return _RouteSearchResult(
                 tuple(
-                    RouteCandidate(chunk_id, route, result.score, result.record_id)
-                    for result in filtered
+                    RouteCandidate(
+                        chunk_id,
+                        route,
+                        result.score,
+                        result.record_id,
+                        rank=index,
+                    )
+                    for index, result in enumerate(filtered, start=1)
                     for chunk_id in source_ids.get(result.record_id, ())
-                )
+                ),
+                vector_recall=tuple(
+                    RawVectorRecall(
+                        route,
+                        result.record_id,
+                        index,
+                        result.score,
+                        tuple(source_ids.get(result.record_id, ())),
+                    )
+                    for index, result in enumerate(filtered, start=1)
+                ),
             )
 
         searched = await asyncio.gather(
@@ -244,6 +298,7 @@ class MixedRetriever:
         effective_routes: list[RetrievalRoute] = []
         route_entities: list[RetrievedGraphEntity] = []
         route_relations: list[RetrievedGraphRelation] = []
+        raw_vector_recall: list[RawVectorRecall] = []
         for route, result in zip(requested_routes, searched, strict=True):
             if isinstance(result, BaseException):
                 if mode != "mix" or route == "direct":
@@ -253,20 +308,19 @@ class MixedRetriever:
                 reasons.append(f"{route}:{type(result).__name__}")
                 continue
             route_candidates[route] = result.candidates
+            raw_vector_recall.extend(result.vector_recall)
             route_entities.extend(result.entities)
             route_relations.extend(result.relations)
             reasons.extend(result.reasons)
             effective_routes.append(route)
-        fused = round_robin_fuse(
-            route_candidates, limit=self._settings.candidate_top_k
-        )
+        fused = round_robin_fuse(route_candidates, limit=effective_candidate_top_k)
         chunks = await self._repository.get_active_chunks(
             [candidate.chunk_id for candidate in fused]
         )
         chunks_by_id = {chunk.chunk_id: chunk for chunk in chunks}
         contexts = tuple(
-            self._context(candidate, chunks_by_id[candidate.chunk_id])
-            for candidate in fused
+            self._context(candidate, chunks_by_id[candidate.chunk_id], rank=index)
+            for index, candidate in enumerate(fused, start=1)
             if candidate.chunk_id in chunks_by_id
         )
         missing_chunks = len(fused) - len(contexts)
@@ -285,6 +339,12 @@ class MixedRetriever:
                 degraded=bool(reasons),
                 reasons=tuple(reasons),
             ),
+            raw_candidates=tuple(
+                candidate
+                for route in ("direct", "entity", "relation")
+                for candidate in route_candidates.get(route, ())
+            ),
+            vector_recall=tuple(raw_vector_recall),
             entities=self._merge_entities(route_entities),
             relations=self._merge_relations(route_relations),
         )
@@ -295,6 +355,7 @@ class MixedRetriever:
         route: Literal["entity", "relation"],
         vector_results: Sequence[VectorSearchResult],
         question_embedding: Sequence[float],
+        candidate_top_k: int,
     ) -> _RouteSearchResult:
         if not vector_results:
             return _RouteSearchResult(())
@@ -333,7 +394,7 @@ class MixedRetriever:
 
         entities: list[RetrievedGraphEntity] = []
         relations: list[RetrievedGraphRelation] = []
-        cap = self._settings.candidate_top_k
+        cap = candidate_top_k
         if route == "entity":
             expanded_relation_ids: set[str] = set()
             for entity in neighborhood.seed_entities:
@@ -427,9 +488,9 @@ class MixedRetriever:
                     kind="chunk",
                     query_embedding=question_embedding,
                     workspace_id=self._repository.workspace_id,
-                    top_k=self._settings.candidate_top_k,
+                    top_k=candidate_top_k,
                     initial_candidates=(
-                        self._settings.candidate_top_k * self._settings.oversample_factor
+                        candidate_top_k * self._settings.oversample_factor
                     ),
                     candidate_cap=self._settings.candidate_cap,
                     record_ids=ordered_chunk_ids,
@@ -439,11 +500,11 @@ class MixedRetriever:
             except Exception as error:
                 reasons.append(f"{route}:chunk_selection:{type(error).__name__}")
                 selected_ids = self._weighted_chunk_ids(
-                    buckets, occurrences, limit=self._settings.candidate_top_k
+                    buckets, occurrences, limit=candidate_top_k
                 )
         else:
             selected_ids = self._weighted_chunk_ids(
-                buckets, occurrences, limit=self._settings.candidate_top_k
+                buckets, occurrences, limit=candidate_top_k
             )
 
         candidates = tuple(
@@ -452,11 +513,22 @@ class MixedRetriever:
                 chunk_id=chunk_id,
                 buckets=buckets,
                 selection_score=selection_scores.get(chunk_id),
+                rank=index,
             )
-            for chunk_id in selected_ids
+            for index, chunk_id in enumerate(selected_ids, start=1)
         )
         return _RouteSearchResult(
             candidates=candidates,
+            vector_recall=tuple(
+                RawVectorRecall(
+                    route,
+                    result.record_id,
+                    index,
+                    result.score,
+                    tuple(evidence.get((route, result.record_id), ())),
+                )
+                for index, result in enumerate(vector_results, start=1)
+            ),
             entities=self._merge_entities(entities),
             relations=self._merge_relations(relations),
             reasons=tuple(reasons),
@@ -511,6 +583,7 @@ class MixedRetriever:
         chunk_id: str,
         buckets: Sequence[_GraphBucket],
         selection_score: float | None,
+        rank: int,
     ) -> RouteCandidate:
         matches: list[GraphMatch] = []
         for bucket in buckets:
@@ -530,6 +603,8 @@ class MixedRetriever:
             logical_id=matches[0].logical_id if matches else None,
             graph_matches=tuple(matches),
             selection_score=selection_score,
+            rank=rank,
+            occurrence_count=sum(chunk_id in bucket.chunk_ids for bucket in buckets),
         )
 
     @staticmethod
@@ -633,11 +708,19 @@ class MixedRetriever:
         return tuple(merged.values())
 
     @staticmethod
-    def _context(candidate: FusedCandidate, chunk: AuthoritativeChunk) -> RetrievedContext:
+    def _context(
+        candidate: FusedCandidate,
+        chunk: AuthoritativeChunk,
+        *,
+        rank: int,
+    ) -> RetrievedContext:
         return RetrievedContext(
             chunk=chunk,
             retrieval_paths=tuple(candidate.retrieval_paths),
             matched_logical_ids=tuple(candidate.matched_logical_ids),
             route_scores=dict(candidate.route_scores),
             graph_matches=tuple(candidate.graph_matches),
+            pre_rerank_rank=rank,
+            duplicate_occurrences=max(1, candidate.occurrence_count),
+            route_ranks=dict(candidate.route_ranks),
         )

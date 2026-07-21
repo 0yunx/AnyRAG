@@ -171,3 +171,61 @@ Wrong: raise an ordinary exception in a fake and assert only that
 Correct: use migrated SQL, a shared derived-vector fake, a `BaseException` for
 process loss, close/reopen the repository, run recovery, and assert the exact
 query-visible state. Keep live verification behind the documented double gate.
+
+## Scenario: Versioned retrieval evaluation baseline
+
+### 1. Scope / Trigger
+
+Use whenever chunking, embedding, reranking, retrieval limits, or citation
+projection changes.
+
+### 2. Signatures
+
+```powershell
+$env:PYTHONPATH="src"
+uv run python -m backend.evaluation run --fixture --dataset evals/datasets/rag-v1.jsonl
+uv run --extra evaluation python -m backend.evaluation run --base-url http://127.0.0.1:8000 --dataset evals/datasets/rag-v1.jsonl
+```
+
+### 3. Contracts
+
+- Gold labels use repository-relative source spans, not exact chunk IDs; a hit
+  uses half-open interval overlap.
+- Deterministic output always includes Recall@1/3/5, MRR, no-result rate and
+  accuracy, citation correctness, numerator/denominator, dataset hash, and
+  metric schema version.
+- Ragas is optional and explicit-only. Pin `ragas==0.4.3` behind the evaluation
+  extra; isolate its current VertexAI import regression in the adapter and never
+  let it replace deterministic metrics.
+- Baseline comparison reports improved/regressed/unchanged (no-result rate is
+  labeled increased/decreased) and does not fail version-one CI.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| duplicate/blank case or malformed source span | non-zero evaluation error |
+| dataset or metric schema mismatch | reject baseline comparison |
+| missing Ragas without `--ragas` | deterministic run still succeeds |
+| Ragas/provider failure with `--ragas` | explicit evaluation failure; no fabricated score |
+| default pytest | no paid provider/network calls; live tests remain skipped |
+
+### 5. Good / Base / Bad Cases
+
+- Good: a fixed dataset and result hash show a metric delta after a retrieval change.
+- Base: offline fixtures validate harness formulas without claiming provider quality.
+- Bad: rewrite gold chunk IDs after every chunker change, mix Ragas scores into
+  Recall/MRR, or commit secrets/full documents in result artifacts.
+
+### 6. Tests Required
+
+- Validate fixed JSONL ordering, source offsets, interval overlap, metric formulas,
+  empty denominators, baseline comparison, and Ragas import compatibility.
+- Run full `ruff`, mypy, offline pytest, and fixture evaluation before commit.
+
+### 7. Wrong vs Correct
+
+Wrong: compare answers by subjective reading or store only a single aggregate score.
+
+Correct: save per-case source spans and aggregate counts, then compare the same
+dataset/metric schema across runs.
