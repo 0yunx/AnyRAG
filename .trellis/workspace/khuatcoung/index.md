@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 17
+- **Total Sessions**: 18
 - **Last Active**: 2026-07-21
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~572 | Active |
+| `journal-1.md` | ~605 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 18 | 2026-07-21 | RAG retrieval quality baseline | `5571ce5` | `master` |
 | 17 | 2026-07-21 | Harden Markdown chunking and cleaning | `3bce403` | `master` |
 | 16 | 2026-07-20 | Backend FastAPI executable entry | `81a7b7d` | `master` |
 | 15 | 2026-07-20 | Graph-aware retrieval expansion | `3d2095b`, `061bd94` | `master` |

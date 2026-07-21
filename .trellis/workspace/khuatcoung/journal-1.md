@@ -570,3 +570,36 @@ Implemented deterministic BGE-M3 token chunking, offset-mapped Markdown cleaning
 ### Next Steps
 
 - None - task complete
+
+
+## Session 18: RAG retrieval quality baseline
+
+**Date**: 2026-07-21
+**Task**: RAG retrieval quality baseline
+**Branch**: `master`
+
+### Summary
+
+Added independent retrieval diagnostics, shared answer context budgeting, deterministic evaluation metrics, optional Ragas integration, fixed evaluation fixtures, and regression coverage.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `5571ce5` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
