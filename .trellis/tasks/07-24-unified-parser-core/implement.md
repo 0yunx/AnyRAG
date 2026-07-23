@@ -1,0 +1,178 @@
+# 统一解析核心与 Markdown 兼容迁移实施清单
+
+## Preconditions
+
+- 用户已审核并批准 `prd.md` 与 `design.md`。
+- 只有在用户明确批准启动后才运行 `task.py start`。
+- Phase 2 开始前加载 `trellis-before-dev`，重新读取 backend、database、LlamaIndex、Markdown ingestion、embedding storage、graph retrieval、error handling 和 quality specs。
+- 采用 inline 模式，不配置或派发 implement/check 子代理。
+
+## Ordered Implementation
+
+### 1. Characterization Baseline
+
+- [ ] 建立非敏感 Markdown 黄金语料，覆盖标题、围栏代码、HTML、表格、列表、清洗、空内容、Unicode、offset 和 token overlap。
+- [ ] 在改生产类型前固定旧链路的完整 Chunk 与 TextNode 投影。
+- [ ] 增加失败测试，描述 Registry、`0..N` 文档、单次 prepare 和双文档原子发布的目标行为。
+
+Primary tests:
+
+- `tests/backend/parsers/`
+- `tests/backend/chunkers/test_document_chunker.py`
+- `tests/backend/workflows/test_source_ingestion.py`
+- existing Markdown cleaner/chunker/node tests
+
+### 2. Domain Models and Parser Registry
+
+- [ ] Add framework-neutral source, provenance, table, parsed-document, Chunk and prepared-snapshot values under `src/backend/core/`.
+- [ ] Add Parser Protocol and deterministic Registry under `src/backend/parsers/`.
+- [ ] Add typed validation/Registry/Parser errors and safe error codes.
+- [ ] Unit-test invariants, selector normalization, conflicts, no-match, ordering, zero output and duplicate identities.
+
+Rollback point: no workflow consumes new contracts yet; deleting only the newly added modules/tests returns to baseline.
+
+### 3. Source Loader and Markdown Parser
+
+- [ ] Split safe source reading from Markdown decoding: the loader returns exact bounded bytes and stable source identity.
+- [ ] Implement `MarkdownParser` using the existing scanner and cleaner semantics.
+- [ ] Produce typed TextBlocks and conservative table structure with explicit text-only fallback.
+- [ ] Preserve current unsafe-name, missing-file, invalid UTF-8 and size error mappings.
+- [ ] Run golden block/provenance comparisons before changing the chunker boundary.
+
+Likely files:
+
+- `src/backend/loaders/markdown_source.py`
+- new `src/backend/loaders/source_file.py`
+- `src/backend/parsers/markdown_blocks.py`
+- new `src/backend/parsers/markdown_parser.py`
+- `src/backend/preprocess/markdown_cleaner.py`
+
+### 4. Shared Chunker and Node Adapter
+
+- [ ] Refactor the existing Markdown chunker to consume `ParsedDocument/TextBlock` and emit shared `Chunk` without semantic changes.
+- [ ] Keep temporary compatibility helpers only for staged test migration.
+- [ ] Generalize `markdown_chunk_to_text_node` to the shared Chunk plus publication context.
+- [ ] Deterministically serialize heading paths/source spans and reject unsafe metadata.
+- [ ] Prove exact Chunk text/order/ID/token/heading/offset parity across the golden corpus.
+
+Likely files:
+
+- `src/backend/chunkers/markdown_chunker.py`
+- new `src/backend/chunkers/document_chunker.py`
+- `src/backend/core/contracts.py`
+- `src/backend/workflows/llamaindex_nodes.py`
+
+Rollback point: old workflow entry points remain wired until parity passes.
+
+### 5. Single Prepare Workflow
+
+- [ ] Add `IngestionService.prepare(SourceFile) -> PreparedSourceSnapshot`.
+- [ ] Validate complete Parser output before Publisher mutation.
+- [ ] Route document detail through the shared prepare result.
+- [ ] Change direct and graph Publisher ports to accept the prepared snapshot or its prepared documents.
+- [ ] Use spies to prove no Publisher reloads, reparses or rechunks.
+
+Likely files:
+
+- new `src/backend/workflows/source_ingestion.py`
+- `src/backend/workflows/document_library.py`
+- `src/backend/workflows/document_indexing.py`
+- `src/backend/workflows/graph_indexing.py`
+- `src/backend/composition.py`
+
+### 6. Source-Level Persistence
+
+- [ ] Add an Alembic revision after `20260721_markdown_chunk_metadata` for sources, source generations/leases and source-generation ownership of logical documents/chunks.
+- [ ] Keep the migration additive; do not drop legacy structures.
+- [ ] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation.
+- [ ] Change internal reindex ownership from document to source while preserving current Markdown API projections.
+- [ ] Test upgrade from the previous head and SQL round trips for Parser/provenance/table state.
+
+High-risk files:
+
+- `src/backend/persistence/models.py`
+- `src/backend/persistence/repository.py`
+- `src/backend/persistence/graph_repository.py`
+- `migrations/versions/20260724_unified_parser_sources.py`
+- `src/backend/workflows/reindex_runtime.py`
+
+Rollback point: previous tables and collections remain intact; failed new generations never become active.
+
+### 7. Atomic Direct and Graph Publication
+
+- [ ] Move source lease/generation coordination above individual logical documents.
+- [ ] Stage every logical document and Chunk before vector publication.
+- [ ] Remove direct-index delete-before-insert behavior.
+- [ ] Tag direct TextNodes and graph VectorRecords with safe source-generation identity, flush and read back every required record.
+- [ ] Publish all source pointers and version/cursor state in one fenced SQL transaction.
+- [ ] Queue replaced vectors for rollback-protected GC only after commit.
+- [ ] Extend restart-based crash tests to a two-document source and both Publisher paths.
+
+High-risk files:
+
+- `src/backend/workflows/document_indexing.py`
+- `src/backend/workflows/graph_indexing.py`
+- `src/backend/persistence/graph_repository.py`
+- `src/backend/vector_store/chroma_store.py`
+- `src/backend/vector_store/async_chroma.py`
+- `tests/backend/recovery/test_generation_crash_matrix.py`
+
+### 8. Active Visibility and Retrieval
+
+- [ ] Validate direct and graph candidates against the active source generation/pointers.
+- [ ] Oversample deterministically when stale physical records consume a candidate window.
+- [ ] Preserve current retrieval DTOs, source paths, scores and Markdown API behavior.
+- [ ] Test uncommitted and stale vectors, removed logical documents, workspace isolation and direct collection failure.
+
+Likely files:
+
+- `src/backend/retrievers/mixed_retriever.py`
+- `src/backend/retrievers/graph_retrieval.py`
+- new `src/backend/retrievers/active_vector_retriever.py`
+- `src/backend/workflows/rag_answer.py`
+- `src/backend/persistence/graph_repository.py`
+
+### 9. Reindex Migration and Cutover
+
+- [ ] Add independent ingestion/node/vector schema identities without changing Markdown rule versions.
+- [ ] Queue/reuse `migration:unified-parser-v1` for every Markdown source.
+- [ ] Resume stale claims and partial jobs using existing worker fencing.
+- [ ] Add cutover validation for item completion, source/document/chunk counts and golden parity.
+- [ ] Preserve old tables/collections and document the operational maintenance/cutover/rollback sequence.
+- [ ] Keep existing admin reindex request/response and frontend schema unchanged.
+
+### 10. Remove Production Markdown-Specific Boundaries
+
+- [ ] Replace remaining production imports of `MarkdownDocument` and `MarkdownChunk` in document detail, direct indexing, graph indexing, persistence and composition.
+- [ ] Remove compatibility helpers only after all migrated tests use shared contracts.
+- [ ] Confirm the next local text-PDF Parser can register and reach both Publishers using only shared interfaces; use a fake Parser contract test, not a production PDF implementation.
+- [ ] Update `.trellis/spec/backend/` contracts after implementation through `trellis-update-spec`.
+
+## Validation Commands
+
+Run targeted tests after each step, then the complete offline gate:
+
+```powershell
+uv run ruff check src tests
+uv run mypy
+uv run pytest
+uv run alembic heads
+$env:PYTHONPATH="src"
+uv run python -m backend.evaluation run --fixture --dataset evals/datasets/rag-v1.jsonl
+npm --prefix src/frontend run format:check
+npm --prefix src/frontend run lint
+npm --prefix src/frontend run typecheck
+npm --prefix src/frontend run test -- --run
+npm --prefix src/frontend run build
+```
+
+Migration tests must create a temporary SQLite database, upgrade it from `20260721_markdown_chunk_metadata`, and never point Alembic at the developer database. Do not run live provider tests unless the user separately authorizes the documented double opt-in.
+
+## Review Gates
+
+- [ ] Domain contracts and Registry tests pass before workflow migration.
+- [ ] Markdown golden parity passes before old production types are removed.
+- [ ] Source-level crash matrix passes before the new read path can be enabled.
+- [ ] Migration resume and rollback evidence passes before maintenance cutover is documented as ready.
+- [ ] `trellis-check` completes after implementation and again after any cross-layer correction.
+- [ ] No batch file/directory deletion command is used; legacy cleanup remains out of scope.

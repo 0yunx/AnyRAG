@@ -1,0 +1,28 @@
+{
+  "id": "unified-document-parsing",
+  "name": "unified-document-parsing",
+  "title": "统一文档解析框架与格式扩展路线",
+  "description": "",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "khuatcoung",
+  "assignee": "khuatcoung",
+  "createdAt": "2026-07-24",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "07-24-unified-parser-core"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}
