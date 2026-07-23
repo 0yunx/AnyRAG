@@ -1,11 +1,144 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { FileText, RefreshCw, Trash2, Upload } from "lucide-react"
-import { ChangeEvent, useState } from "react"
+import { FileText, RefreshCw, Trash2, Upload, X } from "lucide-react"
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../../api/client"
+import type { DocumentDetail, DocumentSummary } from "../../api/schemas"
+
+type DocumentFilter = "all" | "indexed" | "unindexed" | "failed"
+
+const filterLabels: Record<DocumentFilter, string> = {
+  all: "全部",
+  indexed: "已索引",
+  unindexed: "未索引",
+  failed: "失败",
+}
+
+function documentCategory(
+  document: DocumentSummary,
+): Exclude<DocumentFilter, "all"> {
+  if (document.error_code || document.status === "failed") return "failed"
+  if (document.status === "indexed") return "indexed"
+  return "unindexed"
+}
+
+function documentStatusLabel(document: DocumentSummary) {
+  const category = documentCategory(document)
+  if (category === "failed") return "失败"
+  if (category === "indexed") return "已索引"
+  if (document.status === "indexing") return "索引中"
+  return "未索引"
+}
+
+type DocumentDetailDialogProps = {
+  detail: DocumentDetail | undefined
+  error: Error | null
+  isLoading: boolean
+  onClose: () => void
+  onRetry: () => void
+}
+
+function DocumentDetailDialog({
+  detail,
+  error,
+  isLoading,
+  onClose,
+  onRetry,
+}: DocumentDetailDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const previouslyFocused = document.activeElement
+    dialog.showModal()
+    closeButtonRef.current?.focus()
+    return () => {
+      if (dialog.open) dialog.close()
+      if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus()
+    }
+  }, [])
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label="文档详情"
+      className="document-dialog"
+      onCancel={(event) => {
+        event.preventDefault()
+        onClose()
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <header className="document-dialog-header">
+        <div>
+          <span>文档详情</span>
+          <strong>{detail?.summary.file_name ?? "正在读取文档"}</strong>
+        </div>
+        <button
+          ref={closeButtonRef}
+          aria-label="关闭文档详情"
+          className="document-dialog-close"
+          type="button"
+          onClick={onClose}
+        >
+          <X aria-hidden="true" />
+        </button>
+      </header>
+
+      <div className="document-dialog-body">
+        {isLoading ? (
+          <div className="document-state" role="status">
+            <RefreshCw aria-hidden="true" className="spin" />
+            <strong>正在加载文档详情</strong>
+          </div>
+        ) : error ? (
+          <div className="document-state" role="alert">
+            <strong>{error.message}</strong>
+            <button className="secondary" type="button" onClick={onRetry}>
+              重试
+            </button>
+          </div>
+        ) : detail ? (
+          <>
+            <div className="document-detail-meta">
+              <span>{detail.summary.chunk_count} 个切片</span>
+              <code>
+                {detail.summary.content_hash?.slice(0, 12) ?? "not indexed"}
+              </code>
+            </div>
+            {detail.chunks.length ? (
+              <div className="document-chunk-list">
+                {detail.chunks.map((chunk) => (
+                  <article key={chunk.chunk_id}>
+                    <div>
+                      <strong>Chunk {chunk.chunk_index + 1}</strong>
+                      <code>{chunk.chunk_id.slice(-14)}</code>
+                    </div>
+                    <pre>{chunk.text}</pre>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <div className="document-state">
+                <FileText aria-hidden="true" />
+                <strong>当前文档还没有切片</strong>
+                <span>完成索引后可在这里检查真实切片。</span>
+              </div>
+            )}
+          </>
+        ) : null}
+      </div>
+    </dialog>
+  )
+}
 
 export function DocumentPage() {
   const client = useQueryClient()
   const [selected, setSelected] = useState<string | null>(null)
+  const [filter, setFilter] = useState<DocumentFilter>("all")
   const documents = useQuery({
     queryKey: ["documents"],
     queryFn: api.documents,
@@ -27,6 +160,33 @@ export function DocumentPage() {
     },
   })
 
+  const allDocuments = useMemo(
+    () => documents.data?.data ?? [],
+    [documents.data],
+  )
+  const counts = useMemo(
+    () =>
+      allDocuments.reduce<Record<DocumentFilter, number>>(
+        (current, document) => {
+          current.all += 1
+          current[documentCategory(document)] += 1
+          return current
+        },
+        { all: 0, indexed: 0, unindexed: 0, failed: 0 },
+      ),
+    [allDocuments],
+  )
+  const visibleDocuments = useMemo(
+    () =>
+      filter === "all"
+        ? allDocuments
+        : allDocuments.filter(
+            (document) => documentCategory(document) === filter,
+          ),
+    [allDocuments, filter],
+  )
+  const mutationError = upload.error || index.error || remove.error
+
   function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (file) upload.mutate(file)
@@ -34,146 +194,199 @@ export function DocumentPage() {
   }
 
   return (
-    <section className="page">
-      <header className="page-header">
-        <div>
-          <p className="eyebrow">Source library</p>
-          <h1>文档管理</h1>
-          <p>管理固定目录中的 UTF-8 Markdown 文档及其索引状态。</p>
+    <section aria-label="文档管理" className="document-workspace">
+      <header className="document-toolbar">
+        <div className="document-toolbar-title">
+          <FileText aria-hidden="true" />
+          <div>
+            <h1>文档管理</h1>
+            <span>Markdown 文档与索引状态</span>
+          </div>
         </div>
-        <label className="primary file-button">
-          <Upload />
-          上传 Markdown
-          <input
-            id="markdown-upload"
-            name="document"
-            type="file"
-            accept=".md,text/markdown"
-            onChange={chooseFile}
-          />
-        </label>
+        <div className="document-toolbar-actions">
+          <button
+            aria-label="刷新文档"
+            className="secondary compact-action"
+            disabled={documents.isFetching}
+            type="button"
+            onClick={() => void documents.refetch()}
+          >
+            <RefreshCw
+              aria-hidden="true"
+              className={documents.isFetching ? "spin" : undefined}
+            />
+            <span>刷新</span>
+          </button>
+          <label className="primary compact-action file-button">
+            <Upload aria-hidden="true" />
+            上传 Markdown
+            <input
+              id="markdown-upload"
+              name="document"
+              type="file"
+              accept=".md,text/markdown"
+              onChange={chooseFile}
+            />
+          </label>
+        </div>
       </header>
-      {upload.error || index.error || remove.error ? (
-        <div className="notice error" role="alert">
-          {(upload.error || index.error || remove.error)?.message}
+
+      {mutationError ? (
+        <div className="document-inline-notice" role="alert">
+          {mutationError.message}
         </div>
       ) : null}
-      <div className="split-view">
-        <div className="table-panel">
-          <table>
-            <thead>
-              <tr>
-                <th>文档</th>
-                <th>状态</th>
-                <th>切片</th>
-                <th>更新时间</th>
-                <th>
-                  <span className="sr-only">操作</span>
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {documents.data?.data.map((document) => {
-                const isDeleting =
-                  remove.isPending && remove.variables === document.document_id
-                return (
-                  <tr
-                    key={document.document_id}
-                    className={
-                      selected === document.document_id ? "selected-row" : ""
-                    }
-                  >
-                    <td>
-                      <button
-                        className="text-button document-name"
-                        onClick={() => setSelected(document.document_id)}
-                      >
-                        <FileText />
-                        {document.file_name}
-                      </button>
-                    </td>
-                    <td>
-                      <span className={`status ${document.status}`}>
-                        {document.status}
-                      </span>
-                    </td>
-                    <td>{document.chunk_count}</td>
-                    <td>
-                      {document.updated_at
-                        ? new Date(document.updated_at).toLocaleString()
-                        : "尚未索引"}
-                    </td>
-                    <td className="row-actions">
-                      <button
-                        type="button"
-                        title="索引文档"
-                        onClick={() => index.mutate(document.document_id)}
-                      >
-                        <RefreshCw aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`删除 ${document.file_name}`}
-                        aria-busy={isDeleting}
-                        className="danger-action"
-                        disabled={isDeleting}
-                        onClick={() =>
-                          window.confirm(
-                            `删除 ${document.file_name}？此操作会同时清理索引。`,
-                          ) && remove.mutate(document.document_id)
-                        }
-                      >
-                        <Trash2 aria-hidden="true" />
-                        <span>{isDeleting ? "删除中" : "删除"}</span>
-                      </button>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-          {!documents.isLoading && !documents.data?.data.length ? (
-            <div className="empty-state compact">
-              <FileText />
+
+      <div className="document-card">
+        <div className="document-card-header">
+          <div
+            aria-label="文档状态筛选"
+            className="document-filters"
+            role="group"
+          >
+            {(Object.keys(filterLabels) as DocumentFilter[]).map((value) => (
+              <button
+                key={value}
+                aria-label={`${filterLabels[value]} ${counts[value]}`}
+                aria-pressed={filter === value}
+                type="button"
+                onClick={() => setFilter(value)}
+              >
+                {filterLabels[value]}
+                <span>{counts[value]}</span>
+              </button>
+            ))}
+          </div>
+          <span className="document-list-summary">
+            显示 {visibleDocuments.length} / {allDocuments.length}
+          </span>
+        </div>
+
+        <div className="document-table-scroll">
+          {documents.isLoading ? (
+            <div className="document-state" role="status">
+              <RefreshCw aria-hidden="true" className="spin" />
+              <strong>正在加载文档</strong>
+            </div>
+          ) : documents.error ? (
+            <div className="document-state" role="alert">
+              <strong>{documents.error.message}</strong>
+              <button
+                className="secondary"
+                type="button"
+                onClick={() => void documents.refetch()}
+              >
+                重试
+              </button>
+            </div>
+          ) : !allDocuments.length ? (
+            <div className="document-state">
+              <FileText aria-hidden="true" />
               <strong>还没有 Markdown 文档</strong>
               <span>上传一个文件开始建立索引。</span>
             </div>
-          ) : null}
-        </div>
-        <aside className="detail-panel">
-          {detail.data ? (
-            <>
-              <div className="detail-heading">
-                <div>
-                  <span>文档检查器</span>
-                  <strong>{detail.data.data.summary.file_name}</strong>
-                </div>
-                <code>
-                  {detail.data.data.summary.content_hash?.slice(0, 12) ??
-                    "not indexed"}
-                </code>
-              </div>
-              <div className="chunk-list">
-                {detail.data.data.chunks.map((chunk) => (
-                  <article key={chunk.chunk_id}>
-                    <div>
-                      <strong>Chunk {chunk.chunk_index + 1}</strong>
-                      <code>{chunk.chunk_id.slice(-14)}</code>
-                    </div>
-                    <pre>{chunk.text}</pre>
-                  </article>
-                ))}
-              </div>
-            </>
-          ) : (
-            <div className="empty-state compact">
-              <FileText />
-              <strong>选择一份文档</strong>
-              <span>查看按当前策略生成的真实切片。</span>
+          ) : !visibleDocuments.length ? (
+            <div className="document-state">
+              <FileText aria-hidden="true" />
+              <strong>当前筛选没有文档</strong>
+              <span>切换其他状态查看文档。</span>
             </div>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>文档</th>
+                  <th>状态</th>
+                  <th>切片</th>
+                  <th>更新时间</th>
+                  <th style={{ position: "sticky", right: 0 }}>
+                    <span className="sr-only">操作</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleDocuments.map((document) => {
+                  const isDeleting =
+                    remove.isPending &&
+                    remove.variables === document.document_id
+                  const isIndexing =
+                    index.isPending && index.variables === document.document_id
+                  const category = documentCategory(document)
+
+                  return (
+                    <tr key={document.document_id}>
+                      <td>
+                        <button
+                          aria-label={`查看 ${document.file_name} 详情`}
+                          className="text-button document-name"
+                          type="button"
+                          onClick={() => setSelected(document.document_id)}
+                        >
+                          <FileText aria-hidden="true" />
+                          <span>{document.file_name}</span>
+                        </button>
+                      </td>
+                      <td>
+                        <span className={`status ${category}`}>
+                          {documentStatusLabel(document)}
+                        </span>
+                      </td>
+                      <td>{document.chunk_count}</td>
+                      <td>
+                        {document.updated_at
+                          ? new Date(document.updated_at).toLocaleString()
+                          : "尚未索引"}
+                      </td>
+                      <td
+                        className="row-actions"
+                        style={{ position: "sticky", right: 0 }}
+                      >
+                        <button
+                          aria-label={`索引 ${document.file_name}`}
+                          aria-busy={isIndexing}
+                          disabled={isIndexing || isDeleting}
+                          type="button"
+                          onClick={() => index.mutate(document.document_id)}
+                        >
+                          <RefreshCw
+                            aria-hidden="true"
+                            className={isIndexing ? "spin" : undefined}
+                          />
+                        </button>
+                        <button
+                          aria-label={`删除 ${document.file_name}`}
+                          aria-busy={isDeleting}
+                          className="danger-action"
+                          disabled={isDeleting}
+                          type="button"
+                          onClick={() =>
+                            window.confirm(
+                              `删除 ${document.file_name}？此操作会同时清理索引。`,
+                            ) && remove.mutate(document.document_id)
+                          }
+                        >
+                          <Trash2 aria-hidden="true" />
+                          <span>{isDeleting ? "删除中" : "删除"}</span>
+                        </button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
           )}
-        </aside>
+        </div>
       </div>
+
+      {selected ? (
+        <DocumentDetailDialog
+          detail={detail.data?.data}
+          error={detail.error}
+          isLoading={detail.isLoading}
+          onClose={() => setSelected(null)}
+          onRetry={() => void detail.refetch()}
+        />
+      ) : null}
     </section>
   )
 }

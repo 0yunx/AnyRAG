@@ -1,10 +1,15 @@
-import { render, screen } from "@testing-library/react"
+import { cleanup, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { axe } from "jest-axe"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { App } from "../../app/App"
 
 describe("operations page", () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
   it("loads sanitized dependency health after explicit authorization", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -37,9 +42,10 @@ describe("operations page", () => {
     )
     vi.stubGlobal("fetch", fetchMock)
     const user = userEvent.setup()
+    window.history.replaceState({}, "", "/admin/operations")
     const { container } = render(<App />)
 
-    await user.click(screen.getByRole("link", { name: "运行维护" }))
+    expect(screen.getByRole("region", { name: "运行维护" })).toBeVisible()
     await user.type(screen.getByLabelText("管理员令牌"), "secret")
     await user.click(screen.getByRole("button", { name: /验证/ }))
 

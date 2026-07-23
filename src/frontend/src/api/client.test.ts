@@ -2,6 +2,35 @@ import { describe, expect, it, vi } from "vitest"
 import { api } from "./client"
 
 describe("api client", () => {
+  it("validates the OpenAPI document used by the docs preflight", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            openapi: "3.1.0",
+            info: { title: "AnyRAG", version: "0.1.0" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    const result = await api.openApi()
+
+    expect(result.data.openapi).toBe("3.1.0")
+    expect(fetch).toHaveBeenCalledWith("/openapi.json", undefined)
+  })
+
+  it("preflights the FastAPI documentation route without downloading it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(null, { status: 200 })),
+    )
+
+    const result = await api.docsAvailable()
+
+    expect(result.data).toBe(true)
+    expect(fetch).toHaveBeenCalledWith("/docs", { method: "HEAD" })
+  })
+
   it("returns validated RAG data and request id", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
         new Response(
@@ -50,6 +79,67 @@ describe("api client", () => {
       code: "rag_unavailable",
       status: 503,
     })
+  })
+
+  it("sends and validates retrieval analysis requests", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            status: "matched",
+            similarity_top_k: 3,
+            candidate_top_k: 10,
+            vector_recall: [],
+            candidates: [],
+            degraded: false,
+            retrieval: {
+              requested_mode: "mix",
+              effective_routes: ["direct", "entity", "relation"],
+              degraded: false,
+              reasons: [],
+            },
+            reranker: {
+              status: "remote",
+              degraded: false,
+              reason: null,
+            },
+            budget: {
+              server_max_input_tokens: 8192,
+              requested_max_input_tokens: 4096,
+              reserved_answer_tokens: 1024,
+              available_prompt_tokens: 3072,
+              used_input_tokens: 640,
+            },
+            configuration: {
+              embedding_model: "bge-m3",
+              chunking_policy_version: "markdown-v2",
+              reranker_model: "bge-reranker-v2-m3",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    const result = await api.retrieve(
+      "How does indexing work?",
+      3,
+      "mix",
+      10,
+      4096,
+    )
+
+    expect(result.data.budget.used_input_tokens).toBe(640)
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/rag/retrieve",
+      expect.objectContaining({
+        body: JSON.stringify({
+          question: "How does indexing work?",
+          similarity_top_k: 3,
+          retrieval_mode: "mix",
+          candidate_top_k: 10,
+          max_input_tokens: 4096,
+        }),
+      }),
+    )
   })
 
   it("decodes document chunk provenance metadata", async () => {

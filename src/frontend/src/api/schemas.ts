@@ -40,6 +40,65 @@ export const ragResponseSchema = z.object({
   reranker: rerankerDiagnosticSchema.nullish(),
 })
 
+export const vectorRecallSchema = z.object({
+  route: z.enum(["direct", "entity", "relation"]),
+  record_kind: z.enum(["chunk", "entity", "relation"]),
+  record_id: z.string(),
+  rank: z.number().int().positive(),
+  score: z.number(),
+  source_chunk_ids: z.array(z.string()),
+})
+
+export const retrievalCandidateSchema = z.object({
+  document_id: z.string(),
+  chunk_id: z.string(),
+  source_path: z.string(),
+  start_offset: z.number().int().nonnegative(),
+  end_offset: z.number().int().nonnegative(),
+  excerpt: z.string(),
+  pre_rerank_rank: z.number().int().positive(),
+  post_rerank_rank: z.number().int().positive().nullable(),
+  rank_change: z.number().int().nullable(),
+  duplicate_occurrences: z.number().int().positive(),
+  retrieval_paths: z.array(z.string()),
+  route_scores: z.record(z.string(), z.number()),
+  included_in_context: z.boolean(),
+  exclusion_reason: z
+    .enum(["rerank_not_selected", "context_budget"])
+    .nullable(),
+})
+
+export const ragRetrieveResponseSchema = z.object({
+  status: z.enum(["matched", "no_match"]),
+  similarity_top_k: z.number().int().positive(),
+  candidate_top_k: z.number().int().positive(),
+  vector_recall: z.array(vectorRecallSchema),
+  candidates: z.array(retrievalCandidateSchema),
+  degraded: z.boolean(),
+  retrieval: retrievalDiagnosticSchema,
+  reranker: rerankerDiagnosticSchema,
+  budget: z.object({
+    server_max_input_tokens: z.number().int().positive(),
+    requested_max_input_tokens: z.number().int().positive(),
+    reserved_answer_tokens: z.number().int().nonnegative(),
+    available_prompt_tokens: z.number().int().positive(),
+    used_input_tokens: z.number().int().nonnegative(),
+  }),
+  configuration: z.object({
+    embedding_model: z.string(),
+    chunking_policy_version: z.string(),
+    reranker_model: z.string().nullable(),
+  }),
+})
+
+export const openApiDocumentSchema = z.object({
+  openapi: z.string(),
+  info: z.object({
+    title: z.string(),
+    version: z.string(),
+  }),
+})
+
 export const documentSummarySchema = z.object({
   document_id: z.string(),
   file_name: z.string(),
@@ -146,6 +205,7 @@ export const reindexJobSchema = z.object({
 })
 
 export type RagResponse = z.infer<typeof ragResponseSchema>
+export type RagRetrieveResponse = z.infer<typeof ragRetrieveResponseSchema>
 export type RetrievalMode = z.infer<typeof retrievalModeSchema>
 export type DocumentSummary = z.infer<typeof documentSummarySchema>
 export type DocumentDetail = z.infer<typeof documentDetailSchema>

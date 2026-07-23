@@ -2,6 +2,8 @@ import { z } from "zod"
 import {
   documentDetailSchema,
   documentSummarySchema,
+  openApiDocumentSchema,
+  ragRetrieveResponseSchema,
   ragResponseSchema,
   traceDetailSchema,
   traceSummarySchema,
@@ -45,6 +47,23 @@ async function request<T>(
   return { data, requestId: response.headers.get("X-Request-ID") }
 }
 
+async function requestAvailability(path: string, signal?: AbortSignal) {
+  const init: RequestInit = { method: "HEAD" }
+  if (signal) init.signal = signal
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    const parsed = errorSchema.safeParse(
+      await response.json().catch(() => null),
+    )
+    throw new ApiError(
+      parsed.success ? parsed.data.error.message : "请求未能完成。",
+      parsed.success ? parsed.data.error.code : "unknown_error",
+      response.status,
+    )
+  }
+  return { data: true, requestId: response.headers.get("X-Request-ID") }
+}
+
 async function requestHealth(adminToken: string) {
   const response = await fetch("/health/detail", {
     headers: { "X-Admin-Token": adminToken },
@@ -66,6 +85,13 @@ async function requestHealth(adminToken: string) {
 }
 
 export const api = {
+  openApi: (signal?: AbortSignal) =>
+    request(
+      "/openapi.json",
+      openApiDocumentSchema,
+      signal ? { signal } : undefined,
+    ),
+  docsAvailable: (signal?: AbortSignal) => requestAvailability("/docs", signal),
   ask(
     mode: "rag" | "agent",
     question: string,
@@ -85,6 +111,25 @@ export const api = {
         }),
       },
     )
+  },
+  retrieve(
+    question: string,
+    similarityTopK: number,
+    retrievalMode: RetrievalMode,
+    candidateTopK: number,
+    maxInputTokens: number,
+  ) {
+    return request("/api/rag/retrieve", ragRetrieveResponseSchema, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question,
+        similarity_top_k: similarityTopK,
+        retrieval_mode: retrievalMode,
+        candidate_top_k: candidateTopK,
+        max_input_tokens: maxInputTokens,
+      }),
+    })
   },
   documents: () => request("/api/documents", z.array(documentSummarySchema)),
   document: (id: string) =>

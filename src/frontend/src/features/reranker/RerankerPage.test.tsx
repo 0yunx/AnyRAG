@@ -49,6 +49,7 @@ describe("local reranker consent", () => {
     const user = userEvent.setup()
     renderPage()
 
+    expect(screen.getByRole("region", { name: "本地排序器" })).toBeVisible()
     const token = screen.getByLabelText("管理员令牌")
     await user.type(token, "secret")
     await user.click(screen.getByRole("button", { name: "验证" }))
