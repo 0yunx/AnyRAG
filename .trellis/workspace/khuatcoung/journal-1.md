@@ -603,3 +603,36 @@ Added independent retrieval diagnostics, shared answer context budgeting, determ
 ### Next Steps
 
 - None - task complete
+
+
+## Session 19: LightRAG frontend migration
+
+**Date**: 2026-07-24
+**Task**: LightRAG frontend migration
+**Branch**: `master`
+
+### Summary
+
+Migrated the AnyRAG frontend to a compact LightRAG-style user/admin workspace, added decoded retrieval and API-doc flows with regression coverage, and removed the obsolete query workbench.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `341e107` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
