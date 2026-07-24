@@ -636,3 +636,63 @@ Migrated the AnyRAG frontend to a compact LightRAG-style user/admin workspace, a
 ### Next Steps
 
 - None - task complete
+
+## Session 20: unified-parser-core — characterization baseline + domain contracts
+
+**Date**: 2026-07-25
+**Task**: `07-24-unified-parser-core` (child of `07-24-unified-document-parsing`)
+**Branch**: `master`
+**Status**: `in_progress` — Phase 2 (Execute), implement.md steps 1 + 2 done, step 3 next.
+
+### Summary
+
+Finished the deferred characterization-baseline work (RED contract tests + offline perf baseline) and landed the framework-neutral domain contracts + ParserRegistry. Two commits this session.
+
+### Main Changes
+
+**Step 1.3 — RED contract tests** (commit `60782f0`)
+- `tests/backend/parsers/test_registry.py`: 7 tests pinning Parser/ParserRegistry contract (resolution, no-match typed error, no-fallthrough, duplicate-selector, selector normalization, invalid/empty declarations). `xfail(strict=True)` + lazy imports → all flipped to XPASS=FAILED at step 2 and markers were removed.
+- `tests/backend/workflows/test_source_ingestion.py`: 5 tests pinning `IngestionService.prepare` / `PreparedSourceSnapshot` (load→resolve→parse→chunk once, immutable snapshot, two-doc order, zero-docs valid, duplicate logical-key rejected). Use real domain types lazily; stay xfail until step 5.
+
+**Step 1.4 — offline perf baseline** (commit `60782f0`)
+- `src/backend/evaluation/perf.py` + new `perf` subcommand in `__main__.py`: times scan→clean→chunk over the 15-fixture golden corpus with the deterministic `OffsetTokenizer` (no BGE/network). `compare_perf` enforces design.md thresholds (ingest 20% / retrieval 10%, environment-relative; retrieval skipped offline).
+- `.trellis/tasks/07-24-unified-parser-core/perf-baseline.json`: pre-migration baseline captured.
+- `tests/backend/evaluation/test_perf.py`: 4 tests.
+- Removed the 3 prd/design/implement `.bak` files (one explicit path at a time, per no-batch-delete rule).
+
+**Step 2 — domain contracts + Registry** (commit `step2`)
+- `src/backend/core/documents.py`: `SourceFile`, `SourceSpan`, `TableData`, `TextBlock`, `ParsedDocument`, `Chunk`, `PreparedDocument`, `PreparedSourceSnapshot` + `PreparedSnapshotError`. Frozen, framework-neutral, no LlamaIndex. Construction validates every design.md invariant (span safety, structured-table width, block index contiguity, unique IDs, chunk non-blank text/positive tokens, owner match, unique doc IDs/logical keys, source ownership; zero-docs valid).
+- `src/backend/parsers/contracts.py`: `Parser` Protocol (4 selector fields + `parse`).
+- `src/backend/parsers/registry.py`: `ParserRegistry` (media/ext normalization, selector dedup, conflict + invalid-declaration detection, resolve yields exactly one or raises `RegistryError`, no fallthrough).
+- `tests/backend/core/test_documents.py`: 12 invariant tests.
+- Registry RED xfail markers removed — 7 pass. New modules additive, not wired into workflows (rollback point confirmed).
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `60782f0` | test(parser): add RED contract tests and offline perf baseline |
+| 2118052 | feat(parser): add domain contracts and ParserRegistry |
+
+### Testing
+
+- ruff ✓ / mypy ✓ (72 files) / alembic head unchanged (`20260721_markdown_chunk_metadata`)
+- pytest 216 passed · 3 skipped · 5 xfailed (the 5 source_ingestion RED tests, expected until step 5)
+- perf baseline captured via `uv run python -m backend.evaluation perf --save-baseline ...`
+
+### Key Decisions (carried into design.md / implement.md)
+
+- RED tests use `xfail(strict=True)` + lazy imports: gate stays green now, a passing impl flips to XPASS=FAILED to force marker removal (TDD-RED discipline).
+- Perf baseline is offline-prep only (scan→clean→chunk, excludes embedding/vector); retrieval P95 stays null offline, skipped in comparison.
+- Domain types go in NEW `core/documents.py` (additive, does not conflict with existing `contracts.py` `MarkdownChunk`).
+
+### Next Steps (step 3 — Source Loader + Markdown Parser)
+
+1. Split safe source reading out of `loaders/markdown_source.py` → new `loaders/source_file.py` producing `SourceFile` (exact bounded bytes + stable source identity).
+2. New `parsers/markdown_parser.py` reusing `scan_markdown_lines` + `clean_markdown`; emit typed `TextBlock`s + strict GFM table judgment (else `text_only`, no text loss).
+3. `ParsedDocument.title` = first H1 text else None; front matter not specially parsed.
+4. Preserve existing unsafe-name / missing-file / invalid-UTF-8 / size error mappings.
+5. Run golden block/provenance comparison before changing the chunker boundary (step 4).
+
+Resume with `$trellis-continue` — routes to step 2.1 (in_progress); implement.md shows steps 1+2 checked, step 3 next.
+
