@@ -34,12 +34,12 @@ Rollback point: no workflow consumes new contracts yet; deleting only the newly 
 
 ### 3. Source Loader and Markdown Parser
 
-- [ ] Split safe source reading from Markdown decoding: the loader returns exact bounded bytes and stable source identity.
-- [ ] Implement `MarkdownParser` using the existing scanner and cleaner semantics.
-- [ ] Produce typed TextBlocks and conservative table structure with explicit text-only fallback; 可靠解析采用严格 GFM 判定（首行+分隔行+单元格数一致+无转义管道符），不满足降级 text_only 且文本不丢失。
-- [ ] `ParsedDocument.title` 取文档顺序首个 H1 文本，无 H1 则 None；front matter 不特殊解析。
-- [ ] Preserve current unsafe-name, missing-file, invalid UTF-8 and size error mappings.
-- [ ] Run golden block/provenance comparisons before changing the chunker boundary.
+- [x] Split safe source reading from Markdown decoding: the loader returns exact bounded bytes and stable source identity.
+- [x] Implement `MarkdownParser` using the existing scanner and cleaner semantics.
+- [x] Produce typed TextBlocks and conservative table structure with explicit text-only fallback; 可靠解析采用严格 GFM 判定（首行+分隔行+单元格数一致+无转义管道符），不满足降级 text_only 且文本不丢失。
+- [x] `ParsedDocument.title` 取文档顺序首个 H1 文本，无 H1 则 None；front matter 不特殊解析。
+- [x] Preserve current unsafe-name, missing-file, invalid UTF-8 and size error mappings.
+- [x] Run golden block/provenance comparisons before changing the chunker boundary.
 
 Likely files:
 

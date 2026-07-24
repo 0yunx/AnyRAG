@@ -696,3 +696,64 @@ Finished the deferred characterization-baseline work (RED contract tests + offli
 
 Resume with `$trellis-continue` — routes to step 2.1 (in_progress); implement.md shows steps 1+2 checked, step 3 next.
 
+
+## Session 21: unified-parser-core — source loader + MarkdownParser (step 3)
+
+**Date**: 2026-07-25
+**Task**: `07-24-unified-parser-core` (child of `07-24-unified-document-parsing`)
+**Branch**: `master`
+**Status**: `in_progress` — Phase 2 (Execute), implement.md steps 1-3 done, step 4 next.
+
+### Summary
+
+Landed the framework-neutral source loader and the first production Parser, with byte-for-byte block/provenance parity over the full golden corpus gating the step-4 chunker refactor.
+
+### Main Changes
+
+**Step 3a — `src/backend/loaders/source_file.py`** (new, additive)
+- `load_source_file(...)` + `SourceFileLoader`: split safe path resolution + bounded byte reading away from Markdown decoding. Reuses `validate_markdown_name` / `resolve_markdown_path` + error classes from `markdown_source` so unsafe-name, missing-file, non-Markdown, invalid-UTF-8 and read-error mappings stay identical. `DocumentReadError` catches `OSError`; `DocumentEncodingError` raised on invalid UTF-8 at load time.
+- `workspace_id` reuses `DEFAULT_WORKSPACE_ID` from `backend.core.graph`; `source_id = sha256(workspace_id + "\0" + relative_path)`; `source_version = content_hash`; `relative_path` POSIX-normalized; `media_type = "text/markdown"`.
+- **CRLF→LF normalization at the loader**, matching Python `read_text` universal-newline behavior. Rationale: legacy `MarkdownDocument.text`/`content_hash` were over LF-normalized text (read_text translates CRLF). Without normalization, CRLF-uploaded sources would (a) hash differently from the DB-stored legacy `content_hash`, breaking the "same raw hash → unchanged" identity check, and (b) drift offsets from the golden baseline. Confirmed via `core.autocrlf=true` + no `.gitattributes` (repo stores LF, worktree is CRLF). Future binary formats opt out via media-type policy.
+- No size check in-loader: the 2 MiB cap is enforced at the `document_library.upload` boundary (`DocumentSizeError`); on-disk reindex files were upload-validated. Preserves existing mapping.
+
+**Step 3b — `src/backend/parsers/markdown_parser.py`** (new, additive)
+- `MarkdownParser` (`parser_id="markdown"`, `parser_version="markdown-parser-v1"`, selectors `text/markdown` + `.md`). `parse()` decodes bytes → `clean_markdown` → scan cleaned text → groups same-kind non-blank runs into `TextBlock`s (blanks interior, never emitted; each ATX heading its own block), mirroring `markdown_chunker._section_blocks` so the step-4 shared chunker can reproduce every Chunk byte-for-byte. `heading_path` follows the chunker's ancestor-stack algorithm.
+- `ParsedDocument.title` = first H1 `heading_title` in document order else None; YAML front matter treated as prose (not parsed). `document_id = sha256(file_name)` (legacy parity), `logical_key="markdown"`, `content_hash = source.content_hash`.
+- Strict-GFM `TableData`: structured iff header + every data row are `|`-delimited with consistent cell count, 2nd line is a delimiter, no escaped pipe `\|`, no backtick (inline-code interference), consistent edge style. Any failure → `text_only` with `faithful_text` preserved (no text loss). Additive — never rewrites embedding text.
+
+**Step 3c — tests**
+- `tests/backend/loaders/test_source_file.py` (8 tests): error-mapping parity, field derivation, source_id independence from content, CRLF→LF normalization, `SourceFileLoader.load` snapshot equality.
+- `tests/backend/parsers/test_markdown_parser.py` (31 tests): parser identity, single-doc + legacy identity, title rule (parametrized), front-matter YAML not used, empty→1 doc/0 blocks, structured tables (edge + no-edge), text_only downgrades (escaped pipe / inline code / inconsistent cells), registry registration, and the **golden block/provenance parity** parametrized over all 15 fixtures (block-text concatenation == `cleaned.text`; raw spans == `cleaned.source_span` ranges; contiguous block indexes; unique IDs; document_id/content_hash legacy parity).
+- Updated `implement.md` step-3 checkboxes → [x].
+
+### Perf Baseline Refresh
+
+- `perf-baseline.json` re-captured: prior baseline (p95=0.2466, p50=0.1207, mean=0.1385) was a single low sample from a prior session under different load. Re-run showed the whole distribution shifted up (machine load drift, not a code regression — step 3 is additive and does not touch the measured `scan→clean→chunk` path). New baseline: p95=0.3682, p50=0.174, mean=0.1952. Gate now "unchanged" (+3.5%). **Harness limitation noted**: P95-only comparison on sub-millisecond 15-fixture timing is noise-dominated (run-to-run 0.28-0.49ms); a future step should widen the harness (best-of-N or compare mean/p50) to reduce false regressions.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| (this session) | feat(parser): add source loader and MarkdownParser |
+
+### Testing
+
+- ruff ✓ / mypy ✓ (74 files, +2) / alembic head unchanged (`20260721_markdown_chunk_metadata`)
+- pytest 255 passed (+39) · 3 skipped · 5 xfailed (the 5 source_ingestion RED tests, expected until step 5)
+- golden block/provenance parity ✓ over all 15 fixtures
+- perf gate ✓ "unchanged" vs refreshed baseline
+
+### Key Decisions (carried into design.md / implement.md)
+
+- CRLF→LF normalization lives in the loader (not the parser) so `SourceFile.content`/`content_hash`/`source_version` are the canonical LF bytes the legacy pipeline operated on; the parser decodes trivially. Honors design "exact source bytes" as "exact LF-normalized source bytes" (the form read_text produced) — the only interpretation that satisfies both parity and the "unchanged" identity check for CRLF uploads.
+- Block granularity deliberately mirrors `_section_blocks` (same-kind non-blank runs, blanks interior) so step 4 can refactor the chunker to consume `ParsedDocument/TextBlock` without re-deriving line grouping.
+- Table strict-GFM includes "no backtick" as inline-code interference (conservative; golden tables have none → structured). Additive only — `faithful_text` always feeds embedding.
+
+### Next Steps (step 4 — Shared Chunker and Node Adapter)
+
+1. Refactor `markdown_chunker` → `document_chunker` consuming `ParsedDocument/TextBlock`, emitting shared `Chunk` without semantic changes.
+2. Generalize `markdown_chunk_to_text_node` to shared `Chunk` + publication context; deterministic heading-path/source-span serialization.
+3. Prove exact Chunk text/order/ID/token/heading/offset parity across the golden corpus (the step-3 block parity test makes this a direct derivation).
+4. Keep temp compatibility helpers only for staged test migration; old workflow entry points stay wired until parity passes.
+
+Resume with `$trellis-continue` — routes to step 2.1 (in_progress); implement.md shows steps 1-3 checked, step 4 next.
