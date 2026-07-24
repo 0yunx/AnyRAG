@@ -25,10 +25,10 @@ Primary tests:
 
 ### 2. Domain Models and Parser Registry
 
-- [ ] Add framework-neutral source, provenance, table, parsed-document, Chunk and prepared-snapshot values under `src/backend/core/`.
-- [ ] Add Parser Protocol and deterministic Registry under `src/backend/parsers/`.
-- [ ] Add typed validation/Registry/Parser errors and safe error codes.
-- [ ] Unit-test invariants, selector normalization, conflicts, no-match, ordering, zero output and duplicate identities.
+- [x] Add framework-neutral source, provenance, table, parsed-document, Chunk and prepared-snapshot values under `src/backend/core/`.
+- [x] Add Parser Protocol and deterministic Registry under `src/backend/parsers/`.
+- [x] Add typed validation/Registry/Parser errors and safe error codes.
+- [x] Unit-test invariants, selector normalization, conflicts, no-match, ordering, zero output and duplicate identities.
 
 Rollback point: no workflow consumes new contracts yet; deleting only the newly added modules/tests returns to baseline.
 
@@ -181,5 +181,6 @@ Migration tests must create a temporary SQLite database, upgrade it from `202607
 - [ ] Migration resume and rollback evidence passes before maintenance cutover is documented as ready.
 - [ ] `trellis-check` completes after implementation and again after any cross-layer correction.
 - [ ] No batch file/directory deletion command is used; legacy cleanup remains out of scope.
+
 
 

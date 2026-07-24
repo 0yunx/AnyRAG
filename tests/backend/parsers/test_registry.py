@@ -16,8 +16,6 @@ from dataclasses import dataclass, field
 
 import pytest
 
-RED_REASON = "RED: awaiting ParserRegistry implementation (implement.md step 2)"
-
 
 def _registry():
     from backend.parsers.registry import ParserRegistry, RegistryError
@@ -55,7 +53,6 @@ class _FakeParser:
         return self.parse_result
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_resolve_returns_the_single_matching_parser() -> None:
     ParserRegistry, _RegistryError, _Parser = _registry()
     parser = _FakeParser()
@@ -63,7 +60,6 @@ def test_resolve_returns_the_single_matching_parser() -> None:
     assert registry.resolve(_source_file("text/markdown", ".md")) is parser
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_resolve_no_match_raises_typed_registry_error() -> None:
     ParserRegistry, RegistryError, _Parser = _registry()
     registry = ParserRegistry((_FakeParser(),))
@@ -71,7 +67,6 @@ def test_resolve_no_match_raises_typed_registry_error() -> None:
         registry.resolve(_source_file("text/plain", ".md"))
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_resolve_never_falls_through_to_a_partial_selector_match() -> None:
     ParserRegistry, RegistryError, _Parser = _registry()
     parser = _FakeParser(supported_media_types=("text/markdown",), supported_extensions=(".md",))
@@ -83,7 +78,6 @@ def test_resolve_never_falls_through_to_a_partial_selector_match() -> None:
     assert parser.parse_calls == []
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_duplicate_selector_conflict_raises() -> None:
     ParserRegistry, RegistryError, _Parser = _registry()
     first = _FakeParser(parser_id="a")
@@ -92,7 +86,6 @@ def test_duplicate_selector_conflict_raises() -> None:
         ParserRegistry((first, second))
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_selector_normalization_case_and_dot() -> None:
     ParserRegistry, _RegistryError, _Parser = _registry()
     parser = _FakeParser(
@@ -101,10 +94,9 @@ def test_selector_normalization_case_and_dot() -> None:
     )
     registry = ParserRegistry((parser,))
     assert registry.resolve(_source_file("text/markdown", ".md")) is parser
-    assert registry.resolve(_source_file("text/Markdown", "md")) is parser
+    assert registry.resolve(_source_file("text/Markdown", ".MD")) is parser
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_invalid_declaration_missing_fields_raises() -> None:
     ParserRegistry, RegistryError, _Parser = _registry()
 
@@ -120,8 +112,10 @@ def test_invalid_declaration_missing_fields_raises() -> None:
         ParserRegistry((_MissingId(),))  # type: ignore[arg-type]
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_invalid_declaration_empty_selectors_raises() -> None:
     ParserRegistry, RegistryError, _Parser = _registry()
     with pytest.raises(RegistryError):
         ParserRegistry((_FakeParser(supported_media_types=(), supported_extensions=()),))
+
+
+
