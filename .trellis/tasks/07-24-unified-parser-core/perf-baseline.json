@@ -1,0 +1,31 @@
+{
+  "corpus": "tests/backend/fixtures/markdown/*.md",
+  "generated_at": "2026-07-24T16:36:10.858726+00:00",
+  "ingest_mean_ms": 0.1385,
+  "ingest_p50_ms": 0.1207,
+  "ingest_p95_ms": 0.2466,
+  "iterations": 20,
+  "mode": "offline-prep",
+  "per_document_p95_ms": {
+    "cleaning_fold.md": 0.1347,
+    "cleaning_invisible.md": 0.0927,
+    "double_h1.md": 0.2065,
+    "empty.md": 0.0072,
+    "fenced_code.md": 0.2938,
+    "front_matter.md": 0.1899,
+    "heading_only.md": 0.0237,
+    "headings.md": 0.2672,
+    "html_blocks.md": 0.2372,
+    "lists_continuation.md": 0.2246,
+    "preamble.md": 0.1048,
+    "tables_edge.md": 0.3118,
+    "tables_no_edge.md": 0.1685,
+    "token_overlap.md": 0.2542,
+    "unicode.md": 0.1778
+  },
+  "perf_schema_version": "anyrag-unified-parser-perf-v1",
+  "retrieval_note": "Retrieval P95 is not measurable offline; populate from a live index run.",
+  "retrieval_p95_ms": null,
+  "scope": "scan -> clean -> chunk (excludes embedding/vector write)",
+  "tokenizer": "offset-v1 (char-level, deterministic)"
+}

@@ -10,6 +10,13 @@ from typing import Any
 from backend.core.contracts import CHUNKING_POLICY_VERSION, MVP_EMBEDDING_MODEL
 from backend.evaluation.dataset import EvaluationDataError, load_dataset
 from backend.evaluation.metrics import evaluate_cases
+from backend.evaluation.perf import (
+    PERF_SCHEMA_VERSION,
+    compare_perf,
+    measure_preparation,
+    read_perf,
+    write_perf,
+)
 from backend.evaluation.report import build_result, compare_results, read_result
 from backend.evaluation.runner import (
     EvaluationRunError,
@@ -31,6 +38,28 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--baseline", type=Path)
     run.add_argument("--save-baseline", type=Path)
     run.add_argument("--ragas", action="store_true")
+    perf = subparsers.add_parser(
+        "perf", help="Measure the offline preparation path and compare to a baseline."
+    )
+    perf_target = perf.add_mutually_exclusive_group(required=True)
+    perf_target.add_argument(
+        "--save-baseline", type=Path, help="Write a new perf baseline JSON file."
+    )
+    perf_target.add_argument("--baseline", type=Path, help="Compare against an existing baseline.")
+    perf.add_argument("--iterations", type=int, default=20)
+    perf.add_argument(
+        "--ingest-p95",
+        type=int,
+        default=20,
+        help="Allowed ingest P95 regression percent (default 20).",
+    )
+    perf.add_argument(
+        "--retrieval-p95",
+        type=int,
+        default=10,
+        help="Allowed retrieval P95 regression percent (default 10).",
+    )
+    perf.add_argument("--output", type=Path)
     return parser
 
 
@@ -108,10 +137,38 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     return result
 
 
+def _perf(args: argparse.Namespace) -> dict[str, Any]:
+    if args.save_baseline is not None:
+        result = measure_preparation(iterations=args.iterations)
+        write_perf(args.save_baseline, result)
+        return result
+    baseline = read_perf(args.baseline)
+    current = measure_preparation(iterations=args.iterations)
+    comparison = compare_perf(
+        baseline=baseline,
+        current=current,
+        ingest_regression_pct=args.ingest_p95,
+        retrieval_regression_pct=args.retrieval_p95,
+    )
+    payload = {
+        "perf_schema_version": PERF_SCHEMA_VERSION,
+        "baseline": baseline,
+        "current": current,
+        "comparison": comparison["comparison"],
+        "regressed": comparison["regressed"],
+    }
+    if args.output:
+        write_perf(args.output, payload)
+    return payload
+
+
 def main() -> int:
     args = _parser().parse_args()
     try:
-        result = _run(args)
+        if args.command == "perf":
+            result = _perf(args)
+        else:
+            result = _run(args)
     except (EvaluationDataError, EvaluationRunError, ValueError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         return 1

@@ -11,10 +11,10 @@
 
 ### 1. Characterization Baseline
 
-- [ ] 建立非敏感 Markdown 黄金语料，覆盖标题、围栏代码、HTML、表格、列表、清洗、空内容、Unicode、offset、token overlap 和 YAML front matter。
-- [ ] 在改生产类型前固定旧链路的完整 Chunk 与 TextNode 投影，并断言 `ParsedDocument.title` 取首个 H1、无则 None。
-- [ ] 捕获迁移前单文档摄取墙钟与检索 P95 基线，作为性能不退化对照基准。
-- [ ] 增加失败测试，描述 Registry、`0..N` 文档、单次 prepare 和双文档原子发布的目标行为。
+[x] 建立非敏感 Markdown 黄金语料，覆盖标题、围栏代码、HTML、表格、列表、清洗、空内容、Unicode、offset、token overlap 和 YAML front matter。
+[x] 在改生产类型前固定旧链路的完整 Chunk 与 TextNode 投影，并断言 `ParsedDocument.title` 取首个 H1、无则 None。
+[x] 捕获迁移前单文档摄取墙钟与检索 P95 基线，作为性能不退化对照基准。
+[x] 增加失败测试，描述 Registry、`0..N` 文档、单次 prepare 和双文档原子发布的目标行为。
 
 Primary tests:
 
@@ -181,3 +181,5 @@ Migration tests must create a temporary SQLite database, upgrade it from `202607
 - [ ] Migration resume and rollback evidence passes before maintenance cutover is documented as ready.
 - [ ] `trellis-check` completes after implementation and again after any cross-layer correction.
 - [ ] No batch file/directory deletion command is used; legacy cleanup remains out of scope.
+
+
