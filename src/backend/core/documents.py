@@ -112,7 +112,18 @@ class TextBlock:
 
 @dataclass(frozen=True)
 class ParsedDocument:
-    """One logical document produced by a Parser from one source."""
+    """One logical document produced by a Parser from one source.
+
+    ``source_boundaries`` is the per-character raw offset map for the cleaned
+    text reconstructed by concatenating ``blocks[*].text`` (one entry per
+    cleaned-text boundary, so ``len == 1 + sum(len(b.text))``). Markdown
+    parsers populate it from ``CleanedMarkdown.source_boundaries`` so the
+    shared ``DocumentChunker`` can map arbitrary cleaned-text offsets back to
+    raw source offsets byte-for-byte, including token-windowed chunk
+    boundaries that fall interior to a block whose cleaning folded or removed
+    characters. Future paged formats may carry a different map shape; the
+    invariant stays ``len == 1 + total block text length`` and monotonic.
+    """
 
     document_id: str
     source_id: str
@@ -121,6 +132,7 @@ class ParsedDocument:
     parser_version: str
     content_hash: str
     blocks: tuple[TextBlock, ...]
+    source_boundaries: tuple[int, ...]
     title: str | None = None
 
     def __post_init__(self) -> None:
@@ -142,6 +154,17 @@ class ParsedDocument:
         for index, block in enumerate(self.blocks):
             if block.block_index != index:
                 raise PreparedSnapshotError("TextBlock indexes must be contiguous from 0.")
+        total_text_len = sum(len(block.text) for block in self.blocks)
+        if len(self.source_boundaries) != total_text_len + 1:
+            raise PreparedSnapshotError(
+                "ParsedDocument.source_boundaries must have one entry per cleaned-text "
+                "boundary (len == 1 + total block text length)."
+            )
+        for left, right in zip(self.source_boundaries, self.source_boundaries[1:]):
+            if left > right:
+                raise PreparedSnapshotError(
+                    "ParsedDocument.source_boundaries must be monotonic non-decreasing."
+                )
 
 
 @dataclass(frozen=True)

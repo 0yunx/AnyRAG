@@ -757,3 +757,108 @@ Landed the framework-neutral source loader and the first production Parser, with
 4. Keep temp compatibility helpers only for staged test migration; old workflow entry points stay wired until parity passes.
 
 Resume with `$trellis-continue` — routes to step 2.1 (in_progress); implement.md shows steps 1-3 checked, step 4 next.
+
+## 2026-07-25 Session 22 — unified-parser-core step 4 (shared DocumentChunker + node adapter)
+
+Resumed via `$trellis-continue` → Phase 2 / step 2.1. Loaded `trellis-before-dev`
+and re-read `design.md` ("Chunk", "TextBlock and Provenance", "Markdown Migration"),
+`documents.py`, `markdown_chunker.py`, `markdown_parser.py`,
+`llamaindex_nodes.py`, the golden baseline, and `markdown-ingestion-guidelines.md`.
+
+### Critical design decision: boundary-map transport (Option D)
+
+The handoff flagged that `_window_section` produces token-windowed chunk spans
+at arbitrary cleaned-text offsets interior to a block. The parser's
+`TextBlock.spans[0]` only carries block-level `[start, end]`, so interior
+cleaned→raw mapping (which is non-linear whenever cleaning folds invisible
+chars or 3+ duplicate prose inside a block) cannot be reconstructed from
+`block.text` + block spans alone. Options A/B/C were rejected:
+
+- A re-runs `clean_markdown` on raw bytes the chunker does not own (couples the
+  chunker to `SourceFile`/Markdown; breaks "chunker consumes typed blocks").
+- B bloats every `TextBlock` with a per-character map.
+- C reconstructs linearly within a block and would silently drift the moment a
+  future fixture window-splits a block that folded invisible characters (the
+  current corpus happens to avoid this only by accident — `cleaning_invisible`
+  has no interior split and `token_overlap`'s oversized block has no folded chars).
+
+**Decision: Option D** — added a required `source_boundaries: tuple[int, ...]`
+field to `ParsedDocument` with invariants `len == 1 + sum(len(b.text))` and
+monotonic non-decreasing. `MarkdownParser` populates it from
+`CleanedMarkdown.source_boundaries`. This is the parser's faithful per-character
+provenance output, keeps the chunker consuming only `ParsedDocument`/
+`TextBlock`/`Chunk`, and guarantees byte-for-byte offset parity for any
+token-windowed chunk. Future paged formats can carry a different map shape
+under the same length/monotonic invariant.
+
+### Implementation
+
+- `src/backend/core/documents.py`: `ParsedDocument.source_boundaries` field +
+  invariants (after block contiguity/uniqueness checks).
+- `src/backend/parsers/markdown_parser.py`: pass
+  `source_boundaries=cleaned.source_boundaries`.
+- `src/backend/chunkers/document_chunker.py` (new): canonical home for the
+  chunking algorithm (`_sections`, `_section_blocks`, `_chunk_spans`,
+  `_split_oversized_section`, `_window_section`, `ChunkPolicy`,
+  `MarkdownTokenizer`, `HuggingFaceMarkdownTokenizer`, `TokenizedText`,
+  `ChunkingError`, `MARKDOWN_RULE_VERSION`). `DocumentChunker.chunk(
+  parsed_document, *, source_path, source_version)` reconstructs a
+  `CleanedMarkdown` from `"".join(block.text)` + `parsed.source_boundaries`,
+  reuses the legacy algorithm unchanged, and emits shared `Chunk` values with
+  the legacy `document_id`/`chunk_id`/`text`/`token_count`/`heading_path`/
+  raw-offset projection plus additive `source_id`/`source_version`/
+  `contributing_block_ids`/one typed `SourceSpan`. A `_BlockCursor` table maps
+  cleaned offsets back to contributing block ids.
+- `src/backend/chunkers/markdown_chunker.py`: refactored to a temporary
+  compatibility shim that re-exports the tokenizer/policy/error types and keeps
+  `MarkdownChunker.chunk` + `chunk_markdown` alive by calling the shared
+  `_chunk_spans` over a `CleanedMarkdown` built from the legacy
+  `MarkdownDocument.text`. Production callers (`document_indexing`,
+  `document_library`, `graph_indexing`) still import `MarkdownChunk`/
+  `markdown_chunk_to_text_node`/`MarkdownChunker` unchanged; they migrate in
+  step 5 and the shim is removed in step 10.
+- `src/backend/workflows/llamaindex_nodes.py`: added
+  `chunk_to_text_node(chunk: Chunk)` — validates additive provenance
+  (non-empty `source_id`/`source_version`/`contributing_block_ids`/`spans`,
+  safe relative locators), deterministically JSON-serializes `heading_path`,
+  `contributing_block_ids` and the full `spans` payload, and rejects unsafe
+  metadata (absolute paths, parent traversal). `markdown_chunk_to_text_node`
+  kept verbatim as the legacy compat adapter so the golden TextNode projection
+  stays byte-for-byte.
+
+### Tests
+
+- `tests/backend/chunkers/test_document_chunker.py` (new): 47 tests.
+  Parametrized over all 15 golden fixtures asserting `DocumentChunker` output
+  matches the checked-in legacy `MarkdownChunk` projection byte-for-byte
+  (chunk_index/chunk_id/text/token_count/heading_path/start_offset/end_offset/
+  chunking_policy_version/content_hash/document_id/source_path), additive
+  provenance populated correctly, and `chunk_to_text_node` emits safe metadata.
+  Plus empty-document emits zero chunks and unsafe source paths are rejected at
+  the node boundary.
+- `tests/backend/core/test_documents.py` + `tests/backend/workflows/
+  test_source_ingestion.py`: `ParsedDocument` builders updated to pass an
+  identity `source_boundaries` for the (now required) field.
+
+### Validation
+
+- `uv run ruff check src tests` → clean.
+- `uv run mypy` → Success: no issues found in 75 source files.
+- `uv run pytest -q` → 302 passed, 3 skipped, 5 xfailed (was 255 passed; +47
+  new step-4 tests).
+- `uv run pytest tests/backend/chunkers/test_markdown_golden_baseline.py -q`
+  → 15 passed (legacy projection unchanged).
+
+### Rollback point
+
+Old workflow entry points (`MarkdownDocument`, `MarkdownChunk`,
+`MarkdownChunker`, `markdown_chunk_to_text_node`) stay wired and green. No
+production caller consumes `DocumentChunker`/`Chunk` yet (step 5 wires
+`IngestionService.prepare`). Reverting step 4 = revert this commit; the parser
+(step 3) stays valid because `source_boundaries` is additive and the golden
+block/provenance parity test still passes.
+
+Next: step 5 (Single Prepare Workflow) — `IngestionService.prepare` consumes
+`SourceFile` → `ParserRegistry` → `MarkdownParser` → `DocumentChunker` and
+returns `PreparedSourceSnapshot`, flipping the 5 `test_source_ingestion.py`
+RED tests from xfail to passing.

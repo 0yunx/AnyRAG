@@ -266,6 +266,7 @@ class MarkdownParser:
             parser_version=self.parser_version,
             content_hash=source.content_hash,
             blocks=blocks,
+            source_boundaries=cleaned.source_boundaries,
             title=_first_h1_title(lines),
         )
         return (document,)

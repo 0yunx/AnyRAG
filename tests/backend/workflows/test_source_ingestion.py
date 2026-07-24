@@ -76,6 +76,7 @@ def _text_block(block_index: int = 0, text: str = "body") -> object:
 
 def _parsed_document(document_id: str, logical_key: str, blocks: tuple = ()) -> object:
     _Ing, _Snap, _SourceFile, ParsedDocument, _Block, _Span = _types()
+    total = sum(len(b.text) for b in blocks)
     return ParsedDocument(
         document_id=document_id,
         source_id="src-1",
@@ -85,6 +86,7 @@ def _parsed_document(document_id: str, logical_key: str, blocks: tuple = ()) -> 
         parser_version="1",
         content_hash="c" * 64,
         blocks=blocks,
+        source_boundaries=tuple(range(total + 1)),
     )
 
 

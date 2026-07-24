@@ -39,12 +39,18 @@ def _block(block_index: int = 0, source_id: str = "src-1", text: str = "body") -
     )
 
 
+def _boundaries_for(blocks: tuple[TextBlock, ...]) -> tuple[int, ...]:
+    """Identity per-character boundary map for tests (no cleaning folds)."""
+    return tuple(range(sum(len(b.text) for b in blocks) + 1))
+
+
 def _parsed_document(
     document_id: str = "d1",
     logical_key: str = "k1",
     source_id: str = "src-1",
     blocks: tuple[TextBlock, ...] | None = None,
 ) -> ParsedDocument:
+    blocks = blocks if blocks is not None else (_block(),)
     return ParsedDocument(
         document_id=document_id,
         source_id=source_id,
@@ -52,7 +58,8 @@ def _parsed_document(
         parser_id="markdown",
         parser_version="1",
         content_hash="c" * 64,
-        blocks=blocks if blocks is not None else (_block(),),
+        blocks=blocks,
+        source_boundaries=_boundaries_for(blocks),
     )
 
 
@@ -134,6 +141,7 @@ def test_parsed_document_rejects_non_contiguous_block_indexes() -> None:
             parser_version="1",
             content_hash="c" * 64,
             blocks=(_block(0), _block(2)),
+            source_boundaries=_boundaries_for((_block(0), _block(2))),
         )
 
 
@@ -163,6 +171,7 @@ def test_parsed_document_rejects_duplicate_block_ids() -> None:
             parser_version="1",
             content_hash="c" * 64,
             blocks=(same_id_block_0, same_id_block_1),
+            source_boundaries=_boundaries_for((same_id_block_0, same_id_block_1)),
         )
 
 

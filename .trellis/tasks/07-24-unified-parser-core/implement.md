@@ -51,11 +51,11 @@ Likely files:
 
 ### 4. Shared Chunker and Node Adapter
 
-- [ ] Refactor the existing Markdown chunker to consume `ParsedDocument/TextBlock` and emit shared `Chunk` without semantic changes.
-- [ ] Keep temporary compatibility helpers only for staged test migration.
-- [ ] Generalize `markdown_chunk_to_text_node` to the shared Chunk plus publication context.
-- [ ] Deterministically serialize heading paths/source spans and reject unsafe metadata.
-- [ ] Prove exact Chunk text/order/ID/token/heading/offset parity across the golden corpus.
+- [x] Refactor the existing Markdown chunker to consume `ParsedDocument/TextBlock` and emit shared `Chunk` without semantic changes.
+- [x] Keep temporary compatibility helpers only for staged test migration.
+- [x] Generalize `markdown_chunk_to_text_node` to the shared Chunk plus publication context.
+- [x] Deterministically serialize heading paths/source spans and reject unsafe metadata.
+- [x] Prove exact Chunk text/order/ID/token/heading/offset parity across the golden corpus.
 
 Likely files:
 
