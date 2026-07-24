@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 39,
+  "chunks": [
+    {
+      "chunk_id": "eb3d27b62c4ed45220301575fed26724840d100e6b0a19d91a4709dcc709ccef:a44df018c8ff:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a44df018c8ff156fb2348b82dabff4dbe3aebb67a7351705be5d0c27b5e1a732",
+      "document_id": "eb3d27b62c4ed45220301575fed26724840d100e6b0a19d91a4709dcc709ccef",
+      "end_offset": 38,
+      "heading_path": [],
+      "source_path": "front_matter.md",
+      "start_offset": 0,
+      "text": "---\ntitle: My Doc\n---\n# Real H1\nBody.\n",
+      "token_count": 38
+    }
+  ],
+  "cleaned_len": 38,
+  "cleaned_text": "---\ntitle: My Doc\n---\n# Real H1\nBody.\n",
+  "file_name": "front_matter.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a44df018c8ff156fb2348b82dabff4dbe3aebb67a7351705be5d0c27b5e1a732",
+        "document_id": "eb3d27b62c4ed45220301575fed26724840d100e6b0a19d91a4709dcc709ccef",
+        "end_offset": 38,
+        "heading_path": "[]",
+        "source_path": "front_matter.md",
+        "start_offset": 0,
+        "token_count": 38
+      },
+      "node_id": "eb3d27b62c4ed45220301575fed26724840d100e6b0a19d91a4709dcc709ccef:a44df018c8ff:0",
+      "text": "---\ntitle: My Doc\n---\n# Real H1\nBody.\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 38,
+  "raw_text": "---\ntitle: My Doc\n---\n# Real H1\nBody.\n"
+}

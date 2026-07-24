@@ -1,0 +1,164 @@
+{
+  "boundaries_count": 139,
+  "chunks": [
+    {
+      "chunk_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+      "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+      "end_offset": 6,
+      "heading_path": [
+        "Big"
+      ],
+      "source_path": "token_overlap.md",
+      "start_offset": 0,
+      "text": "# Big\n",
+      "token_count": 6
+    },
+    {
+      "chunk_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:1",
+      "chunk_index": 1,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+      "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+      "end_offset": 46,
+      "heading_path": [
+        "Big"
+      ],
+      "source_path": "token_overlap.md",
+      "start_offset": 6,
+      "text": "abcdefghij abcdefghij abcdefghij abcdefg",
+      "token_count": 40
+    },
+    {
+      "chunk_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:2",
+      "chunk_index": 2,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+      "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+      "end_offset": 81,
+      "heading_path": [
+        "Big"
+      ],
+      "source_path": "token_overlap.md",
+      "start_offset": 41,
+      "text": "cdefghij abcdefghij abcdefghij abcdefghi",
+      "token_count": 40
+    },
+    {
+      "chunk_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:3",
+      "chunk_index": 3,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+      "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+      "end_offset": 116,
+      "heading_path": [
+        "Big"
+      ],
+      "source_path": "token_overlap.md",
+      "start_offset": 76,
+      "text": "efghij abcdefghij abcdefghij abcdefghij ",
+      "token_count": 40
+    },
+    {
+      "chunk_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:4",
+      "chunk_index": 4,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+      "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+      "end_offset": 138,
+      "heading_path": [
+        "Big"
+      ],
+      "source_path": "token_overlap.md",
+      "start_offset": 111,
+      "text": "ghij abcdefghij abcdefghij\n",
+      "token_count": 27
+    }
+  ],
+  "cleaned_len": 138,
+  "cleaned_text": "# Big\nabcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij\n",
+  "file_name": "token_overlap.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+        "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+        "end_offset": 6,
+        "heading_path": "[\"Big\"]",
+        "source_path": "token_overlap.md",
+        "start_offset": 0,
+        "token_count": 6
+      },
+      "node_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:0",
+      "text": "# Big\n"
+    },
+    {
+      "metadata": {
+        "chunk_index": 1,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+        "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+        "end_offset": 46,
+        "heading_path": "[\"Big\"]",
+        "source_path": "token_overlap.md",
+        "start_offset": 6,
+        "token_count": 40
+      },
+      "node_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:1",
+      "text": "abcdefghij abcdefghij abcdefghij abcdefg"
+    },
+    {
+      "metadata": {
+        "chunk_index": 2,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+        "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+        "end_offset": 81,
+        "heading_path": "[\"Big\"]",
+        "source_path": "token_overlap.md",
+        "start_offset": 41,
+        "token_count": 40
+      },
+      "node_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:2",
+      "text": "cdefghij abcdefghij abcdefghij abcdefghi"
+    },
+    {
+      "metadata": {
+        "chunk_index": 3,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+        "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+        "end_offset": 116,
+        "heading_path": "[\"Big\"]",
+        "source_path": "token_overlap.md",
+        "start_offset": 76,
+        "token_count": 40
+      },
+      "node_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:3",
+      "text": "efghij abcdefghij abcdefghij abcdefghij "
+    },
+    {
+      "metadata": {
+        "chunk_index": 4,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "a2341eab2962f735fdefdf22f92773bf7aa4328814f666e16f2745b5fe074fd7",
+        "document_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8",
+        "end_offset": 138,
+        "heading_path": "[\"Big\"]",
+        "source_path": "token_overlap.md",
+        "start_offset": 111,
+        "token_count": 27
+      },
+      "node_id": "5c6711f91f4095f4143deb28fa86db3a9fd8bbaf2239a23769c7cc79509d83f8:a2341eab2962:4",
+      "text": "ghij abcdefghij abcdefghij\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 138,
+  "raw_text": "# Big\nabcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij abcdefghij\n"
+}

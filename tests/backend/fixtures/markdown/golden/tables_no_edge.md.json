@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 37,
+  "chunks": [
+    {
+      "chunk_id": "436518cac02d1193a31c7bb1d0ab0f6dce0593faed771c6dbdcfacf75a45a5da:e2bd0bfde246:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "e2bd0bfde24680c202c3c0433fd3e36a57139c17dd7069abe3b1968d9cb2b055",
+      "document_id": "436518cac02d1193a31c7bb1d0ab0f6dce0593faed771c6dbdcfacf75a45a5da",
+      "end_offset": 36,
+      "heading_path": [],
+      "source_path": "tables_no_edge.md",
+      "start_offset": 0,
+      "text": "Col A | Col B\n--- | ---\n1 | 2\n3 | 4\n",
+      "token_count": 36
+    }
+  ],
+  "cleaned_len": 36,
+  "cleaned_text": "Col A | Col B\n--- | ---\n1 | 2\n3 | 4\n",
+  "file_name": "tables_no_edge.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "e2bd0bfde24680c202c3c0433fd3e36a57139c17dd7069abe3b1968d9cb2b055",
+        "document_id": "436518cac02d1193a31c7bb1d0ab0f6dce0593faed771c6dbdcfacf75a45a5da",
+        "end_offset": 36,
+        "heading_path": "[]",
+        "source_path": "tables_no_edge.md",
+        "start_offset": 0,
+        "token_count": 36
+      },
+      "node_id": "436518cac02d1193a31c7bb1d0ab0f6dce0593faed771c6dbdcfacf75a45a5da:e2bd0bfde246:0",
+      "text": "Col A | Col B\n--- | ---\n1 | 2\n3 | 4\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 36,
+  "raw_text": "Col A | Col B\n--- | ---\n1 | 2\n3 | 4\n"
+}

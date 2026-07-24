@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 22,
+  "chunks": [
+    {
+      "chunk_id": "030e646f8a7f69e41d6b36def6a4a4c8075254c755f2254473ca768775e6e237:9b7fa4a1474b:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "9b7fa4a1474b9b02c33ecf5817682402345fb80a8acf8262a7b2bba95fb91c5c",
+      "document_id": "030e646f8a7f69e41d6b36def6a4a4c8075254c755f2254473ca768775e6e237",
+      "end_offset": 21,
+      "heading_path": [],
+      "source_path": "preamble.md",
+      "start_offset": 0,
+      "text": "Intro.\n# Guide\nBody.\n",
+      "token_count": 21
+    }
+  ],
+  "cleaned_len": 21,
+  "cleaned_text": "Intro.\n# Guide\nBody.\n",
+  "file_name": "preamble.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "9b7fa4a1474b9b02c33ecf5817682402345fb80a8acf8262a7b2bba95fb91c5c",
+        "document_id": "030e646f8a7f69e41d6b36def6a4a4c8075254c755f2254473ca768775e6e237",
+        "end_offset": 21,
+        "heading_path": "[]",
+        "source_path": "preamble.md",
+        "start_offset": 0,
+        "token_count": 21
+      },
+      "node_id": "030e646f8a7f69e41d6b36def6a4a4c8075254c755f2254473ca768775e6e237:9b7fa4a1474b:0",
+      "text": "Intro.\n# Guide\nBody.\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 21,
+  "raw_text": "Intro.\n# Guide\nBody.\n"
+}

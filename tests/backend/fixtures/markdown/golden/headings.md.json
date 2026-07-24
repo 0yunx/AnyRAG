@@ -1,0 +1,106 @@
+{
+  "boundaries_count": 62,
+  "chunks": [
+    {
+      "chunk_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+      "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+      "end_offset": 8,
+      "heading_path": [
+        "One"
+      ],
+      "source_path": "headings.md",
+      "start_offset": 0,
+      "text": "# One\nA\n",
+      "token_count": 8
+    },
+    {
+      "chunk_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:1",
+      "chunk_index": 1,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+      "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+      "end_offset": 47,
+      "heading_path": [
+        "One",
+        "Two"
+      ],
+      "source_path": "headings.md",
+      "start_offset": 8,
+      "text": "## Two\nB\n```python\n# not a heading\n```\n",
+      "token_count": 39
+    },
+    {
+      "chunk_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:2",
+      "chunk_index": 2,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+      "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+      "end_offset": 61,
+      "heading_path": [
+        "One",
+        "Child"
+      ],
+      "source_path": "headings.md",
+      "start_offset": 47,
+      "text": "## Child\ntext\n",
+      "token_count": 14
+    }
+  ],
+  "cleaned_len": 61,
+  "cleaned_text": "# One\nA\n## Two\nB\n```python\n# not a heading\n```\n## Child\ntext\n",
+  "file_name": "headings.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+        "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+        "end_offset": 8,
+        "heading_path": "[\"One\"]",
+        "source_path": "headings.md",
+        "start_offset": 0,
+        "token_count": 8
+      },
+      "node_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:0",
+      "text": "# One\nA\n"
+    },
+    {
+      "metadata": {
+        "chunk_index": 1,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+        "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+        "end_offset": 47,
+        "heading_path": "[\"One\",\"Two\"]",
+        "source_path": "headings.md",
+        "start_offset": 8,
+        "token_count": 39
+      },
+      "node_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:1",
+      "text": "## Two\nB\n```python\n# not a heading\n```\n"
+    },
+    {
+      "metadata": {
+        "chunk_index": 2,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "91c2bb17162f62812eda22f0b5e2793bebef12097cc90192faf065ba6488cf5e",
+        "document_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079",
+        "end_offset": 61,
+        "heading_path": "[\"One\",\"Child\"]",
+        "source_path": "headings.md",
+        "start_offset": 47,
+        "token_count": 14
+      },
+      "node_id": "e623ce7d0891f51d87497906cf1c6a0db90ce7d3142283697cdfff1921e2f079:91c2bb17162f:2",
+      "text": "## Child\ntext\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 61,
+  "raw_text": "# One\nA\n## Two\nB\n```python\n# not a heading\n```\n## Child\ntext\n"
+}

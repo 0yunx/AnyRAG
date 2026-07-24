@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 23,
+  "chunks": [
+    {
+      "chunk_id": "f45d831a85174476c452cd82de650be014da78d901d316bca64fcf4ea782eba1:3515f5fd40fe:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "3515f5fd40fefd45272c74c70ecd34b116977e921354754abd0b796fc056f16a",
+      "document_id": "f45d831a85174476c452cd82de650be014da78d901d316bca64fcf4ea782eba1",
+      "end_offset": 26,
+      "heading_path": [],
+      "source_path": "cleaning_invisible.md",
+      "start_offset": 0,
+      "text": "abc\n\n\nafter blank cap\n",
+      "token_count": 22
+    }
+  ],
+  "cleaned_len": 22,
+  "cleaned_text": "abc\n\n\nafter blank cap\n",
+  "file_name": "cleaning_invisible.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "3515f5fd40fefd45272c74c70ecd34b116977e921354754abd0b796fc056f16a",
+        "document_id": "f45d831a85174476c452cd82de650be014da78d901d316bca64fcf4ea782eba1",
+        "end_offset": 26,
+        "heading_path": "[]",
+        "source_path": "cleaning_invisible.md",
+        "start_offset": 0,
+        "token_count": 22
+      },
+      "node_id": "f45d831a85174476c452cd82de650be014da78d901d316bca64fcf4ea782eba1:3515f5fd40fe:0",
+      "text": "abc\n\n\nafter blank cap\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 26,
+  "raw_text": "a​b​c\n\n\n\n\nafter blank cap\n"
+}

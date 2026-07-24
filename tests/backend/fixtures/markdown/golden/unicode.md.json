@@ -1,0 +1,44 @@
+{
+  "boundaries_count": 40,
+  "chunks": [
+    {
+      "chunk_id": "ff5a43fd231adcc688879a4f844425443dde0fc4dfc8a0e2dfddbf622a34f664:8e1e3b488d7d:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "8e1e3b488d7d76bb3fc33fc95a1f6a522a3c48aaecf64c57d70fb9ed61901fd2",
+      "document_id": "ff5a43fd231adcc688879a4f844425443dde0fc4dfc8a0e2dfddbf622a34f664",
+      "end_offset": 39,
+      "heading_path": [
+        "Tésté"
+      ],
+      "source_path": "unicode.md",
+      "start_offset": 0,
+      "text": "# Tésté\nCafé résumé 中文 日本語 한국어 emoji 😀\n",
+      "token_count": 39
+    }
+  ],
+  "cleaned_len": 39,
+  "cleaned_text": "# Tésté\nCafé résumé 中文 日本語 한국어 emoji 😀\n",
+  "file_name": "unicode.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "8e1e3b488d7d76bb3fc33fc95a1f6a522a3c48aaecf64c57d70fb9ed61901fd2",
+        "document_id": "ff5a43fd231adcc688879a4f844425443dde0fc4dfc8a0e2dfddbf622a34f664",
+        "end_offset": 39,
+        "heading_path": "[\"Tésté\"]",
+        "source_path": "unicode.md",
+        "start_offset": 0,
+        "token_count": 39
+      },
+      "node_id": "ff5a43fd231adcc688879a4f844425443dde0fc4dfc8a0e2dfddbf622a34f664:8e1e3b488d7d:0",
+      "text": "# Tésté\nCafé résumé 中文 日本語 한국어 emoji 😀\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 39,
+  "raw_text": "# Tésté\nCafé résumé 中文 日本語 한국어 emoji 😀\n"
+}

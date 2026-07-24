@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 41,
+  "chunks": [
+    {
+      "chunk_id": "c00c03caa2ad8bd9b456256b2d40baeb089241942b130cb983fd3ad5650f1e90:b4d0180ad238:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "b4d0180ad238c07824831f8d0fb7c1ad1fc312d726d481e394031a4774b9ed99",
+      "document_id": "c00c03caa2ad8bd9b456256b2d40baeb089241942b130cb983fd3ad5650f1e90",
+      "end_offset": 40,
+      "heading_path": [],
+      "source_path": "lists_continuation.md",
+      "start_offset": 0,
+      "text": "- item one\n  continued lazy\n\n- item two\n",
+      "token_count": 40
+    }
+  ],
+  "cleaned_len": 40,
+  "cleaned_text": "- item one\n  continued lazy\n\n- item two\n",
+  "file_name": "lists_continuation.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "b4d0180ad238c07824831f8d0fb7c1ad1fc312d726d481e394031a4774b9ed99",
+        "document_id": "c00c03caa2ad8bd9b456256b2d40baeb089241942b130cb983fd3ad5650f1e90",
+        "end_offset": 40,
+        "heading_path": "[]",
+        "source_path": "lists_continuation.md",
+        "start_offset": 0,
+        "token_count": 40
+      },
+      "node_id": "c00c03caa2ad8bd9b456256b2d40baeb089241942b130cb983fd3ad5650f1e90:b4d0180ad238:0",
+      "text": "- item one\n  continued lazy\n\n- item two\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 40,
+  "raw_text": "- item one\n  continued lazy\n\n- item two\n"
+}

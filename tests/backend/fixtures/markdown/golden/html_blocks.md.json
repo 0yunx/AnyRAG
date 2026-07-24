@@ -1,0 +1,72 @@
+{
+  "boundaries_count": 53,
+  "chunks": [
+    {
+      "chunk_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661:59f998bbf13b:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "59f998bbf13bea8495a11dc919e81ff6cd6224a63748e4425e24887096b73004",
+      "document_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661",
+      "end_offset": 25,
+      "heading_path": [],
+      "source_path": "html_blocks.md",
+      "start_offset": 0,
+      "text": "<div>\nHTML block\n</div>\n\n",
+      "token_count": 25
+    },
+    {
+      "chunk_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661:59f998bbf13b:1",
+      "chunk_index": 1,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "59f998bbf13bea8495a11dc919e81ff6cd6224a63748e4425e24887096b73004",
+      "document_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661",
+      "end_offset": 52,
+      "heading_path": [
+        "Heading After HTML"
+      ],
+      "source_path": "html_blocks.md",
+      "start_offset": 25,
+      "text": "# Heading After HTML\nbody.\n",
+      "token_count": 27
+    }
+  ],
+  "cleaned_len": 52,
+  "cleaned_text": "<div>\nHTML block\n</div>\n\n# Heading After HTML\nbody.\n",
+  "file_name": "html_blocks.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "59f998bbf13bea8495a11dc919e81ff6cd6224a63748e4425e24887096b73004",
+        "document_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661",
+        "end_offset": 25,
+        "heading_path": "[]",
+        "source_path": "html_blocks.md",
+        "start_offset": 0,
+        "token_count": 25
+      },
+      "node_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661:59f998bbf13b:0",
+      "text": "<div>\nHTML block\n</div>\n\n"
+    },
+    {
+      "metadata": {
+        "chunk_index": 1,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "59f998bbf13bea8495a11dc919e81ff6cd6224a63748e4425e24887096b73004",
+        "document_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661",
+        "end_offset": 52,
+        "heading_path": "[\"Heading After HTML\"]",
+        "source_path": "html_blocks.md",
+        "start_offset": 25,
+        "token_count": 27
+      },
+      "node_id": "4c37e9d5c5795e14f38d832af20c31344b6e334414972547ea0e21de338f2661:59f998bbf13b:1",
+      "text": "# Heading After HTML\nbody.\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 52,
+  "raw_text": "<div>\nHTML block\n</div>\n\n# Heading After HTML\nbody.\n"
+}

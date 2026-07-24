@@ -1,0 +1,12 @@
+{
+  "boundaries_count": 8,
+  "chunks": [],
+  "cleaned_len": 7,
+  "cleaned_text": "# Solo\n",
+  "file_name": "heading_only.md",
+  "max_tokens": 40,
+  "nodes": [],
+  "overlap_tokens": 5,
+  "raw_len": 7,
+  "raw_text": "# Solo\n"
+}

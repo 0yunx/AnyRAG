@@ -11,8 +11,9 @@
 
 ### 1. Characterization Baseline
 
-- [ ] 建立非敏感 Markdown 黄金语料，覆盖标题、围栏代码、HTML、表格、列表、清洗、空内容、Unicode、offset 和 token overlap。
-- [ ] 在改生产类型前固定旧链路的完整 Chunk 与 TextNode 投影。
+- [ ] 建立非敏感 Markdown 黄金语料，覆盖标题、围栏代码、HTML、表格、列表、清洗、空内容、Unicode、offset、token overlap 和 YAML front matter。
+- [ ] 在改生产类型前固定旧链路的完整 Chunk 与 TextNode 投影，并断言 `ParsedDocument.title` 取首个 H1、无则 None。
+- [ ] 捕获迁移前单文档摄取墙钟与检索 P95 基线，作为性能不退化对照基准。
 - [ ] 增加失败测试，描述 Registry、`0..N` 文档、单次 prepare 和双文档原子发布的目标行为。
 
 Primary tests:
@@ -35,7 +36,8 @@ Rollback point: no workflow consumes new contracts yet; deleting only the newly 
 
 - [ ] Split safe source reading from Markdown decoding: the loader returns exact bounded bytes and stable source identity.
 - [ ] Implement `MarkdownParser` using the existing scanner and cleaner semantics.
-- [ ] Produce typed TextBlocks and conservative table structure with explicit text-only fallback.
+- [ ] Produce typed TextBlocks and conservative table structure with explicit text-only fallback; 可靠解析采用严格 GFM 判定（首行+分隔行+单元格数一致+无转义管道符），不满足降级 text_only 且文本不丢失。
+- [ ] `ParsedDocument.title` 取文档顺序首个 H1 文本，无 H1 则 None；front matter 不特殊解析。
 - [ ] Preserve current unsafe-name, missing-file, invalid UTF-8 and size error mappings.
 - [ ] Run golden block/provenance comparisons before changing the chunker boundary.
 
@@ -107,6 +109,7 @@ Rollback point: previous tables and collections remain intact; failed new genera
 - [ ] Publish all source pointers and version/cursor state in one fenced SQL transaction.
 - [ ] Queue replaced vectors for rollback-protected GC only after commit.
 - [ ] Extend restart-based crash tests to a two-document source and both Publisher paths.
+- [ ] 增加并发测试：同一 `source_id` 并发上传串行化（后到者等待或失败、不交叉写替代际），不同 `source_id` 可并行。
 
 High-risk files:
 
@@ -137,7 +140,8 @@ Likely files:
 - [ ] Add independent ingestion/node/vector schema identities without changing Markdown rule versions.
 - [ ] Queue/reuse `migration:unified-parser-v1` for every Markdown source.
 - [ ] Resume stale claims and partial jobs using existing worker fencing.
-- [ ] Add cutover validation for item completion, source/document/chunk counts and golden parity.
+- [ ] Add cutover validation for item completion, source/document/chunk counts, golden parity and absence of FAILED generations (four objective criteria).
+- [ ] 暴露迁移期间 per-source 状态、进度计数和失败列表，供运维定位失败来源。
 - [ ] Preserve old tables/collections and document the operational maintenance/cutover/rollback sequence.
 - [ ] Keep existing admin reindex request/response and frontend schema unchanged.
 
@@ -164,6 +168,7 @@ npm --prefix src/frontend run lint
 npm --prefix src/frontend run typecheck
 npm --prefix src/frontend run test -- --run
 npm --prefix src/frontend run build
+uv run python -m backend.evaluation perf --ingest-p95 20 --retrieval-p95 10 --baseline .trellis/tasks/07-24-unified-parser-core/perf-baseline.json
 ```
 
 Migration tests must create a temporary SQLite database, upgrade it from `20260721_markdown_chunk_metadata`, and never point Alembic at the developer database. Do not run live provider tests unless the user separately authorizes the documented double opt-in.

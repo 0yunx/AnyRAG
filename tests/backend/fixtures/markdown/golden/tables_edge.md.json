@@ -1,0 +1,70 @@
+{
+  "boundaries_count": 53,
+  "chunks": [
+    {
+      "chunk_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834:e47de695cd1a:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "e47de695cd1ae5afac63e4e1ba8d6c043e73938095c2d911f17d6948790cc8b0",
+      "document_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834",
+      "end_offset": 40,
+      "heading_path": [],
+      "source_path": "tables_edge.md",
+      "start_offset": 0,
+      "text": "| Col A | Col B |\n| --- | --- |\n| 1 | 2 ",
+      "token_count": 40
+    },
+    {
+      "chunk_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834:e47de695cd1a:1",
+      "chunk_index": 1,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "e47de695cd1ae5afac63e4e1ba8d6c043e73938095c2d911f17d6948790cc8b0",
+      "document_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834",
+      "end_offset": 52,
+      "heading_path": [],
+      "source_path": "tables_edge.md",
+      "start_offset": 35,
+      "text": " | 2 |\n| 3 | 4 |\n",
+      "token_count": 17
+    }
+  ],
+  "cleaned_len": 52,
+  "cleaned_text": "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n",
+  "file_name": "tables_edge.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "e47de695cd1ae5afac63e4e1ba8d6c043e73938095c2d911f17d6948790cc8b0",
+        "document_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834",
+        "end_offset": 40,
+        "heading_path": "[]",
+        "source_path": "tables_edge.md",
+        "start_offset": 0,
+        "token_count": 40
+      },
+      "node_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834:e47de695cd1a:0",
+      "text": "| Col A | Col B |\n| --- | --- |\n| 1 | 2 "
+    },
+    {
+      "metadata": {
+        "chunk_index": 1,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "e47de695cd1ae5afac63e4e1ba8d6c043e73938095c2d911f17d6948790cc8b0",
+        "document_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834",
+        "end_offset": 52,
+        "heading_path": "[]",
+        "source_path": "tables_edge.md",
+        "start_offset": 35,
+        "token_count": 17
+      },
+      "node_id": "3fc2b889e2a8f59aee12cc3af0862952decce28952933b5e10f672b945191834:e47de695cd1a:1",
+      "text": " | 2 |\n| 3 | 4 |\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 52,
+  "raw_text": "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n"
+}

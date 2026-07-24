@@ -1,0 +1,42 @@
+{
+  "boundaries_count": 21,
+  "chunks": [
+    {
+      "chunk_id": "a5c32ff3f251c5790fd094eaeac9accf6eb9591917228f23ca5dca90d61f4091:6c2379d29b2a:0",
+      "chunk_index": 0,
+      "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+      "content_hash": "6c2379d29b2a1bfbab5ee7a3df413d6f1b5e2bd077fb086300583c49b555540e",
+      "document_id": "a5c32ff3f251c5790fd094eaeac9accf6eb9591917228f23ca5dca90d61f4091",
+      "end_offset": 30,
+      "heading_path": [],
+      "source_path": "cleaning_fold.md",
+      "start_offset": 0,
+      "text": "dup\n\nkeep\nkeep\nkeep\n",
+      "token_count": 20
+    }
+  ],
+  "cleaned_len": 20,
+  "cleaned_text": "dup\n\nkeep\nkeep\nkeep\n",
+  "file_name": "cleaning_fold.md",
+  "max_tokens": 40,
+  "nodes": [
+    {
+      "metadata": {
+        "chunk_index": 0,
+        "chunking_policy_version": "markdown-clean-bge-v2:fb50a1cc4c937036b908",
+        "content_hash": "6c2379d29b2a1bfbab5ee7a3df413d6f1b5e2bd077fb086300583c49b555540e",
+        "document_id": "a5c32ff3f251c5790fd094eaeac9accf6eb9591917228f23ca5dca90d61f4091",
+        "end_offset": 30,
+        "heading_path": "[]",
+        "source_path": "cleaning_fold.md",
+        "start_offset": 0,
+        "token_count": 20
+      },
+      "node_id": "a5c32ff3f251c5790fd094eaeac9accf6eb9591917228f23ca5dca90d61f4091:6c2379d29b2a:0",
+      "text": "dup\n\nkeep\nkeep\nkeep\n"
+    }
+  ],
+  "overlap_tokens": 5,
+  "raw_len": 30,
+  "raw_text": "dup\n\ndup\n\ndup\n\nkeep\nkeep\nkeep\n"
+}

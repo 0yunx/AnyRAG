@@ -79,7 +79,7 @@ Registry construction is explicit in `composition.py`. Media types and extension
 | `document_id` | stable digest of `source_id` plus `logical_key`; Markdown preserves its current ID |
 | `source_id` | owning source |
 | `logical_key` | stable Parser-owned key unique within one source; Markdown uses a fixed single-document key |
-| `title` | optional logical title, separate from heading path |
+| `title` | optional logical title, separate from heading path; Markdown source rule defined in Markdown Migration |
 | `parser_id` / `parser_version` | exact producer identity |
 | `content_hash` | deterministic logical-document content identity; equals source content hash for Markdown |
 | `blocks` | ordered immutable `TextBlock` sequence |
@@ -92,7 +92,7 @@ Document IDs must be unique within a prepared snapshot. Parser output order is m
 
 The initial block kinds cover Markdown behavior already present: prose, heading, fenced code, indented code, list, quote, table, HTML and blank/structural content where required for exact offsets. `SourceSpan` carries `source_id`, safe relative locator, optional one-based `page_number`, and optional half-open character offsets. Markdown spans always use raw character offsets and no page number.
 
-Table blocks carry a `TableData` value with an explicit `structured` or `text_only` state. Structured tables contain ordered headers and rectangular ordered rows. A table with escapes, inline syntax or inconsistent cells that cannot be parsed without guessing remains `text_only`; its faithful text is still indexed.
+Table blocks carry a `TableData` value with an explicit `structured` or `text_only` state. Structured tables contain ordered headers and rectangular ordered rows. A table with escapes, inline syntax or inconsistent cells that cannot be parsed without guessing remains `text_only`; its faithful text is still indexed. Reliable parsing uses strict GFM rules: the header row and every data row are `|`-delimited with a consistent cell count, the second row is a delimiter line (`---|:--|` and the like), and there are no escaped pipe characters (`\|`) or inline-syntax interference; any violation downgrades to `text_only` without losing faithful text.
 
 ### Chunk
 
@@ -121,6 +121,8 @@ The shared `DocumentChunker` consumes typed blocks. During migration, characteri
 
 Markdown table structure is additive. The faithful table text continues through the same cleaning and Chunk text path. Structured cells never feed or rewrite Embedding text.
 
+`ParsedDocument.title` for Markdown is the text of the first H1 in document order; when no H1 is present it is None. YAML front matter is not parsed specially; if present it is treated as ordinary prose by the existing cleaning rules, and the golden regression corpus includes front-matter samples to lock this behavior.
+
 ## Data Flow
 
 1. `DocumentLibrary` resolves a requested Markdown file inside its workspace root.
@@ -145,6 +147,8 @@ Existing logical document and Chunk rows are attached to a source generation. Ex
 Reindex job items become source-owned internally. Because Markdown is one source to one document, the existing reindex API still accepts and returns `document_id`; the service resolves it to `source_id` before claiming work.
 
 ### State Machine
+
+Concurrency boundary: concurrent uploads for the same `workspace_id + source_id` must serialize — a later request waits or fails and must not interleave generation writes — while uploads for different `source_id` values may proceed in parallel. The lease/fencing steps below enforce this.
 
 1. Acquire a source lease using workspace, `source_id`, owner and fencing token.
 2. Read the immutable source snapshot while the lease owns publication ordering.
@@ -184,7 +188,7 @@ Errors retain chained causes internally but expose safe stage codes. Logs may in
 2. Introduce an ingestion schema version and node/vector schema version independent of the Markdown chunking policy. Collection identities change because storage compatibility changed; Markdown rule versions do not change unless a characterization test proves an intentional semantic change.
 3. Before serving through the new read path, enter an operational maintenance window and queue one idempotent `migration:unified-parser-v1` job for every Markdown source.
 4. Reuse existing worker claim tokens, heartbeat, retries and crash recovery. Each item atomically publishes one source.
-5. Require all items to succeed, compare source/document/chunk counts and run the Markdown golden regression before switching the single active read path.
+5. Require all items to succeed before switching the single active read path. The objective all-passed gate requires all four: (a) every migration item is `committed`; (b) source/document/chunk counts match the pre-migration counts exactly; (c) the Markdown golden regression passes; (d) there is no `FAILED` source generation. During the maintenance window the migration exposes per-source status, a progress count and a failed-source list so operators can locate failures.
 6. Leave old application tables and vector collections intact. A failed migration remains in maintenance and resumes, or the deployment selects the previous code/read path. There is no normal-operation dual-read or dual-write.
 7. Deletion of legacy storage and compatibility code is a separate, explicitly reviewed cleanup task.
 
@@ -199,7 +203,7 @@ Errors retain chained causes internally but expose safe stage codes. Logs may in
 
 ### Markdown Golden Regression
 
-Use a checked-in, non-sensitive corpus covering preamble/headings, fenced pseudo-headings, code, HTML, tables with and without edge pipes, lists with continuation lines, invisible controls, repeated prose, blank and heading-only files, Unicode and token-window overlap. Compare old and new full Chunk projections and TextNode metadata byte-for-byte where scalar encoding is unchanged.
+Use a checked-in, non-sensitive corpus covering preamble/headings, fenced pseudo-headings, code, HTML, tables with and without edge pipes, lists with continuation lines, invisible controls, repeated prose, blank and heading-only files, YAML front matter, Unicode and token-window overlap. Compare old and new full Chunk projections and TextNode metadata byte-for-byte where scalar encoding is unchanged.
 
 ### Workflow and Publication
 
@@ -217,9 +221,13 @@ Use a checked-in, non-sensitive corpus covering preamble/headings, fenced pseudo
 - assert old tables and collections remain available for rollback;
 - run current API, frontend schema, workspace isolation, upload, detail, delete and reindex tests unchanged or with equivalent fixtures.
 
+### Performance Non-Regression
+
+On the golden corpus, single-document ingestion wall-clock P95 must not regress by more than 20% and retrieval P95 by more than 10% relative to the pre-migration baseline. There is no absolute threshold; the comparison is environment-relative to avoid false failures on CI noise.
+
 ### Quality Gate
 
-Run offline `ruff`, `mypy`, full pytest, Alembic head/upgrade tests, deterministic fixture evaluation and frontend format/lint/typecheck/test/build. Default verification must not read provider credentials or contact a network.
+Run offline `ruff`, `mypy`, full pytest, Alembic head/upgrade tests, deterministic fixture evaluation, the performance non-regression comparison and frontend format/lint/typecheck/test/build. Default verification must not read provider credentials or contact a network.
 
 ## Trade-Offs
 
