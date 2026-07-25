@@ -84,11 +84,11 @@ Likely files:
 
 ### 6. Source-Level Persistence
 
-> Progress split into **3a** (done: committed `f0c61e4` models + uncommitted ports/tests) and **3b** (deferred — depends on making `chunks.generation_id` nullable and on §8 retrieval consuming source generations).
+> Progress split into **3a** (done: committed `f0c61e4` models + ports/tests), **3b** (done: committed `4a1dc60` nullable migration + design contracts), and **3c** (done 2026-07-25: staging + full atomic publish + active-pointer validation). Section 8 retrieval reads `source_generation_id` is the next round boundary per Q8.
 
 - [x] Add an Alembic revision after `20260721_markdown_chunk_metadata` for sources, source generations/leases and source-generation ownership of logical documents/chunks. *(3a: migration `20260724_unified_parser_sources` — `sources`/`source_generations`/`source_leases` + nullable `source_generation_id` on `chunks`/`entities`/`relations`/`vector_pointers`.)*
 - [x] Keep the migration additive; do not drop legacy structures. *(3a: `document_generations`/`document_leases` retained; upgrade/downgrade/re-upgrade verified on temp SQLite.)*
-- [~] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation. *(3a done: `acquire_source_lease`/`release_source_lease`/`current_source_state`/`begin_source_generation`/`transition_source_generation`/`publish_source_generation` (minimal — advances `sources`/`source_generations` state only)/`mark_source_generation_failed`/`recover_abandoned_source_generations` + SQL round-trip tests. **3b deferred:** `stage_source_chunks`, full atomic publish (pointer/aggregate/tombstone switching via source-keyed variants of `_publish_pointer`/`_activate_aggregate_revision`/`_tombstone_logical_record`), active-pointer validation reads.)*
+- [x] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation. *(3a done: `acquire_source_lease`/`release_source_lease`/`current_source_state`/`begin_source_generation`/`transition_source_generation`/`publish_source_generation`/`mark_source_generation_failed`/`recover_abandoned_source_generations` + SQL round-trip tests. **3b done:** nullable migration + design contracts (commit `4a1dc60`). **3c done:** `stage_source_chunks`, full atomic `publish_source_generation` (pointer/aggregate/tombstone switching via `_publish_source_pointer` + reused `_activate_aggregate_revision`/`_tombstone_logical_record`), `validate_source_pointers` read-only drift probe, parallel `uq_chunk_source_generation` + `ix_chunk_source_active_lookup` (migration `20260725_chunk_source_constraints`), +11 persistence/migration tests. Section 8 retrieval hard-dependency deferred per Q8.)*
 - [ ] Change internal reindex ownership from document to source while preserving current Markdown API projections. *(Deferred to §9 — reindex cutover is where document→source ownership actually lands.)*
 - [x] Test upgrade from the previous head and SQL round trips for Parser/provenance/table state. *(3a: 4 new `tests/backend/persistence/test_source_repository.py` — lease lifecycle+conflict, generation publish round-trip, failure+recovery, workspace isolation; persistence 17 passed, backend 322 passed.)*
 
@@ -109,30 +109,55 @@ Rollback point: previous tables and collections remain intact; failed new genera
 - [x] Record Q2–Q8 decisions in `design.md` "Slice 3b Contracts" before
   any staging/publish code lands.
 
-#### 6.2 Slice 3c — staging + atomic publish (next round)
+#### 6.2 Slice 3c — staging + atomic publish (done 2026-07-25)
 
-Deferred per Q1 scope. Contracts fixed by grill-me (see `design.md`
-"Slice 3b Contracts"):
+Contracts fixed by grill-me (see `design.md` "Slice 3b Contracts"). All
+items except the §8 retrieval hard-dependency landed in this round; §8 is
+the next round boundary per Q8.
 
-- [ ] `stage_source_chunks` — writes source-owned `ChunkRecord` rows
+- [x] `stage_source_chunks` — writes source-owned `ChunkRecord` rows
   with `source_generation_id` set, `generation_id = NULL`; deletes stale
   rows by `(workspace_id, source_generation_id)`. `chunk_pk` =
   `stable_hash(workspace\0source_generation_id\0chunk_id)`,
   `document_id` slot = `source_id` (Q3, Q5).
-- [ ] `_publish_source_pointer` — new helper, same shape as
+- [x] `_publish_source_pointer` — new helper, same shape as
   `_publish_pointer` but writing `VectorPointer.source_generation_id`
-  (Q4).
-- [ ] Full `publish_source_generation(*, grant, generation, pointers,
-  tombstones=(), gc_retention=...)` — pointer/aggregate/tombstone
-  switching + source-state commit in one fenced transaction (Q6).
-- [ ] Parallel UQ `uq_chunk_source_generation` and index
-  `ix_chunk_source_active_lookup` (deferred from Q2; lands with staging).
-- [ ] `validate_source_pointers(*, source_id) -> SourcePointerAudit`
-  read-only drift probe (Q7).
-- [ ] §8 retrieval reads `source_generation_id` — hard dependency
-  triggered by source-owned pointer rows entering `vector_pointers` (Q8).
-- [ ] Validation: round-trip test for source-owned chunk staging +
-  publish; ruff/mypy/pytest; alembic upgrade/downgrade reversible.
+  and clearing `generation_id`; legacy `_publish_pointer` symmetrically clears
+  `source_generation_id` (Q4). `_activate_aggregate_revision` and
+  `_tombstone_logical_record` reused verbatim.
+- [x] Full `publish_source_generation(*, grant, generation, pointers,
+  tombstones=(), gc_retention=timedelta(hours=24))` — pointer/aggregate/
+  tombstone switching + source-state commit in one fenced transaction (Q6).
+  `pointers` is required; empty/tombstone snapshots pass `()` explicitly.
+  Publication verifies staged Chunk/pointer coverage and removed-pointer
+  tombstones before changing any active state, and rejects any tombstone that
+  is not owned by the current active generation of that source.
+- [x] Parallel UQ `uq_chunk_source_generation (workspace_id,
+  source_generation_id, chunk_id)` and index `ix_chunk_source_active_lookup
+  (workspace_id, document_id, source_generation_id)` — new Alembic revision
+  `20260725_chunk_source_constraints` after `20260725_chunk_generation_nullable`
+  (Q2, deferred-from-3b constraint now landed). `ix_chunk_source_active_lookup`
+  uses `document_id` as the source_id slot per Q5.
+  Downgrade discards only source-owned Chunk rows before the prior migration
+  restores `generation_id NOT NULL`; legacy document-owned rows are retained.
+- [x] `validate_source_pointers(*, source_id, sample_limit=50)
+  -> SourcePointerAudit` — read-only drift probe; reads
+  `sources.active_source_generation_id`, scans `vector_pointers` for rows in
+  the source domain whose `source_generation_id != active`, returns a full
+  count + separately bounded deterministic sample. Not wired into
+  `current_source_state` (Q7).
+- [ ] §8 retrieval reads `source_generation_id` — hard dependency triggered
+  by source-owned pointer rows entering `vector_pointers` (Q8). **Deferred to
+  the next round** per the Q8 boundary: slice 3c only writes source-owned
+  pointers and validates drift; retrieval still reads the document-generation
+  domain. §8 is the next large slice.
+- [x] Validation: round-trip test for source-owned chunk staging + publish;
+  ruff/mypy/pytest; alembic upgrade/downgrade reversible. 11 new tests in
+  `tests/backend/persistence/test_source_repository.py`: stage+publish with
+  pointer, wrong-source rejection, PREPARING-state requirement, idempotent
+  re-stage, missing-pointer rejection, document/source pointer-domain transfer,
+  drift count beyond the sample limit, unknown source, tombstone coverage,
+  cross-source tombstone rejection, and data-bearing downgrade/re-upgrade.
 
 ### 7. Atomic Direct and Graph Publication
 

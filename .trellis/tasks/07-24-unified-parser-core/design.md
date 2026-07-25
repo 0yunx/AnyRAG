@@ -175,9 +175,11 @@ belongs to exactly one generation domain (document or source), never both.
 `generation_id`, only `(workspace, vector_kind, logical_id)` keys and
 aggregate revisions. A single new `_publish_source_pointer` is added,
 structurally identical to `_publish_pointer` but writing
-`VectorPointer.source_generation_id` instead of `generation_id` (and leaving
-`generation_id` NULL or untouched). No source variants of the other two
-helpers: they would be byte-for-byte duplicates.
+`VectorPointer.source_generation_id` instead of `generation_id` and clearing
+`generation_id`. The legacy `_publish_pointer` symmetrically clears
+`source_generation_id`, so one pointer belongs to exactly one generation
+domain. No source variants of the other two helpers: they would be
+byte-for-byte duplicates.
 
 **Q5 — `chunk_pk` hash key.** Source-owned chunk primary key is
 `stable_hash(f"{workspace_id}\0{source_generation_id}\0{chunk_id}")`. The
@@ -196,12 +198,19 @@ timedelta(hours=24))`, structurally parallel to `publish_generation`. Body:
 `sources.active_source_generation_id` / version / parser / schema identity
 and set `source_generations.state = "COMMITTED"`. Pointer switching and
 source-state commit share one fenced transaction (no split-step variant).
+`pointers` remains required; empty/tombstone snapshots pass `()` explicitly.
+Before mutation, publication verifies staged Chunk count/IDs against Chunk
+pointers, rejects duplicate/conflicting operations, and requires every removed
+active source pointer to appear in `tombstones`. Every tombstone must also name
+a pointer owned by that same active source generation; a source publication
+cannot delete another source's pointer by supplying an extra tombstone.
 
 **Q7 — Active-pointer validation read.** `validate_source_pointers(*,
 source_id) -> SourcePointerAudit` is a read-only probe: reads
 `sources.active_source_generation_id`, scans `vector_pointers` for rows
 in the source domain whose `source_generation_id != active`, returns a
-drift count plus a sample. It does not repair; repair stays with
+full drift count plus a separately bounded, deterministically ordered sample.
+It does not repair; repair stays with
 `recover_abandoned_source_generations` (slice 3a) or manual intervention.
 Not wired into `current_source_state` (that stays a lightweight metadata
 read). This contract is recorded here; the code lands in the same round as
@@ -217,6 +226,38 @@ when source-owned pointers first enter `vector_pointers`, and retrieval
 must learn to read `source_generation_id`. Coupling the schema migration to
 retrieval changes would fuse two independently verifiable increments; the
 boundary is kept sharp.
+
+### Slice 3c Implementation Notes (2026-07-25)
+
+`stage_source_chunks`, the full `publish_source_generation`, `_publish_source_pointer`,
+`validate_source_pointers`, and the parallel `uq_chunk_source_generation` /
+`ix_chunk_source_active_lookup` constraints all landed in this round, matching
+the Q2-Q7 contracts verbatim. Three clarifications worth recording:
+
+- **`ix_chunk_source_active_lookup` column choice.** The index is on
+  `(workspace_id, document_id, source_generation_id)`, not
+  `(workspace_id, source_id, source_generation_id)`. There is no `source_id`
+  column on `chunks`; per Q5 the `document_id` slot holds `source_id` for
+  source-owned rows, so the index serves active-generation chunk lookups keyed
+  by `(workspace, source_id, active_source_generation_id)`. Document-owned rows
+  carry `NULL source_generation_id` and never match this lookup path.
+- **Publication completeness and pointer ownership.** `pointers` remains a
+  required argument; zero-Chunk and tombstone snapshots pass `()` explicitly.
+  The publish transaction compares staged Chunk count/IDs with Chunk pointer
+  count/IDs, rejects duplicate or conflicting pointer operations, and requires
+  removed active source pointers to be tombstoned while rejecting tombstones
+  outside that active source generation. `_publish_source_pointer` clears
+  legacy `generation_id`, while `_publish_pointer` clears
+  `source_generation_id`, preventing one row from remaining active in both
+  generation domains.
+- **§8 retrieval hard-dependency boundary (Q8) preserved.** Slice 3c writes
+  source-owned pointer rows into `vector_pointers` but does NOT teach retrieval
+  to read `source_generation_id`. Retrieval still reads the
+  `document_generations` domain. The §8 hard-dependency point is now live
+  (source-owned pointer rows exist after `publish_source_generation`), so the
+  next round MUST teach retrieval to filter by the active source generation
+  before enabling the source-owned read path.
+
 ### State Machine
 
 Concurrency boundary: concurrent uploads for the same `workspace_id + source_id` must serialize — a later request waits or fails and must not interleave generation writes — while uploads for different `source_id` values may proceed in parallel. The lease/fencing steps below enforce this.
@@ -262,6 +303,12 @@ Errors retain chained causes internally but expose safe stage codes. Logs may in
 5. Require all items to succeed before switching the single active read path. The objective all-passed gate requires all four: (a) every migration item is `committed`; (b) source/document/chunk counts match the pre-migration counts exactly; (c) the Markdown golden regression passes; (d) there is no `FAILED` source generation. During the maintenance window the migration exposes per-source status, a progress count and a failed-source list so operators can locate failures.
 6. Leave old application tables and vector collections intact. A failed migration remains in maintenance and resumes, or the deployment selects the previous code/read path. There is no normal-operation dual-read or dual-write.
 7. Deletion of legacy storage and compatibility code is a separate, explicitly reviewed cleanup task.
+
+The slice 3c migration downgrade discards only source-owned Chunk rows
+(`generation_id IS NULL` with a non-NULL `source_generation_id`) before the
+slice 3b downgrade restores `chunks.generation_id` to NOT NULL. Legacy
+document-generation Chunk rows remain intact; the previous code cannot consume
+the discarded source-owned rows.
 
 ## Test Strategy
 

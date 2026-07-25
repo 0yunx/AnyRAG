@@ -197,7 +197,19 @@ class ChunkRecord(Base):
         UniqueConstraint(
             "workspace_id", "generation_id", "chunk_id", name="uq_chunk_generation_id"
         ),
+        UniqueConstraint(
+            "workspace_id",
+            "source_generation_id",
+            "chunk_id",
+            name="uq_chunk_source_generation",
+        ),
         Index("ix_chunk_active_lookup", "workspace_id", "document_id", "generation_id"),
+        Index(
+            "ix_chunk_source_active_lookup",
+            "workspace_id",
+            "document_id",
+            "source_generation_id",
+        ),
     )
 
     chunk_pk: Mapped[str] = mapped_column(String(255), primary_key=True)

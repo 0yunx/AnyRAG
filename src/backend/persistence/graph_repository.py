@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from backend.core.contracts import MarkdownChunk
+from backend.core.documents import Chunk
 from backend.core.graph import (
     DEFAULT_WORKSPACE_ID,
     EntityEvidence,
@@ -196,6 +197,20 @@ class ActiveSourceState:
     chunking_policy_identity: str | None
     collection_identity: str | None
     status: str | None
+
+
+@dataclass(frozen=True)
+class SourcePointerAudit:
+    """Read-only drift probe for source-owned vector pointers (Q7 contract).
+
+    Counts pointers in the source domain whose ``source_generation_id`` differs
+    from the active source generation, plus a bounded sample. Repair stays
+    with ``recover_abandoned_source_generations`` or manual intervention.
+    """
+    source_id: str
+    active_source_generation_id: str | None
+    drift_count: int
+    drifted_sample: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -1127,6 +1142,79 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read source state.") from error
 
+    async def validate_source_pointers(
+        self, *, source_id: str, sample_limit: int = 50
+    ) -> SourcePointerAudit:
+        """Read-only drift probe for source-owned vector pointers (Q7).
+
+        Reads ``sources.active_source_generation_id`` then scans
+        ``vector_pointers`` for rows whose ``source_generation_id`` belongs to
+        this source but differs from the active generation. Returns a drift
+        count plus a bounded sample. Does not repair; repair stays with
+        ``recover_abandoned_source_generations`` or manual intervention. Not
+        wired into ``current_source_state`` (that stays a lightweight
+        metadata read).
+        """
+        if sample_limit < 0:
+            raise ValueError("Sample limit must be non-negative.")
+        try:
+            async with self._sessions() as session:
+                source = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == source_id,
+                    )
+                )
+                active_sg_id = (
+                    source.active_source_generation_id
+                    if source is not None and source.workspace_id == self.workspace_id
+                    else None
+                )
+                source_generation_ids = select(
+                    SourceGeneration.source_generation_id
+                ).where(
+                    SourceGeneration.workspace_id == self.workspace_id,
+                    SourceGeneration.source_id == source_id,
+                )
+                drift_predicates = (
+                    VectorPointer.workspace_id == self.workspace_id,
+                    VectorPointer.source_generation_id.in_(source_generation_ids),
+                    VectorPointer.source_generation_id != active_sg_id,
+                )
+                drift_count = (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(VectorPointer)
+                        .where(*drift_predicates)
+                    )
+                    or 0
+                )
+                drift_rows = (
+                    await session.execute(
+                        select(
+                            VectorPointer.source_generation_id,
+                            VectorPointer.vector_kind,
+                            VectorPointer.logical_id,
+                        )
+                        .where(*drift_predicates)
+                        .order_by(
+                            VectorPointer.vector_kind,
+                            VectorPointer.logical_id,
+                            VectorPointer.source_generation_id,
+                        )
+                        .limit(sample_limit)
+                    )
+                ).all()
+                sample = tuple(
+                    f"{r[1]}:{r[2]}->{r[0]}"
+                    for r in drift_rows
+                )
+                return SourcePointerAudit(source_id, active_sg_id, drift_count, sample)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError(
+                "SQL could not validate source pointers."
+            ) from error
+
     async def begin_source_generation(
         self,
         *,
@@ -1253,21 +1341,105 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not transition the source generation.") from error
 
+    async def stage_source_chunks(
+        self,
+        *,
+        generation: SourceGenerationSnapshot,
+        chunks: Sequence[Chunk],
+    ) -> None:
+        """Stage source-owned ``Chunk`` rows for one source generation.
+
+        Slice 3c contract (Q3/Q5, grill-me 2026-07-25): deletes stale rows by
+        ``(workspace_id, source_generation_id)`` then writes one
+        ``ChunkRecord`` per shared ``Chunk``. Each row writes
+        ``source_generation_id = sg_id`` and leaves ``generation_id = NULL``
+        (the document-generation domain is untouched). The ``document_id``
+        slot is filled with ``source_id`` per the source-key convention (Q5),
+        so ``ix_chunk_source_active_lookup (workspace_id, document_id,
+        source_generation_id)`` serves active-generation chunk lookups keyed by
+        source. The row pk is ``stable_hash(workspace\0sg_id\0chunk_id)``,
+        disjoint from the document-path pk namespace by construction.
+        Mirrors ``store_chunks`` structure; the source path emits
+        ``SourceGenerationSnapshot``-owned rows only.
+        """
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                row = await self._source_generation_for_update(session, generation)
+                if row.state != "PREPARING":
+                    raise GenerationStateConflictError(
+                        "Source chunk staging requires a PREPARING source generation."
+                    )
+                await session.execute(
+                    delete(ChunkRecord).where(
+                        ChunkRecord.workspace_id == self.workspace_id,
+                        ChunkRecord.source_generation_id == generation.source_generation_id,
+                    )
+                )
+                for chunk in chunks:
+                    if chunk.source_id != generation.source_id:
+                        raise GraphMetadataStoreError(
+                            "A staged chunk belongs to another source."
+                        )
+                    session.add(
+                        ChunkRecord(
+                            chunk_pk=stable_hash(
+                                f"{self.workspace_id}\0{generation.source_generation_id}\0{chunk.chunk_id}"
+                            ),
+                            workspace_id=self.workspace_id,
+                            generation_id=None,
+                            document_id=generation.source_id,
+                            chunk_id=chunk.chunk_id,
+                            chunk_index=chunk.chunk_index,
+                            token_count=chunk.token_count,
+                            heading_path=json.dumps(
+                                chunk.heading_path, ensure_ascii=False, separators=(",", ":")
+                            ),
+                            start_offset=chunk.start_offset,
+                            end_offset=chunk.end_offset,
+                            text=chunk.text,
+                            source_path=chunk.source_path,
+                            content_hash=chunk.content_hash,
+                            source_generation_id=generation.source_generation_id,
+                            created_at=now,
+                        )
+                    )
+                row.expected_chunk_count = len(chunks)
+                row.updated_at = now
+        except (
+            GenerationStateConflictError,
+            GraphMetadataStoreError,
+            StaleFencingTokenError,
+        ):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not stage source chunks.") from error
+
     async def publish_source_generation(
         self,
         *,
         grant: SourceLeaseGrant,
         generation: SourceGenerationSnapshot,
+        pointers: Sequence[VectorPointerUpdate],
+        tombstones: Sequence[VectorTombstone] = (),
+        gc_retention: timedelta = timedelta(hours=24),
     ) -> SourceGenerationSnapshot:
-        """Atomically advance source active pointers and commit the generation.
+        """Atomically switch source-owned pointers and commit the generation.
 
-        Minimal 3a form: advances ``sources.active_source_generation_id`` and the
-        source version/parser/schema identity, and commits the
-        ``source_generations`` row in one fenced transaction. Chunk, entity,
-        relation and vector_pointer staging and tombstone switching land in a
-        follow-up slice (3b) once ``chunks.generation_id`` is nullable and
-        retrieval consumes the source generation; this method never mutates
-        those tables.
+        Slice 3c full form (Q6, grill-me 2026-07-25): structurally parallel to
+        ``publish_generation``. For each pointer: ``_publish_source_pointer``
+        (writes ``VectorPointer.source_generation_id``, leaves
+        ``generation_id`` NULL) + ``_activate_aggregate_revision`` (reused
+        verbatim per Q4 — it only touches ``(workspace, vector_kind,
+        logical_id)`` keys and aggregate revisions, never ``generation_id``).
+        For each tombstone: ``_tombstone_logical_record`` (reused verbatim).
+        Then atomically advance ``sources.active_source_generation_id`` /
+        version / parser / schema identity and set
+        ``source_generations.state = COMMITTED``. Pointer switching and
+        source-state commit share one fenced transaction (Q6: no split-step
+        variant). Empty and tombstone snapshots pass ``pointers=()``
+        explicitly; non-empty snapshots must publish exactly one chunk pointer
+        for every staged chunk.
         """
         now = datetime.now(timezone.utc)
         try:
@@ -1286,6 +1458,83 @@ class AsyncGraphRepository:
                 )
                 if source is None:
                     raise GraphMetadataStoreError("The source state is unavailable.")
+                staged_chunk_ids = set(
+                    await session.scalars(
+                        select(ChunkRecord.chunk_id).where(
+                            ChunkRecord.workspace_id == self.workspace_id,
+                            ChunkRecord.source_generation_id
+                            == generation.source_generation_id,
+                        )
+                    )
+                )
+                chunk_pointer_ids = tuple(
+                    pointer.logical_id for pointer in pointers if pointer.kind == "chunk"
+                )
+                pointer_keys = tuple((pointer.kind, pointer.logical_id) for pointer in pointers)
+                tombstone_keys = tuple(
+                    (tombstone.kind, tombstone.logical_id) for tombstone in tombstones
+                )
+                if (
+                    len(staged_chunk_ids) != row.expected_chunk_count
+                    or len(chunk_pointer_ids) != row.expected_chunk_count
+                    or set(chunk_pointer_ids) != staged_chunk_ids
+                ):
+                    raise GenerationStateConflictError(
+                        "Source chunk pointers do not match the staged source chunks."
+                    )
+                if (
+                    len(pointer_keys) != len(set(pointer_keys))
+                    or len(tombstone_keys) != len(set(tombstone_keys))
+                    or set(pointer_keys) & set(tombstone_keys)
+                ):
+                    raise GenerationStateConflictError(
+                        "Source publication contains duplicate or conflicting pointer operations."
+                    )
+                if row.tombstone and pointers:
+                    raise GenerationStateConflictError(
+                        "Tombstone source generations cannot publish active pointers."
+                    )
+                active_pointer_keys: set[tuple[str, str]] = set()
+                if source.active_source_generation_id is not None:
+                    active_pointer_rows = await session.execute(
+                        select(VectorPointer.vector_kind, VectorPointer.logical_id).where(
+                            VectorPointer.workspace_id == self.workspace_id,
+                            VectorPointer.source_generation_id
+                            == source.active_source_generation_id,
+                        )
+                    )
+                    active_pointer_keys = {
+                        (vector_kind, logical_id)
+                        for vector_kind, logical_id in active_pointer_rows
+                    }
+                unexpected_tombstones = set(tombstone_keys) - active_pointer_keys
+                if unexpected_tombstones:
+                    raise GenerationStateConflictError(
+                        "Source publications may only tombstone active pointers owned by this source."
+                    )
+                missing_tombstones = (
+                    active_pointer_keys - set(pointer_keys) - set(tombstone_keys)
+                )
+                if missing_tombstones:
+                    raise GenerationStateConflictError(
+                        "Removed source pointers must be tombstoned before publication."
+                    )
+                for pointer in pointers:
+                    await self._publish_source_pointer(
+                        session,
+                        pointer=pointer,
+                        source_generation_id=generation.source_generation_id,
+                        now=now,
+                        gc_retention=gc_retention,
+                    )
+                    await self._activate_aggregate_revision(session, pointer=pointer, now=now)
+                for tombstone in tombstones:
+                    await self._tombstone_logical_record(
+                        session,
+                        tombstone=tombstone,
+                        now=now,
+                        gc_retention=gc_retention,
+                    )
                 source.active_source_generation_id = generation.source_generation_id
                 source.current_source_version = row.source_version
                 source.current_content_hash = row.content_hash
@@ -2772,6 +3021,7 @@ class AsyncGraphRepository:
                     physical_id=pointer.physical_id,
                     aggregate_revision=pointer.aggregate_revision,
                     generation_id=generation_id,
+                    source_generation_id=None,
                     updated_at=now,
                 )
             )
@@ -2779,6 +3029,75 @@ class AsyncGraphRepository:
             row.physical_id = pointer.physical_id
             row.aggregate_revision = pointer.aggregate_revision
             row.generation_id = generation_id
+            row.source_generation_id = None
+            row.updated_at = now
+
+    async def _publish_source_pointer(
+        self,
+        session: AsyncSession,
+        *,
+        pointer: VectorPointerUpdate,
+        source_generation_id: str,
+        now: datetime,
+        gc_retention: timedelta,
+    ) -> None:
+        """Source-domain variant of ``_publish_pointer`` (Q4, grill-me 2026-07-25).
+
+        Structurally identical to ``_publish_pointer`` but writes
+        ``VectorPointer.source_generation_id`` and clears ``generation_id``.
+        The two other publication helpers
+        (``_activate_aggregate_revision`` and ``_tombstone_logical_record``)
+        are reused verbatim because they only touch
+        ``(workspace, vector_kind, logical_id)`` keys and aggregate revisions,
+        never ``generation_id``; source variants of those would be
+        byte-for-byte duplicates (Q4).
+        """
+        row = await session.scalar(
+            select(VectorPointer)
+            .where(
+                VectorPointer.workspace_id == self.workspace_id,
+                VectorPointer.vector_kind == pointer.kind,
+                VectorPointer.logical_id == pointer.logical_id,
+            )
+            .with_for_update()
+        )
+        if row is not None and row.physical_id != pointer.physical_id:
+            session.add(
+                GcJob(
+                    job_id=uuid4().hex,
+                    workspace_id=self.workspace_id,
+                    vector_kind=pointer.kind,
+                    logical_id=pointer.logical_id,
+                    physical_id=row.physical_id,
+                    state="GC_PENDING",
+                    retry_count=0,
+                    next_retry_at=None,
+                    error_code=None,
+                    eligible_at=now + gc_retention,
+                    rollback_protected=True,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        if row is None:
+            session.add(
+                VectorPointer(
+                    pointer_id=uuid4().hex,
+                    workspace_id=self.workspace_id,
+                    vector_kind=pointer.kind,
+                    logical_id=pointer.logical_id,
+                    physical_id=pointer.physical_id,
+                    aggregate_revision=pointer.aggregate_revision,
+                    generation_id=None,
+                    source_generation_id=source_generation_id,
+                    updated_at=now,
+                )
+            )
+        else:
+            row.physical_id = pointer.physical_id
+            row.aggregate_revision = pointer.aggregate_revision
+            row.generation_id = None
+            row.source_generation_id = source_generation_id
             row.updated_at = now
 
     async def _activate_aggregate_revision(
