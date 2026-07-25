@@ -1344,3 +1344,82 @@ publisher landed in session 24 without composition wiring.
 - Then §7 (Active Visibility and Retrieval), §8 (crash matrix), §9
   (Reindex Migration and Cutover), §10 (remove Markdown-specific
   boundaries).
+
+## 2026-07-25 — unified-parser-core: slice 3b nullable migration + design contracts (grill-me)
+
+### Changes
+
+- `migrations/versions/20260725_chunk_generation_nullable.py` (new): one
+  Alembic revision after `20260724_unified_parser_sources` making
+  `chunks.generation_id` nullable while retaining the
+  `document_generations.generation_id` FK (NULL now allowed). Uses
+  `op.batch_alter_table(recreate="always")` + `alter_column(nullable=True)`,
+  matching the `20260719_workspace_document_identity` batch pattern.
+  Downgrade restores NOT NULL (safe while no source-owned rows exist).
+- `src/backend/persistence/models.py`: `ChunkRecord.generation_id` changed
+  from `Mapped[str]`/`nullable=False` to `Mapped[str | None]`/`nullable=True`
+  to keep metadata aligned with the migration.
+- `design.md`: new `### Slice 3b Contracts` subsection under
+  Source-Level Publication recording the grill-me Q2–Q8 decisions
+  (migration shape, staging column strategy, helper reuse vs variants,
+  chunk_pk hash key, publish signature, active-pointer validation read,
+  §8 retrieval dependency boundary).
+- `implement.md` step 6: added `#### 6.1 Slice 3b` (nullable migration +
+  contracts — done) and `#### 6.2 Slice 3c` (staging + atomic publish +
+  validation read + retrieval — deferred, contracts fixed).
+
+### Decisions (grill-me, 2026-07-25)
+
+- Q2: nullable migration changes only `chunks.generation_id`; no parallel
+  UQ/index (those land with `stage_source_chunks`).
+- Q3: source-owned chunks write `source_generation_id`, leave
+  `generation_id = NULL`; delete-stale by `(workspace_id,
+  source_generation_id)`.
+- Q4: `_activate_aggregate_revision` and `_tombstone_logical_record` reused
+  verbatim (they never touch generation_id); only `_publish_source_pointer`
+  is new (writes `VectorPointer.source_generation_id`). Corrects the
+  handoff's "three source-keyed variants" overstatement.
+- Q5: source-owned `chunk_pk = stable_hash(workspace\0source_generation_id\
+  0chunk_id)`; `document_id` slot filled with `source_id`.
+- Q6: `publish_source_generation(*, grant, generation, pointers,
+  tombstones=(), gc_retention=...)` parallel to `publish_generation`;
+  pointer/aggregate/tombstone switching + source-state commit in one fenced
+  transaction.
+- Q7: `validate_source_pointers(*, source_id) -> SourcePointerAudit`
+  read-only drift probe; not wired into `current_source_state`; lands with
+  staging code next round.
+- Q8: nullable migration ships with zero retrieval dependency; §8 hard
+  dependency triggers only when source-owned pointers first enter
+  `vector_pointers` (next round's `publish_source_generation` full +
+  `stage_source_chunks`).
+
+### Verification
+
+- `ruff check src migrations` — all passed.
+- `mypy src` — 77 files, success.
+- `alembic heads` — single head `20260725_chunk_generation_nullable`.
+- Migration reversibility (upgrade head -> downgrade to
+  `20260721_markdown_chunk_metadata` -> re-upgrade head) verified on temp
+  SQLite.
+- Post-upgrade introspection: `chunks.generation_id` nullable=True,
+  `chunks.source_generation_id` nullable=True.
+- `pytest tests/backend/persistence -q` — 17 passed.
+- `pytest tests/backend -q` — 322 passed.
+
+### Known constraints carried forward
+
+- No source-owned chunk/pointer rows exist yet (no staging code), so the
+  nullable column carries no data and retrieval is unaffected — the §8
+  dependency boundary (Q8) is intentionally sharp.
+- Slice 3c (staging + atomic publish + validation + retrieval) is the next
+  large round; contracts are fixed in `design.md` "Slice 3b Contracts" so
+  implementation can proceed without re-litigating design.
+
+### Next
+
+- Slice 3c: implement `stage_source_chunks`, `_publish_source_pointer`,
+  full `publish_source_generation`, parallel chunk UQ/index
+  (`uq_chunk_source_generation`, `ix_chunk_source_active_lookup`),
+  `validate_source_pointers`, and §8 retrieval reading
+  `source_generation_id`. Then §7 (Active Visibility and Retrieval), §9
+  (Reindex Migration and Cutover), §10 (remove Markdown-specific boundaries).

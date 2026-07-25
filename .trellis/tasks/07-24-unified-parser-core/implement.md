@@ -101,6 +101,39 @@ High-risk files:
 - `src/backend/workflows/reindex_runtime.py`
 
 Rollback point: previous tables and collections remain intact; failed new generations never become active.
+#### 6.1 Slice 3b — nullable migration + contracts (this commit)
+
+- [x] New Alembic revision `20260725_chunk_generation_nullable` after
+  `20260724_unified_parser_sources` making `chunks.generation_id` nullable
+  (FK retained, NULL allowed). Additive only; no parallel UQ/index added.
+- [x] Record Q2–Q8 decisions in `design.md` "Slice 3b Contracts" before
+  any staging/publish code lands.
+
+#### 6.2 Slice 3c — staging + atomic publish (next round)
+
+Deferred per Q1 scope. Contracts fixed by grill-me (see `design.md`
+"Slice 3b Contracts"):
+
+- [ ] `stage_source_chunks` — writes source-owned `ChunkRecord` rows
+  with `source_generation_id` set, `generation_id = NULL`; deletes stale
+  rows by `(workspace_id, source_generation_id)`. `chunk_pk` =
+  `stable_hash(workspace\0source_generation_id\0chunk_id)`,
+  `document_id` slot = `source_id` (Q3, Q5).
+- [ ] `_publish_source_pointer` — new helper, same shape as
+  `_publish_pointer` but writing `VectorPointer.source_generation_id`
+  (Q4).
+- [ ] Full `publish_source_generation(*, grant, generation, pointers,
+  tombstones=(), gc_retention=...)` — pointer/aggregate/tombstone
+  switching + source-state commit in one fenced transaction (Q6).
+- [ ] Parallel UQ `uq_chunk_source_generation` and index
+  `ix_chunk_source_active_lookup` (deferred from Q2; lands with staging).
+- [ ] `validate_source_pointers(*, source_id) -> SourcePointerAudit`
+  read-only drift probe (Q7).
+- [ ] §8 retrieval reads `source_generation_id` — hard dependency
+  triggered by source-owned pointer rows entering `vector_pointers` (Q8).
+- [ ] Validation: round-trip test for source-owned chunk staging +
+  publish; ruff/mypy/pytest; alembic upgrade/downgrade reversible.
+
 ### 7. Atomic Direct and Graph Publication
 
 - [ ] Move source lease/generation coordination above individual logical documents.

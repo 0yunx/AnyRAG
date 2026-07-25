@@ -202,8 +202,8 @@ class ChunkRecord(Base):
 
     chunk_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
     workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
-    generation_id: Mapped[str] = mapped_column(
-        ForeignKey("document_generations.generation_id"), nullable=False
+    generation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("document_generations.generation_id"), nullable=True
     )
     document_id: Mapped[str] = mapped_column(String(255), nullable=False)
     chunk_id: Mapped[str] = mapped_column(String(255), nullable=False)

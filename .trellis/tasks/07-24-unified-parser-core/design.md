@@ -146,6 +146,77 @@ Existing logical document and Chunk rows are attached to a source generation. Ex
 
 Reindex job items become source-owned internally. Because Markdown is one source to one document, the existing reindex API still accepts and returns `document_id`; the service resolves it to `source_id` before claiming work.
 
+### Slice 3b Contracts
+
+Resolved by grill-me on 2026-07-25. These decisions govern the deferred
+slice 3b (`stage_source_chunks`, full atomic `publish_source_generation`,
+active-pointer validation reads). The nullable migration in this commit
+ships independently of these contracts; they land with the staging code.
+
+**Q2 — Migration shape.** The nullable migration does exactly one thing:
+make `chunks.generation_id` nullable while keeping the
+`document_generations.generation_id` foreign key (NULL now allowed).
+No parallel unique constraint or lookup index for source-owned chunks is
+added in this migration; `uq_chunk_source_generation (workspace_id,
+source_generation_id, chunk_id)` and `ix_chunk_source_active_lookup
+(workspace_id, source_id, source_generation_id)` land together with
+`stage_source_chunks` in the next round. Existing `uq_chunk_generation_id`
+and `ix_chunk_active_lookup` stay untouched (additive; the document path
+keeps working through §9 cutover).
+
+**Q3 — Staging column strategy.** A source-owned `ChunkRecord` writes
+`source_generation_id = sg_id` and leaves `generation_id = NULL`. `stage_source_chunks`
+deletes stale rows by `(workspace_id, source_generation_id)` before writing,
+mirroring `store_chunks`'s `(workspace_id, generation_id)` delete. A row
+belongs to exactly one generation domain (document or source), never both.
+
+**Q4 — Helper reuse vs variants.** `_activate_aggregate_revision` and
+`_tombstone_logical_record` are reused verbatim — they never touch
+`generation_id`, only `(workspace, vector_kind, logical_id)` keys and
+aggregate revisions. A single new `_publish_source_pointer` is added,
+structurally identical to `_publish_pointer` but writing
+`VectorPointer.source_generation_id` instead of `generation_id` (and leaving
+`generation_id` NULL or untouched). No source variants of the other two
+helpers: they would be byte-for-byte duplicates.
+
+**Q5 — `chunk_pk` hash key.** Source-owned chunk primary key is
+`stable_hash(f"{workspace_id}\0{source_generation_id}\0{chunk_id}")`. The
+`document_id`-slot on the row is filled with `source_id` per the source-key
+convention. The document path keeps `stable_hash(f"{workspace_id}\0{generation_id}\0{chunk_id}")`,
+so the two pk namespaces are disjoint by construction (document ids and
+source-generation ids are independent uuid hex spaces).
+
+**Q6 — `publish_source_generation` full signature.** Extended to
+`publish_source_generation(*, grant: SourceLeaseGrant, generation:
+SourceGenerationSnapshot, pointers: Sequence[VectorPointerUpdate],
+tombstones: Sequence[VectorTombstone] = (), gc_retention: timedelta =
+timedelta(hours=24))`, structurally parallel to `publish_generation`. Body:
+`for pointer: _publish_source_pointer(...) + _activate_aggregate_revision(...)`,
+`for tombstone: _tombstone_logical_record(...)`, then atomically advance
+`sources.active_source_generation_id` / version / parser / schema identity
+and set `source_generations.state = "COMMITTED"`. Pointer switching and
+source-state commit share one fenced transaction (no split-step variant).
+
+**Q7 — Active-pointer validation read.** `validate_source_pointers(*,
+source_id) -> SourcePointerAudit` is a read-only probe: reads
+`sources.active_source_generation_id`, scans `vector_pointers` for rows
+in the source domain whose `source_generation_id != active`, returns a
+drift count plus a sample. It does not repair; repair stays with
+`recover_abandoned_source_generations` (slice 3a) or manual intervention.
+Not wired into `current_source_state` (that stays a lightweight metadata
+read). This contract is recorded here; the code lands in the same round as
+`stage_source_chunks`, since only then are there real source-owned pointer
+rows to audit.
+
+**Q8 — §8 retrieval dependency boundary.** The nullable migration in this
+commit ships with zero retrieval dependency: it produces no source-owned
+rows, so retrieval (still reading the `document_generations` domain) is
+unaffected. The §8 hard dependency point is precisely when the next round
+lands `publish_source_generation` (full) + `stage_source_chunks` — that is
+when source-owned pointers first enter `vector_pointers`, and retrieval
+must learn to read `source_generation_id`. Coupling the schema migration to
+retrieval changes would fuse two independently verifiable increments; the
+boundary is kept sharp.
 ### State Machine
 
 Concurrency boundary: concurrent uploads for the same `workspace_id + source_id` must serialize — a later request waits or fails and must not interleave generation writes — while uploads for different `source_id` values may proceed in parallel. The lease/fencing steps below enforce this.
