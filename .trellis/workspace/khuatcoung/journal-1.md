@@ -1278,3 +1278,69 @@ publisher landed in session 24 without composition wiring.
 
 
 
+
+## 2026-07-25 — unified-parser-core: source-level persistence slice 3a (step 6 ports + tests)
+
+### Changes
+
+- `src/backend/persistence/graph_repository.py`: imported
+  `SourceState`/`SourceGeneration`/`SourceLease`; added
+  `SourceLeaseConflictError`, `SourceLeaseGrant`,
+  `SourceGenerationSnapshot`, `ActiveSourceState` dataclasses; added 9
+  methods on `AsyncGraphRepository` mirroring the existing
+  document-generation ports:
+  `acquire_source_lease`/`release_source_lease`/`current_source_state`/
+  `begin_source_generation`/`transition_source_generation`/
+  `publish_source_generation`/`mark_source_generation_failed`/
+  `recover_abandoned_source_generations` plus helpers
+  `_assert_source_lease`/`_source_generation_for_update`.
+- `tests/backend/persistence/test_source_repository.py` (new): 4 SQL
+  round-trip tests — lease lifecycle + conflict, generation publish
+  round-trip, failure + recovery, workspace isolation. Reuses the
+  `_upgrade(database_url)` + `alembic.command.upgrade` +
+  `asyncio.run(scenario)` pattern from `test_graph_repository.py`.
+- `implement.md` step 6 annotated with the 3a/3b split: items 1, 2, 5
+  marked `[x]`, item 3 marked `[~]` (3a done, 3b deferred), item 4
+  (reindex ownership) deferred to §9.
+
+### Verification
+
+- `ruff check src tests` — all passed.
+- `mypy src` — 77 files, success (mypy config `files = ["src"]`).
+- `pytest tests/backend/persistence -q` — 17 passed.
+- `pytest tests/backend -q` — 322 passed (was 318 + 4 new).
+- `alembic heads` — `20260724_unified_parser_sources` (head).
+- Migration reversibility (upgrade/downgrade/re-upgrade) verified on
+  temp SQLite in the models+migration session (`f0c61e4`).
+
+### Known constraints carried forward
+
+- `chunks.generation_id` is NOT NULL FK → `document_generations`,
+  which blocks source-owned chunk writes. `stage_source_chunks` and
+  the full atomic publish (pointer/aggregate/tombstone switching) are
+  therefore deferred to **slice 3b**, which must first make
+  `generation_id` nullable (additive schema change). This is why
+  slice 3a's `publish_source_generation` is minimal: it advances
+  `sources`/`source_generations` state only and does NOT mutate
+  `chunks`/`entities`/`relations`/`vector_pointers`.
+- `source_generation_id` is a soft ref (nullable, no FK) on the four
+  logical-record tables, matching the existing
+  `vector_pointers.generation_id` convention — chosen deliberately
+  to keep the migration additive and avoid FK churn during the
+  coexistence window.
+- Active-pointer validation reads and the document→source reindex
+  ownership cutover still land in §9; slice 3a does not change
+  retrieval-time visibility.
+
+### Next
+
+- Slice 3b: new Alembic revision making `chunks.generation_id`
+  nullable; implement `stage_source_chunks` (shared `Chunk` from
+  `backend.core.documents`, writes `source_generation_id`); implement
+  the full atomic publish via source-keyed variants of
+  `_publish_pointer`/`_activate_aggregate_revision`/
+  `_tombstone_logical_record`; implement active-pointer validation
+  reads. Depends on §8 retrieval consuming source generations.
+- Then §7 (Active Visibility and Retrieval), §8 (crash matrix), §9
+  (Reindex Migration and Cutover), §10 (remove Markdown-specific
+  boundaries).

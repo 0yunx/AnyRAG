@@ -84,11 +84,13 @@ Likely files:
 
 ### 6. Source-Level Persistence
 
-- [ ] Add an Alembic revision after `20260721_markdown_chunk_metadata` for sources, source generations/leases and source-generation ownership of logical documents/chunks.
-- [ ] Keep the migration additive; do not drop legacy structures.
-- [ ] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation.
-- [ ] Change internal reindex ownership from document to source while preserving current Markdown API projections.
-- [ ] Test upgrade from the previous head and SQL round trips for Parser/provenance/table state.
+> Progress split into **3a** (done: committed `f0c61e4` models + uncommitted ports/tests) and **3b** (deferred — depends on making `chunks.generation_id` nullable and on §8 retrieval consuming source generations).
+
+- [x] Add an Alembic revision after `20260721_markdown_chunk_metadata` for sources, source generations/leases and source-generation ownership of logical documents/chunks. *(3a: migration `20260724_unified_parser_sources` — `sources`/`source_generations`/`source_leases` + nullable `source_generation_id` on `chunks`/`entities`/`relations`/`vector_pointers`.)*
+- [x] Keep the migration additive; do not drop legacy structures. *(3a: `document_generations`/`document_leases` retained; upgrade/downgrade/re-upgrade verified on temp SQLite.)*
+- [~] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation. *(3a done: `acquire_source_lease`/`release_source_lease`/`current_source_state`/`begin_source_generation`/`transition_source_generation`/`publish_source_generation` (minimal — advances `sources`/`source_generations` state only)/`mark_source_generation_failed`/`recover_abandoned_source_generations` + SQL round-trip tests. **3b deferred:** `stage_source_chunks`, full atomic publish (pointer/aggregate/tombstone switching via source-keyed variants of `_publish_pointer`/`_activate_aggregate_revision`/`_tombstone_logical_record`), active-pointer validation reads.)*
+- [ ] Change internal reindex ownership from document to source while preserving current Markdown API projections. *(Deferred to §9 — reindex cutover is where document→source ownership actually lands.)*
+- [x] Test upgrade from the previous head and SQL round trips for Parser/provenance/table state. *(3a: 4 new `tests/backend/persistence/test_source_repository.py` — lease lifecycle+conflict, generation publish round-trip, failure+recovery, workspace isolation; persistence 17 passed, backend 322 passed.)*
 
 High-risk files:
 
@@ -99,7 +101,6 @@ High-risk files:
 - `src/backend/workflows/reindex_runtime.py`
 
 Rollback point: previous tables and collections remain intact; failed new generations never become active.
-
 ### 7. Atomic Direct and Graph Publication
 
 - [ ] Move source lease/generation coordination above individual logical documents.

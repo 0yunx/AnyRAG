@@ -41,6 +41,9 @@ from backend.persistence.models import (
     RelationChunkEvidence,
     RelationRecord,
     RelationRevision,
+    SourceGeneration,
+    SourceLease,
+    SourceState,
     VectorPointer,
     WorkerStatus,
     Workspace,
@@ -64,6 +67,10 @@ class DocumentLeaseConflictError(GraphMetadataStoreError):
     """Raised when another live worker owns a document lease."""
 
 
+class SourceLeaseConflictError(GraphMetadataStoreError):
+    """Raised when another live worker owns a source publication lease."""
+
+
 class GcLeaseConflictError(GraphMetadataStoreError):
     """Raised when another live worker owns the workspace GC lease."""
 
@@ -79,6 +86,14 @@ class GenerationStateConflictError(GraphMetadataStoreError):
 @dataclass(frozen=True)
 class LeaseGrant:
     document_id: str
+    owner_id: str
+    fencing_token: int
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class SourceLeaseGrant:
+    source_id: str
     owner_id: str
     fencing_token: int
     expires_at: datetime
@@ -106,6 +121,15 @@ class GcJobClaim:
 class GenerationSnapshot:
     generation_id: str
     document_id: str
+    state: str
+    fencing_token: int
+    tombstone: bool
+
+
+@dataclass(frozen=True)
+class SourceGenerationSnapshot:
+    source_generation_id: str
+    source_id: str
     state: str
     fencing_token: int
     tombstone: bool
@@ -159,6 +183,17 @@ class GraphNeighborhood:
 class ActiveDocumentState:
     content_hash: str | None
     chunking_policy_version: str | None
+    collection_identity: str | None
+    status: str | None
+
+
+@dataclass(frozen=True)
+class ActiveSourceState:
+    content_hash: str | None
+    source_version: str | None
+    parser_id: str | None
+    parser_version: str | None
+    chunking_policy_identity: str | None
     collection_identity: str | None
     status: str | None
 
@@ -1002,6 +1037,412 @@ class AsyncGraphRepository:
                 return len(rows)
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not recover abandoned generations.") from error
+
+    async def acquire_source_lease(
+        self,
+        *,
+        source_id: str,
+        owner_id: str,
+        ttl: timedelta = timedelta(minutes=5),
+    ) -> SourceLeaseGrant:
+        """Acquire the per-source publication lease; independent of document leases."""
+        if not source_id or not owner_id or ttl <= timedelta(0):
+            raise ValueError("Source lease identity and TTL must be valid.")
+        now = datetime.now(timezone.utc)
+        expires_at = now + ttl
+        lease_id = stable_hash(f"{self.workspace_id}\0source\0{source_id}")
+        try:
+            async with self._sessions.begin() as session:
+                row = await session.scalar(
+                    select(SourceLease)
+                    .where(
+                        SourceLease.workspace_id == self.workspace_id,
+                        SourceLease.source_id == source_id,
+                    )
+                    .with_for_update()
+                )
+                if row is not None and _utc(row.expires_at) > now and row.owner_id != owner_id:
+                    raise SourceLeaseConflictError("The source is leased by another worker.")
+                fencing_token = 1 if row is None else row.fencing_token + 1
+                if row is None:
+                    session.add(
+                        SourceLease(
+                            lease_id=lease_id,
+                            workspace_id=self.workspace_id,
+                            source_id=source_id,
+                            owner_id=owner_id,
+                            fencing_token=fencing_token,
+                            expires_at=expires_at,
+                            renewed_at=now,
+                        )
+                    )
+                else:
+                    row.owner_id = owner_id
+                    row.fencing_token = fencing_token
+                    row.expires_at = expires_at
+                    row.renewed_at = now
+            return SourceLeaseGrant(source_id, owner_id, fencing_token, expires_at)
+        except SourceLeaseConflictError:
+            raise
+        except IntegrityError as error:
+            raise SourceLeaseConflictError("The source lease changed concurrently.") from error
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not acquire the source lease.") from error
+
+    async def release_source_lease(self, grant: SourceLeaseGrant) -> bool:
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    delete(SourceLease).where(
+                        SourceLease.workspace_id == self.workspace_id,
+                        SourceLease.source_id == grant.source_id,
+                        SourceLease.owner_id == grant.owner_id,
+                        SourceLease.fencing_token == grant.fencing_token,
+                    )
+                )
+                return bool(_rowcount(result))
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not release the source lease.") from error
+
+    async def current_source_state(self, source_id: str) -> ActiveSourceState:
+        try:
+            async with self._sessions() as session:
+                row = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == source_id,
+                    )
+                )
+                if row is None or row.workspace_id != self.workspace_id:
+                    return ActiveSourceState(None, None, None, None, None, None, None)
+                return ActiveSourceState(
+                    row.current_content_hash,
+                    row.current_source_version,
+                    row.parser_id,
+                    row.parser_version,
+                    row.chunking_policy_identity,
+                    row.collection_identity,
+                    row.status,
+                )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read source state.") from error
+
+    async def begin_source_generation(
+        self,
+        *,
+        grant: SourceLeaseGrant,
+        relative_path: str,
+        file_name: str,
+        media_type: str,
+        content_hash: str,
+        source_version: str,
+        parser_id: str,
+        parser_version: str,
+        chunking_policy_identity: str,
+        collection_identity: str = "graph-v1",
+        source_generation_id: str | None = None,
+        tombstone: bool = False,
+        expected_document_count: int = 0,
+        expected_chunk_count: int = 0,
+        expected_entity_count: int = 0,
+        expected_relation_count: int = 0,
+    ) -> SourceGenerationSnapshot:
+        await self.ensure_workspace()
+        now = datetime.now(timezone.utc)
+        source_generation_id = source_generation_id or uuid4().hex
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_source_lease(session, grant, now)
+                source = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == grant.source_id,
+                    )
+                )
+                if source is None:
+                    source = SourceState(
+                        workspace_id=self.workspace_id,
+                        source_id=grant.source_id,
+                        relative_path=relative_path,
+                        file_name=file_name,
+                        media_type=media_type,
+                        active_source_generation_id=None,
+                        current_source_version=None,
+                        current_content_hash=None,
+                        parser_id=None,
+                        parser_version=None,
+                        chunking_policy_identity=None,
+                        collection_identity=None,
+                        status="indexing",
+                        last_error_code=None,
+                        updated_at=now,
+                    )
+                    session.add(source)
+                elif source.workspace_id != self.workspace_id:
+                    raise GraphMetadataStoreError("The source belongs to another workspace.")
+                elif source.active_source_generation_id is None:
+                    source.status = "indexing"
+                    source.last_error_code = None
+                    source.updated_at = now
+                session.add(
+                    SourceGeneration(
+                        source_generation_id=source_generation_id,
+                        workspace_id=self.workspace_id,
+                        source_id=grant.source_id,
+                        state="PREPARING",
+                        fencing_token=grant.fencing_token,
+                        parser_id=parser_id,
+                        parser_version=parser_version,
+                        chunking_policy_identity=chunking_policy_identity,
+                        collection_identity=collection_identity,
+                        content_hash=content_hash,
+                        source_version=source_version,
+                        expected_document_count=expected_document_count,
+                        expected_chunk_count=expected_chunk_count,
+                        expected_entity_count=expected_entity_count,
+                        expected_relation_count=expected_relation_count,
+                        tombstone=tombstone,
+                        attempt_id=None,
+                        error_code=None,
+                        created_at=now,
+                        updated_at=now,
+                        committed_at=None,
+                    )
+                )
+            return SourceGenerationSnapshot(
+                source_generation_id, grant.source_id, "PREPARING", grant.fencing_token, tombstone
+            )
+        except (GraphMetadataStoreError, StaleFencingTokenError):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not begin the source generation.") from error
+
+    async def transition_source_generation(
+        self,
+        *,
+        generation: SourceGenerationSnapshot,
+        expected_state: GenerationState,
+        next_state: GenerationState,
+    ) -> SourceGenerationSnapshot:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(SourceGeneration)
+                    .where(
+                        SourceGeneration.workspace_id == self.workspace_id,
+                        SourceGeneration.source_generation_id == generation.source_generation_id,
+                        SourceGeneration.fencing_token == generation.fencing_token,
+                        SourceGeneration.state == expected_state,
+                    )
+                    .values(state=next_state, updated_at=now)
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError(
+                        "The source generation state or fencing token changed before transition."
+                    )
+            return SourceGenerationSnapshot(
+                generation.source_generation_id,
+                generation.source_id,
+                next_state,
+                generation.fencing_token,
+                generation.tombstone,
+            )
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not transition the source generation.") from error
+
+    async def publish_source_generation(
+        self,
+        *,
+        grant: SourceLeaseGrant,
+        generation: SourceGenerationSnapshot,
+    ) -> SourceGenerationSnapshot:
+        """Atomically advance source active pointers and commit the generation.
+
+        Minimal 3a form: advances ``sources.active_source_generation_id`` and the
+        source version/parser/schema identity, and commits the
+        ``source_generations`` row in one fenced transaction. Chunk, entity,
+        relation and vector_pointer staging and tombstone switching land in a
+        follow-up slice (3b) once ``chunks.generation_id`` is nullable and
+        retrieval consumes the source generation; this method never mutates
+        those tables.
+        """
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                await self._assert_source_lease(session, grant, now)
+                row = await self._source_generation_for_update(session, generation)
+                if row.state != "VECTOR_WRITTEN":
+                    raise GenerationStateConflictError(
+                        "Only VECTOR_WRITTEN source generations may be published."
+                    )
+                source = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == generation.source_id,
+                    )
+                )
+                if source is None:
+                    raise GraphMetadataStoreError("The source state is unavailable.")
+                source.active_source_generation_id = generation.source_generation_id
+                source.current_source_version = row.source_version
+                source.current_content_hash = row.content_hash
+                source.parser_id = row.parser_id
+                source.parser_version = row.parser_version
+                source.chunking_policy_identity = row.chunking_policy_identity
+                source.collection_identity = row.collection_identity
+                source.status = "deleted" if row.tombstone else "indexed"
+                source.last_error_code = None
+                source.updated_at = now
+                row.state = "COMMITTED"
+                row.updated_at = now
+                row.committed_at = now
+            return SourceGenerationSnapshot(
+                generation.source_generation_id,
+                generation.source_id,
+                "COMMITTED",
+                generation.fencing_token,
+                generation.tombstone,
+            )
+        except (
+            GenerationStateConflictError,
+            GraphMetadataStoreError,
+            StaleFencingTokenError,
+        ):
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not publish the source generation.") from error
+
+    async def mark_source_generation_failed(
+        self, *, generation: SourceGenerationSnapshot, error_code: str
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(SourceGeneration)
+                    .where(
+                        SourceGeneration.workspace_id == self.workspace_id,
+                        SourceGeneration.source_generation_id == generation.source_generation_id,
+                        SourceGeneration.fencing_token == generation.fencing_token,
+                        SourceGeneration.state.in_(("PREPARING", "VECTOR_WRITTEN")),
+                    )
+                    .values(state="FAILED", error_code=error_code[:128], updated_at=now)
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError("The stale source generation cannot be failed.")
+                source = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == generation.source_id,
+                    )
+                )
+                if (
+                    source is not None
+                    and source.workspace_id == self.workspace_id
+                    and source.active_source_generation_id is None
+                ):
+                    source.status = "failed"
+                    source.last_error_code = error_code[:128]
+                    source.updated_at = now
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not fail the source generation.") from error
+
+    async def recover_abandoned_source_generations(self, *, limit: int = 100) -> int:
+        """Fail source generations whose lease expired before publication."""
+        if limit < 1:
+            raise ValueError("Recovery limit must be positive.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(SourceGeneration)
+                            .outerjoin(
+                                SourceLease,
+                                (SourceLease.workspace_id == SourceGeneration.workspace_id)
+                                & (SourceLease.source_id == SourceGeneration.source_id),
+                            )
+                            .where(
+                                SourceGeneration.workspace_id == self.workspace_id,
+                                SourceGeneration.state.in_(("PREPARING", "VECTOR_WRITTEN")),
+                                or_(
+                                    SourceLease.lease_id.is_(None),
+                                    SourceLease.expires_at <= now,
+                                ),
+                            )
+                            .order_by(SourceGeneration.updated_at)
+                            .limit(limit)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                for row in rows:
+                    row.state = "FAILED"
+                    row.error_code = "abandoned_generation"
+                    row.updated_at = now
+                    source = await session.scalar(
+                        select(SourceState).where(
+                            SourceState.workspace_id == self.workspace_id,
+                            SourceState.source_id == row.source_id,
+                        )
+                    )
+                    if (
+                        source is not None
+                        and source.workspace_id == self.workspace_id
+                        and source.active_source_generation_id is None
+                    ):
+                        source.status = "failed"
+                        source.last_error_code = "abandoned_generation"
+                        source.updated_at = now
+                return len(rows)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError(
+                "SQL could not recover abandoned source generations."
+            ) from error
+
+    async def _assert_source_lease(
+        self, session: AsyncSession, grant: SourceLeaseGrant, now: datetime
+    ) -> SourceLease:
+        row = await session.scalar(
+            select(SourceLease)
+            .where(
+                SourceLease.workspace_id == self.workspace_id,
+                SourceLease.source_id == grant.source_id,
+            )
+            .with_for_update()
+        )
+        if (
+            row is None
+            or row.owner_id != grant.owner_id
+            or row.fencing_token != grant.fencing_token
+            or _utc(row.expires_at) <= now
+        ):
+            raise StaleFencingTokenError("The source lease is absent, stale, or expired.")
+        return row
+
+    async def _source_generation_for_update(
+        self, session: AsyncSession, generation: SourceGenerationSnapshot
+    ) -> SourceGeneration:
+        row = await session.scalar(
+            select(SourceGeneration)
+            .where(
+                SourceGeneration.workspace_id == self.workspace_id,
+                SourceGeneration.source_generation_id == generation.source_generation_id,
+            )
+            .with_for_update()
+        )
+        if row is None:
+            raise GraphMetadataStoreError("The source generation does not exist.")
+        if row.fencing_token != generation.fencing_token:
+            raise StaleFencingTokenError("The source generation fencing token is stale.")
+        return row
 
     async def create_reindex_job(
         self,
