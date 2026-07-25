@@ -1423,3 +1423,103 @@ publisher landed in session 24 without composition wiring.
   `validate_source_pointers`, and §8 retrieval reading
   `source_generation_id`. Then §7 (Active Visibility and Retrieval), §9
   (Reindex Migration and Cutover), §10 (remove Markdown-specific boundaries).
+
+
+## 2026-07-25 — unified-parser-core: slice 3c staging + atomic publish + drift probe
+
+### Changes
+
+- `migrations/versions/20260725_chunk_source_constraints.py` (new): Alembic
+  revision after `20260725_chunk_generation_nullable` adding
+  `uq_chunk_source_generation (workspace_id, source_generation_id, chunk_id)`
+  and `ix_chunk_source_active_lookup (workspace_id, document_id,
+  source_generation_id)` on `chunks`. Uses `batch_alter_table(recreate="always")`
+  for the UQ (SQLite table-rebuild) and `op.create_index` for the index.
+  Downgrade drops both.
+- `src/backend/persistence/models.py`: `ChunkRecord.__table_args__` extended
+  with the new `uq_chunk_source_generation` UniqueConstraint and
+  `ix_chunk_source_active_lookup` Index, keeping the existing
+  `uq_chunk_generation_id` / `ix_chunk_active_lookup` untouched (additive).
+- `src/backend/persistence/graph_repository.py`:
+  - imported `Chunk` from `backend.core.documents`;
+  - added `SourcePointerAudit` dataclass (read-only drift probe result);
+  - added `stage_source_chunks(*, generation, chunks)`: deletes stale rows by
+    `(workspace_id, source_generation_id)`, writes one `ChunkRecord` per
+    shared `Chunk` with `source_generation_id` set and `generation_id = NULL`,
+    `document_id` slot filled with `source_id` (Q3/Q5), pk
+    `stable_hash(workspace\0sg_id\0chunk_id)`;
+  - extended `publish_source_generation` to require `pointers`, while keeping
+    `tombstones=()`, `gc_retention=timedelta(hours=24)` and call
+    `_publish_source_pointer` + `_activate_aggregate_revision` (reused) per
+    pointer, `_tombstone_logical_record` (reused) per tombstone, then advance
+    `sources`/`source_generations` state in the same fenced transaction (Q6).
+    The transaction validates staged Chunk/pointer coverage, duplicate or
+    conflicting operations, and tombstone coverage before mutation;
+  - added `_publish_source_pointer` helper (same shape as `_publish_pointer`
+    but writing `VectorPointer.source_generation_id` and clearing
+    `generation_id`; legacy `_publish_pointer` symmetrically clears
+    `source_generation_id` (Q4));
+  - added `validate_source_pointers(*, source_id, sample_limit=50)
+    -> SourcePointerAudit` (Q7): reads `sources.active_source_generation_id`,
+    scans `vector_pointers` for rows in the source domain whose
+    `source_generation_id != active`, returns a full drift count plus a
+    separately bounded deterministic sample;
+    read-only, not wired into `current_source_state`, repair stays with
+    `recover_abandoned_source_generations`.
+- `tests/backend/persistence/test_source_repository.py`: added `_chunk` helper
+  building a minimal valid `Chunk` + `SourceSpan`, and 11 new tests: stage +
+  publish with pointer, wrong-source rejection, PREPARING-state requirement,
+  idempotent re-stage, missing-pointer rejection, document/source pointer
+  transfer, full drift counting beyond the sample limit, unknown-source audit,
+  tombstone coverage, cross-source tombstone rejection, and data-bearing
+  downgrade/re-upgrade.
+
+### Decisions
+
+- `ix_chunk_source_active_lookup` uses `document_id` (not a `source_id`
+  column, which does not exist on `chunks`) because per Q5 the `document_id`
+  slot holds `source_id` for source-owned rows. Recorded in `design.md`
+  "Slice 3c Implementation Notes".
+- `publish_source_generation` keeps Q6's required `pointers` argument. Empty
+  and tombstone snapshots pass `()` explicitly; non-empty generations must
+  publish exactly the staged Chunk IDs, and removed active pointers must be
+  tombstoned. Pointer ownership is exclusive between document and source
+  generation domains. Recorded in `design.md`.
+
+### Verification
+
+- `ruff check src tests migrations` — all passed.
+- `mypy src` — 77 files, success.
+- `alembic heads` — single head `20260725_chunk_source_constraints`.
+- Migration reversibility (upgrade head -> downgrade to
+  `20260721_markdown_chunk_metadata` -> re-upgrade head) verified on temp
+  SQLite; `uq_chunk_source_generation` and `ix_chunk_source_active_lookup`
+  recreated correctly after re-upgrade.
+- `pytest tests/backend/persistence -q` — 28 passed (was 17 + 11 new).
+- `pytest tests/backend -q` — 333 passed (was 322 + 11 new).
+- `pytest -q` — 333 passed, 3 live tests skipped; 2 dependency deprecation
+  warnings only.
+
+### Known constraints carried forward
+
+- The §8 retrieval hard-dependency (Q8) is now live: source-owned pointer rows
+  enter `vector_pointers` after `publish_source_generation`, but retrieval
+  still reads the `document_generations` domain. The next round MUST teach
+  retrieval to filter by the active source generation before the source-owned
+  read path can be enabled.
+- Production composition wiring of `IngestionService` into
+  `build_chat_dependencies`/`build_graph_dependencies` remains deferred from
+  slice 5; the new `stage_source_chunks` / full `publish_source_generation`
+  ports are tested in isolation but not yet wired into a production publisher.
+- `validate_source_pointers` filters by source via a subquery on
+  `source_generations.source_id` (no `source_id` column on `vector_pointers`).
+  This is correct but requires the source's generation ids to be populated; an
+  unknown source yields an empty audit (covered by a test).
+
+### Next
+
+- Slice 3d / section 7+8: teach retrieval to read `source_generation_id` and
+  validate direct + graph candidates against the active source generation.
+  This is the hard-dependency trigger point flagged by Q8 and the last large
+  slice before the reindex migration (section 9) and Markdown-boundary removal
+  (section 10).
