@@ -8,6 +8,7 @@ import logging
 from typing import Literal, Protocol
 
 from backend.core.contracts import MarkdownChunk
+from backend.core.documents import PreparedSourceSnapshot
 from backend.core.graph import EntityEvidence, RelationEvidence, stable_hash
 from backend.embeddings.openai_compatible import AsyncEmbeddingClient
 from backend.loaders.markdown_source import MarkdownDocument
@@ -29,6 +30,7 @@ from backend.workflows.graph_aggregation import (
     aggregate_relation,
 )
 from backend.workflows.graph_extraction import ChunkGraphExtraction
+from backend.workflows.legacy_projection import to_markdown_chunk, to_markdown_document
 
 
 class GraphExtractor(Protocol):
@@ -385,6 +387,55 @@ async def index_graph_document(
         await repository.release_document_lease(grant)
 
 
+async def index_prepared_source(
+    *,
+    snapshot: PreparedSourceSnapshot,
+    repository: AsyncGraphRepository,
+    chunk_store: AsyncVectorStore,
+    entity_store: AsyncVectorStore,
+    relation_store: AsyncVectorStore,
+    embedding: AsyncEmbeddingClient,
+    extractor: GraphExtractor,
+    summarize: SummaryFunction,
+    owner_id: str,
+    extraction_concurrency: int = 4,
+    summary_policy: SummaryPolicy = SummaryPolicy(),
+) -> tuple[GraphIndexingResult, ...]:
+    """Publish every prepared document in ``snapshot`` through the graph publisher.
+
+    The snapshot is the sole parse/chunk input: each ``PreparedDocument`` is
+    projected to its legacy ``(MarkdownDocument, MarkdownChunk)`` shape and
+    delegated to the legacy ``index_graph_document`` helper. No source reload,
+    re-parse or re-chunk happens here (design.md ``Workflow and Publication``:
+    direct and graph publishers receive the same aggregate and may derive
+    storage-specific records but cannot alter text, identity or provenance).
+    The legacy ``index_graph_document`` helper remains the single
+    generation/lease/commit boundary.
+    """
+    results: list[GraphIndexingResult] = []
+    chunking_policy_version = snapshot.chunking_policy_identity
+    for prepared in snapshot.prepared_documents:
+        document = to_markdown_document(prepared, source=snapshot.source)
+        chunks = [to_markdown_chunk(chunk) for chunk in prepared.chunks]
+        result = await index_graph_document(
+            document=document,
+            chunks=chunks,
+            chunking_policy_version=chunking_policy_version,
+            repository=repository,
+            chunk_store=chunk_store,
+            entity_store=entity_store,
+            relation_store=relation_store,
+            embedding=embedding,
+            extractor=extractor,
+            summarize=summarize,
+            owner_id=owner_id,
+            extraction_concurrency=extraction_concurrency,
+            summary_policy=summary_policy,
+        )
+        results.append(result)
+    return tuple(results)
+
+
 async def _validate_vector_writes(
     *,
     chunk_store: AsyncVectorStore,
@@ -411,3 +462,4 @@ async def _validate_vector_writes(
         validate(entity_store, entity_records),
         validate(relation_store, relation_records),
     )
+

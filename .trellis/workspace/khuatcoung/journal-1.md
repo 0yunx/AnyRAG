@@ -1211,3 +1211,70 @@ remains the production direct-publisher entry point. Reverting this slice
   a workspace-root-aligned `IngestionService`. Then step 6 (source-level
   persistence, Alembic revision after `20260721_markdown_chunk_metadata`).
 
+## 2026-07-25 — unified-parser-core: graph publisher rewiring (step 5 item 4b)
+
+Landed the deferred graph publisher rewiring, mirroring how the direct
+publisher landed in session 24 without composition wiring.
+
+### Changes
+
+- `src/backend/workflows/graph_indexing.py`: added async
+  `index_prepared_source(*, snapshot, repository, chunk_store,
+  entity_store, relation_store, embedding, extractor, summarize,
+  owner_id, extraction_concurrency=4, summary_policy=SummaryPolicy())
+  -> tuple[GraphIndexingResult, ...]`. Projects each
+  `PreparedDocument` via `to_markdown_document`/`to_markdown_chunk`
+  and delegates to the legacy `index_graph_document` helper, passing
+  `snapshot.chunking_policy_identity` as `chunking_policy_version` so
+  the SQL generation boundary matches the snapshot identity (policy
+  identity equals `DocumentChunker.policy_version` which equals
+  `Chunk.chunking_policy_version`, so projection is consistent).
+- `tests/backend/workflows/test_graph_indexing_prepare.py` (new): two
+  RED-then-GREEN spy tests combining the
+  `test_document_indexing_prepare.py` recording-service pattern
+  (load/resolve/chunk each run exactly once) with the
+  `test_graph_indexing.py` fake repository/stores/embedding/extractor
+  pattern. Proves the projected chunks reach the extraction,
+  embedding and chunk-vector write paths with the snapshot's
+  document identity, source path, content hash and policy identity;
+  plus an empty-snapshot case proving zero extraction/embedding/vector
+  writes.
+- `implement.md` step 5 item 4b marked done with session note.
+
+### Verification (scoped, mid-iteration 2.2)
+
+- `uv run ruff check src tests` — all passed.
+- `uv run mypy` — 77 files, success.
+- `uv run pytest tests/backend -q` — 318 passed.
+- No production call site changed (composition wiring deferred), so
+  cross-layer consistency is additive-only. Frontend unchanged.
+
+### Known constraints carried forward
+
+- Production composition wiring of `IngestionService` into
+  `build_chat_dependencies`/`build_graph_dependencies` is still
+  deferred: both prepared publishers now exist
+  (`document_indexing.index_prepared_source` and
+  `graph_indexing.index_prepared_source`) but production still calls
+  the legacy `index_document`/`index_graph_document` paths until a
+  dedicated composition-wiring session swaps the call sites. The
+  workspace-isolation footgun from session 24 still applies:
+  `SourceFileLoader` must receive a workspace-scoped root in
+  production wiring, and the `document_id` derivation inconsistency
+  (MarkdownParser uses non-workspace-scoped `sha256(file_name)` vs the
+  workspace-scoped `DocumentLibrary._document_id`) must be reconciled
+  when the production path consumes the snapshot.
+
+### Next
+
+- Next session: step 6 (source-level persistence) — add an additive
+  Alembic revision after `20260721_markdown_chunk_metadata` for
+  sources, source generations/leases and source-generation ownership
+  of logical documents/chunks, plus repository ports for source state,
+  fenced lease, generation staging, transition, atomic publish, failure
+  recovery and active-pointer validation. This is a large chunk and
+  should be its own focused session. Composition wiring can fold in
+  after step 6 or as a separate small session.
+
+
+
