@@ -51,6 +51,34 @@ class DocumentState(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+class SourceState(Base):
+    """Current publication state for one source, keyed by workspace and source.
+
+    Additive over the document-keyed ``DocumentState``; new visibility is
+    determined by ``active_source_generation_id`` while legacy document
+    generations remain for rollback compatibility.
+    """
+
+    __tablename__ = "sources"
+    __table_args__ = (Index("ix_sources_status", "workspace_id", "status"),)
+
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    relative_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(255), nullable=False)
+    active_source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_source_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    current_content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parser_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chunking_policy_identity: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    collection_identity: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 
 
 class IngestionAttempt(Base):
@@ -118,6 +146,49 @@ class DocumentGeneration(Base):
     expected_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+class SourceGeneration(Base):
+    """One publication attempt of one source with fencing and expected counts.
+
+    Mirrors ``DocumentGeneration`` but keyed by source, so one generation can
+    own multiple logical documents produced from a single source snapshot.
+    """
+
+    __tablename__ = "source_generations"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id", "source_id", "source_generation_id", name="uq_source_generation"
+        ),
+        Index("ix_source_generation_state", "workspace_id", "state"),
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id"],
+            ["sources.workspace_id", "sources.source_id"],
+            name="fk_source_generation_source",
+        ),
+    )
+
+    source_generation_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    parser_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    chunking_policy_identity: Mapped[str] = mapped_column(String(128), nullable=False)
+    collection_identity: Mapped[str] = mapped_column(String(1024), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    expected_document_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tombstone: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    attempt_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 
 
 class ChunkRecord(Base):
@@ -144,6 +215,7 @@ class ChunkRecord(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     source_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -160,6 +232,7 @@ class EntityRecord(Base):
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     tombstoned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -180,6 +253,7 @@ class RelationRecord(Base):
     weight: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     tombstoned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -269,6 +343,7 @@ class VectorPointer(Base):
     physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
     aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False)
     generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -297,6 +372,33 @@ class DocumentLease(Base):
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+class SourceLease(Base):
+    """Per (workspace, source) publication concurrency boundary.
+
+    Independent ``fencing_token`` counter mirroring ``DocumentLease``; does not
+    share fencing state with the document lease. The lease owns publication
+    ordering for one source while the document-keyed path remains additive.
+    """
+
+    __tablename__ = "source_leases"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "source_id", name="uq_source_lease"),
+        ForeignKeyConstraint(
+            ["workspace_id", "source_id"],
+            ["sources.workspace_id", "sources.source_id"],
+            name="fk_source_lease_source",
+        ),
+    )
+
+    lease_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    owner_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 
 
 class GcLease(Base):
