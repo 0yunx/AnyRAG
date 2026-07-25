@@ -68,11 +68,11 @@ Rollback point: old workflow entry points remain wired until parity passes.
 
 ### 5. Single Prepare Workflow
 
-- [ ] Add `IngestionService.prepare(SourceFile) -> PreparedSourceSnapshot`.
-- [ ] Validate complete Parser output before Publisher mutation.
-- [ ] Route document detail through the shared prepare result.
-- [ ] Change direct and graph Publisher ports to accept the prepared snapshot or its prepared documents.
-- [ ] Use spies to prove no Publisher reloads, reparses or rechunks.
+- [x] Add `IngestionService.prepare(SourceFile) -> PreparedSourceSnapshot`.
+- [x] Validate complete Parser output before Publisher mutation (`PreparedSourceSnapshot.__post_init__` enforces unique document IDs, unique logical keys, source ownership, contiguous chunk indexes; `IngestionService.prepare` constructs it once per source).
+- [ ] Route document detail through the shared prepare result. *(deferred: touches `document_library`/`document_indexing`/`graph_indexing` production paths; gated by the Workflow-and-Publication tests not yet written, kept off to avoid destabilizing the 307-test suite — scheduled for the next session alongside items 4/5)*
+- [ ] Change direct and graph Publisher ports to accept the prepared snapshot or its prepared documents. *(deferred to next session: rewiring `document_indexing`/`graph_indexing`/`composition` legacy paths is high-risk without their dedicated Workflow-and-Publication tests; `build_ingestion_service()` is wired additively into `composition.py` but existing direct/graph publishers still consume the legacy `MarkdownChunker` path until items 3-5 land)*
+- [x] Use spies to prove no Publisher reloads, reparses or rechunks (`test_source_ingestion.py` spies assert load/resolve/parse/chunk each run exactly once per `prepare`; Publisher-side spy proof is part of the deferred Workflow-and-Publication test set once items 3-4 land).
 
 Likely files:
 

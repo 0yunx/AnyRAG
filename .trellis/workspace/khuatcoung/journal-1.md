@@ -862,3 +862,88 @@ Next: step 5 (Single Prepare Workflow) — `IngestionService.prepare` consumes
 `SourceFile` → `ParserRegistry` → `MarkdownParser` → `DocumentChunker` and
 returns `PreparedSourceSnapshot`, flipping the 5 `test_source_ingestion.py`
 RED tests from xfail to passing.
+---
+
+## Session 23 — 2026-07-25 — step 5 core (single prepare workflow)
+
+### Goal
+
+Land the `IngestionService.prepare` single-prepare entry point
+(implement.md step 5, item 1/2/5) and flip the 5
+`test_source_ingestion.py` RED tests from `xfail(strict=True)` to passing,
+without destabilizing the existing 302-test suite. Items 3-4 (route document
+detail + change direct/graph Publisher ports) are deferred to the next
+session because they rewire production `document_library`/
+`document_indexing`/`graph_indexing`/`composition` paths and are gated by
+the design's Workflow-and-Publication tests, which do not yet exist.
+
+### Changes
+
+- New `src/backend/workflows/source_ingestion.py`: framework-neutral
+  `IngestionService(loader, registry, chunker)` with
+  `.prepare(source_locator) -> PreparedSourceSnapshot`. Three structural
+  `@runtime_checkable` Protocol ports (`SourceLoader`, `ParserResolver`,
+  `ChunkerPort`) so production can wire `SourceFileLoader` /
+  `ParserRegistry` / `DocumentChunker` and tests can drop in spies.
+  `prepare` runs load -> resolve -> parse -> chunk exactly once and
+  constructs the immutable snapshot; `PreparedSourceSnapshot.__post_init__`
+  enforces unique document IDs / unique logical keys / source ownership /
+  contiguous chunk indexes, so duplicate logical keys and zero documents
+  are handled before any Publisher mutation.
+- `src/backend/parsers/contracts.py`: `Parser` Protocol identity/selector
+  fields declared as read-only `@property` members. Root cause: mypy
+  rejected `MarkdownParser` (a frozen dataclass) as a `Parser` because the
+  protocol's `parser_id: str` implied a settable variable while the frozen
+  dataclass attribute is read-only. Declaring them read-only is the
+  faithful contract (parsers must not mutate identity) and lets both frozen
+  production parsers and mutable test doubles satisfy the Protocol. No
+  post-construction assignments to `parser_id`/`parser_version`/
+  `supported_*` exist anywhere in `src` or `tests`.
+- `src/backend/composition.py`: additive `build_ingestion_service()`
+  builder wiring `SourceFileLoader` + `ParserRegistry([MarkdownParser()])`
+  + `DocumentChunker` behind `IngestionService`. Return annotation is
+  string-quoted because `composition.py` does not use
+  `from __future__ import annotations`; existing direct/graph publishers
+  still consume the legacy `MarkdownChunker` path (untouched).
+- `tests/backend/workflows/test_source_ingestion.py`: retouched
+  `_FakeChunker.chunk` to `(self, parsed_document, *, source_path,
+  source_version)` and added `policy_version: str = "fake-policy-v1"` to
+  match the real `DocumentChunker` signature; removed all 5
+  `@pytest.mark.xfail(strict=True)` markers and the now-unused
+  `RED_REASON` constant; module docstring updated to describe the green
+  contract instead of the xfail-flip mechanism.
+
+### Validation
+
+- `uv run ruff check src tests` -> All checks passed.
+- `uv run mypy` -> Success: no issues found in 76 source files (+1 vs.
+  step 4: the new `source_ingestion.py` module).
+- `uv run pytest -q` -> 307 passed, 3 skipped (was 302 passed, 5 xfailed;
+  the 5 xfailed tests now pass, 0 xfailed remain).
+- `uv run pytest tests/backend/workflows/test_source_ingestion.py -q` ->
+  5 passed (was 5 xfailed).
+- `uv run pytest tests/backend/chunkers/test_markdown_golden_baseline.py -q`
+  -> 15 passed (legacy projection unchanged).
+- `uv run pytest tests/backend/parsers/test_registry.py
+  tests/backend/parsers/test_markdown_parser.py -q` -> 53 passed (the
+  read-only Protocol change did not disturb Parser/Registry/MarkdownParser
+  contract tests).
+
+### Rollback point
+
+`IngestionService` and `build_ingestion_service()` are purely additive: no
+existing production caller consumes them yet. The `Parser` Protocol change
+is read-only-semantic only and is covered by the existing
+`test_registry.py` / `test_markdown_parser.py` suites (53 passed). Reverting
+step 5 core = revert this commit; steps 1-4 stay valid.
+
+### Next
+
+- Next session: implement.md step 5 items 3-4 — write the
+  Workflow-and-Publication test set (spy proof that direct/graph
+  publishers receive one `PreparedSourceSnapshot`, no reload/reparse/
+  rechunk), then rewire `document_library` document-detail, direct
+  `document_indexing`, and `graph_indexing` Publisher ports to accept
+  `PreparedSourceSnapshot`/`PreparedDocument` and route through
+  `build_ingestion_service()`. Then step 6 (source-level persistence,
+  Alembic revision after `20260721_markdown_chunk_metadata`).

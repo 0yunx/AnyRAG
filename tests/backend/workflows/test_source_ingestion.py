@@ -6,12 +6,10 @@ parse/validate/chunk entry, returns an immutable aggregate, runs load→resolve
 →parse→chunk once, supports a synthetic two-document Parser, accepts zero
 documents, and rejects duplicate logical keys.
 
-xfail(strict=True) + lazy imports keep collection green until the real domain
-types (step 2 ``src/backend/core/documents.py``) and ``IngestionService.prepare``
-(step 5 ``src/backend/workflows/source_ingestion.py``) land. Builders use the
-REAL domain types so a correct implementation flips each test to
-XPASS=FAILED and forces marker removal. Field construction is aligned to the
-design.md field tables and may be retouched when step 2 makes signatures exact.
+Builders use the REAL domain types so a correct implementation must keep
+every test passing. Field construction is aligned to the design.md field
+tables; the chunker signature matches ``DocumentChunker.chunk`` (source-level
+``source_path`` / ``source_version`` kwargs plus a ``policy_version`` property).
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ from dataclasses import dataclass, field
 
 import pytest
 
-RED_REASON = "RED: awaiting IngestionService.prepare implementation (implement.md step 5)"
 
 
 def _types():
@@ -94,8 +91,9 @@ def _parsed_document(document_id: str, logical_key: str, blocks: tuple = ()) -> 
 class _FakeChunker:
     chunks: tuple = ()
     calls: list = field(default_factory=list)
+    policy_version: str = "fake-policy-v1"
 
-    def chunk(self, parsed_document):  # type: ignore[no-untyped-def]
+    def chunk(self, parsed_document, *, source_path, source_version):  # type: ignore[no-untyped-def]
         self.calls.append(parsed_document)
         return self.chunks
 
@@ -140,7 +138,6 @@ def _ingestion_service(parser, chunker):
     return IngestionService(loader=loader, registry=registry, chunker=chunker), loader, registry
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_prepare_invokes_load_resolve_parse_chunk_exactly_once() -> None:
     _Ing, _Snap, _SourceFile, ParsedDocument, _Block, _Span = _types()
     parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
@@ -153,7 +150,6 @@ def test_prepare_invokes_load_resolve_parse_chunk_exactly_once() -> None:
     assert len(chunker.calls) == 1
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_prepare_returns_immutable_snapshot_bounded_to_the_source() -> None:
     IngestionService, PreparedSourceSnapshot, SourceFile, _Parsed, _Block, _Span = _types()
     parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
@@ -166,7 +162,6 @@ def test_prepare_returns_immutable_snapshot_bounded_to_the_source() -> None:
         snapshot.source = _source_file(b"different")  # type: ignore[misc]
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_prepare_two_logical_documents_preserve_parser_output_order() -> None:
     _Ing, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     first = _parsed_document("d1", "k1", blocks=(_text_block(0, "a"),))
@@ -179,7 +174,6 @@ def test_prepare_two_logical_documents_preserve_parser_output_order() -> None:
     assert [p.document.document_id for p in prepared] == ["d1", "d2"]
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_prepare_zero_documents_is_valid() -> None:
     _Ing, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     parser = _FakeParser(documents=())
@@ -189,7 +183,6 @@ def test_prepare_zero_documents_is_valid() -> None:
     assert snapshot.prepared_documents == ()
 
 
-@pytest.mark.xfail(strict=True, reason=RED_REASON)
 def test_prepare_rejects_duplicate_logical_keys() -> None:
     _Ing, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     parser = _FakeParser(

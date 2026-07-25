@@ -14,11 +14,26 @@ from backend.core.documents import ParsedDocument, SourceFile
 
 @runtime_checkable
 class Parser(Protocol):
-    """Convert one source file into zero or more logical documents."""
+    """Convert one source file into zero or more logical documents.
 
-    parser_id: str
-    parser_version: str
-    supported_media_types: tuple[str, ...]
-    supported_extensions: tuple[str, ...]
+    The four identity/selector fields are exposed as read-only properties:
+    a Parser declares its identity at construction and callers (Registry,
+    IngestionService, PreparedSourceSnapshot) must never mutate it. Frozen
+    dataclass parsers and mutable test doubles both satisfy this contract
+    because mypy allows a settable instance attribute to satisfy a read-only
+    protocol member, while the reverse would be unsafe.
+    """
+
+    @property
+    def parser_id(self) -> str: ...
+
+    @property
+    def parser_version(self) -> str: ...
+
+    @property
+    def supported_media_types(self) -> tuple[str, ...]: ...
+
+    @property
+    def supported_extensions(self) -> tuple[str, ...]: ...
 
     def parse(self, source: SourceFile) -> tuple[ParsedDocument, ...]: ...

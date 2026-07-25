@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from backend.workflows.gc_runtime import GraphGcRunner
     from backend.rerankers.local_installer import LocalRerankerManager
     from backend.workflows.document_library import GraphIndexer
+    from backend.workflows.source_ingestion import IngestionService
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
     from backend.workflows.retrieve_rag import RetrieveRagWorkflow
@@ -461,6 +462,38 @@ def build_indexing_dependencies() -> IndexingDependencies:
         ),
         vector_store=vector_store,
         index=index,
+    )
+
+
+def build_ingestion_service() -> "IngestionService":
+    """Construct the unified prepare entry point additively.
+
+    Wires the real ``SourceFileLoader`` / ``ParserRegistry`` /
+    ``DocumentChunker`` behind ``IngestionService.prepare`` without
+    rewiring the existing direct/graph publishers, which still consume the
+    legacy ``MarkdownChunker`` path until items 3-5 of implement.md step 5
+    migrate them onto ``PreparedSourceSnapshot``.
+    """
+    from backend.chunkers.document_chunker import ChunkPolicy, DocumentChunker
+    from backend.chunkers.markdown_chunker import HuggingFaceMarkdownTokenizer
+    from backend.loaders.source_file import SourceFileLoader
+    from backend.parsers.markdown_parser import MarkdownParser
+    from backend.parsers.registry import ParserRegistry
+    from backend.workflows.source_ingestion import IngestionService
+
+    settings = load_settings()
+    tokenizer = HuggingFaceMarkdownTokenizer.from_file(
+        model_id=settings.embedding.model,
+        tokenizer_path=settings.chunking.tokenizer_path,
+    )
+    chunker = DocumentChunker(
+        tokenizer,
+        ChunkPolicy(settings.chunking.max_tokens, settings.chunking.overlap_tokens),
+    )
+    return IngestionService(
+        loader=SourceFileLoader(workspace_id=settings.graph.workspace_id),
+        registry=ParserRegistry((MarkdownParser(),)),
+        chunker=chunker,
     )
 
 
