@@ -17,3 +17,5 @@ src/frontend/node_modules/
 src/frontend/dist/
 src/frontend/*.tsbuildinfo
 docs/frontend
+.uv-cache/
+.venv/
