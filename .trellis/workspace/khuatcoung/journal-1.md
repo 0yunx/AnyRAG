@@ -947,3 +947,132 @@ step 5 core = revert this commit; steps 1-4 stay valid.
   `PreparedSourceSnapshot`/`PreparedDocument` and route through
   `build_ingestion_service()`. Then step 6 (source-level persistence,
   Alembic revision after `20260721_markdown_chunk_metadata`).
+
+## Session 24 — unified-parser-core step 5 item 3 (document detail routing)
+
+### Context
+
+Resumed `07-24-unified-parser-core` (in_progress, step 5). The previous
+session landed step 5 core (`IngestionService.prepare` +
+`PreparedSourceSnapshot` validation) at commit `98c5026` with 307 passed /
+3 skipped / 0 xfailed. This session advanced step 5 item 3 (route document
+detail through the shared prepare result) and explicitly deferred item 4
+(direct/graph publisher rewiring) to the next session.
+
+### Scope decision
+
+Items 3 and 4 together form a large rewrite cascading through
+`document_library` / `document_indexing` / `graph_indexing` / `composition`
+plus ~6 test files. To avoid destabilizing the 307-test suite without a
+dedicated Workflow-and-Publication test set, the work was split:
+
+- Item 3 (detail routing): landed this session, fully tested.
+- Item 4 (direct/graph publisher rewiring): deferred to the next
+  session, gated on writing the Workflow-and-Publication RED test set
+  first (spies proving direct+graph publishers receive exactly one
+  `PreparedSourceSnapshot`, no reload/reparse/rechunk).
+
+### What landed (uncommitted slice, this session)
+
+- New `src/backend/workflows/legacy_projection.py`: `to_markdown_chunk(
+  Chunk) -> MarkdownChunk` — direct field copy of the 11 legacy fields
+  (`document_id`, `chunk_id`, `chunk_index`, `text`, `source_path`,
+  `content_hash`, `chunking_policy_version`, `token_count`,
+  `heading_path`, `start_offset`, `end_offset`); additive provenance
+  fields (`source_id`, `source_version`, `contributing_block_ids`,
+  `spans`) are intentionally dropped to keep `MarkdownChunk` shape.
+  Unit tests `tests/backend/workflows/test_legacy_projection.py` (3 tests
+  asserting field-for-field copy, additive fields dropped, identity
+  preserved).
+- `src/backend/workflows/document_library.py` edits:
+  - Added imports `from backend.core.documents import
+    PreparedSourceSnapshot`, `from backend.workflows.legacy_projection
+    import to_markdown_chunk`, `from backend.workflows.source_ingestion
+    import IngestionService`.
+  - `__init__` gained `ingestion_service: IngestionService | None = None`
+    stored on `self._ingestion_service`.
+  - `detail` / `detail_async` route through
+    `self._ingestion_service.prepare(file_name)` when present, else the
+    legacy fallback (unchanged behavior). New helper
+    `_chunks_from_snapshot(snapshot, *, document_id)` matches the
+    prepared document by `document_id`, projects each `Chunk` via
+    `to_markdown_chunk`, and reuses the existing `_chunk_detail`.
+- New `tests/backend/workflows/test_document_library_prepare.py` (3 spy
+  tests): proves `detail` calls `prepare` exactly once
+  (`loader.load`/`registry.resolve`/`chunker.chunk` each invoked 1x),
+  reuses the snapshot's chunks (no reprepare), the legacy chunker is NOT
+  called, and the projected chunks match the legacy `MarkdownChunk`
+  field-for-field.
+
+### Validation
+
+- `uv run ruff check src tests` -> All checks passed.
+- `uv run mypy` -> Success: no issues found in 77 source files (+1 vs.
+  commit `98c5026`: the new `legacy_projection.py` module).
+- `uv run pytest -q` -> 313 passed, 3 skipped (was 307 passed, 3 skipped
+  at `98c5026`; +6 tests from the new detail-routing/projection units).
+- `uv run pytest tests/backend/workflows/test_document_library_prepare.py -q`
+  -> 3 passed.
+- `uv run pytest tests/backend/workflows/test_legacy_projection.py -q`
+  -> 3 passed.
+- `uv run pytest tests/backend/chunkers/test_markdown_golden_baseline.py -q`
+  -> 15 passed (golden baseline unchanged).
+
+### Rollback point
+
+The detail-routing slice is opt-in via the `ingestion_service` constructor
+parameter; when absent (the current production composition wiring), every
+`detail`/`detail_async` call takes the legacy fallback unchanged.
+`build_ingestion_service()` is still additive and not yet wired into
+`composition.py`'s `DocumentLibrary` construction (that is item 4).
+Reverting this slice = revert this commit; steps 1-5 core stay valid.
+
+### Known constraints carried into item 4
+
+- **Workspace-isolation footgun**: `DocumentLibrary._document_root()`
+  returns `MVP_DOCUMENT_DIRECTORY / sha256(workspace_id)[:16]` for
+  non-default workspaces, but `SourceFileLoader` does NOT
+  workspace-scope its root. The item-3 spy test runs in the default
+  workspace, where the roots align. Production composition wiring of
+  `IngestionService` (item 4) MUST pass a workspace-scoped root to
+  `SourceFileLoader` to avoid breaking
+  `test_non_default_workspace_uses_an_isolated_source_directory`.
+- **document_id derivation**: `MarkdownParser` sets
+  `document_id = sha256(source.file_name)` (NOT workspace-scoped); legacy
+  `MarkdownDocument.document_id = sha256(file_name)` too. The
+  API-facing `DocumentLibrary._document_id(file_name, workspace_id)` IS
+  workspace-scoped (`sha256(file_name)` for default,
+  `sha256(f"{ws}\0{file_name}")` otherwise). The sync `detail` path does
+  NOT `replace(document, document_id=...)` like the async path does —
+  a latent inconsistency to reconcile during item 4 when the production
+  path consumes the snapshot.
+- **Publisher signatures (current, legacy)**: `index_document(*, document,
+  chunks, identity, repository, vector_store, index)`;
+  `index_graph_document(*, document, chunks, chunking_policy_version,
+  repository, chunk_store, entity_store, relation_store, embedding,
+  extractor, summarize, owner_id, ...)`. Both read
+  `document.document_id`/`document.relative_path`/`document.content_hash`
+  (note: `relative_path` is source-level, on `SourceFile` not
+  `ParsedDocument`). A `to_markdown_document(PreparedDocument, *,
+  source: SourceFile) -> MarkdownDocument` adapter will be needed for
+  item 4 (fields: `document_id`, `file_name=source.file_name`,
+  `relative_path=source.relative_path`, `content_hash`, text =
+  `"".join(b.text for b in blocks)`). The staged approach: keep the
+  legacy signatures as internal helpers, add new
+  snapshot-accepting entry points that delegate, to preserve
+  `test_document_indexing`/`test_graph_indexing`/`test_composition` and
+  the crash-matrix contracts.
+
+### Next
+
+- Next session: implement.md step 5 item 4 — write the
+  Workflow-and-Publication RED test set first (spies proving direct+graph
+  publishers receive one `PreparedSourceSnapshot`, no reload/reparse/
+  rechunk), then rewire `index_document` and `index_graph_document` to
+  accept `PreparedSourceSnapshot`/`PreparedDocument` (staged: new
+  entry points delegate to legacy helpers). Wire `build_chat_dependencies`
+  /`build_graph_dependencies` to pass a workspace-root-aligned
+  `IngestionService`. Add `to_markdown_document(PreparedDocument, *,
+  source: SourceFile) -> MarkdownDocument` adapter. Then step 6
+  (source-level persistence, Alembic revision after
+  `20260721_markdown_chunk_metadata`).

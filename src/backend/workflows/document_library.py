@@ -17,8 +17,11 @@ from backend.loaders.markdown_source import MAX_MARKDOWN_BYTES, MarkdownDocument
 from backend.persistence.graph_repository import AsyncDocumentRecord, AsyncGraphRepository
 from backend.persistence.repository import DocumentRecord, DocumentRepository
 from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+from backend.core.documents import PreparedSourceSnapshot
 from backend.workflows.document_indexing import IndexDocumentResult, index_document
 from backend.workflows.graph_indexing import GraphIndexingResult
+from backend.workflows.legacy_projection import to_markdown_chunk
+from backend.workflows.source_ingestion import IngestionService
 
 GraphIndexer = Callable[
     [MarkdownDocument, Sequence[MarkdownChunk], bool, str], Awaitable[GraphIndexingResult]
@@ -57,8 +60,10 @@ class DocumentLibrary:
         graph_indexer: GraphIndexer | None = None,
         async_repository: AsyncGraphRepository | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
+        ingestion_service: IngestionService | None = None,
     ) -> None:
         self._repository = repository
+        self._ingestion_service = ingestion_service
         self._vector_store = vector_store
         self._identity = identity
         self._index = index
@@ -160,6 +165,13 @@ class DocumentLibrary:
 
     def detail(self, document_id: str) -> DocumentDetail:
         file_name = self._file_name(document_id)
+        record = self._repository.get_record(document_id)
+        ingestion = self._ingestion_service
+        if ingestion is not None:
+            chunks = self._chunks_from_snapshot(
+                ingestion.prepare(file_name), document_id=document_id
+            )
+            return DocumentDetail(self._summary(file_name, record), chunks)
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
@@ -167,9 +179,7 @@ class DocumentLibrary:
             self._chunk_detail(chunk)
             for chunk in self._chunker.chunk(document)
         )
-        return DocumentDetail(
-            self._summary(file_name, self._repository.get_record(document_id)), chunks
-        )
+        return DocumentDetail(self._summary(file_name, record), chunks)
 
     def index_document(self, document_id: str) -> IndexDocumentResult:
         file_name = self._file_name(document_id)
@@ -210,6 +220,14 @@ class DocumentLibrary:
         if async_repository is None:
             return await asyncio.to_thread(self.detail, document_id)
         file_name = await self._file_name_async(document_id)
+        record = await async_repository.get_document_record(document_id)
+        ingestion = self._ingestion_service
+        if ingestion is not None:
+            chunks = self._chunks_from_snapshot(
+                await asyncio.to_thread(ingestion.prepare, file_name),
+                document_id=document_id,
+            )
+            return DocumentDetail(self._summary(file_name, record), chunks)
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
@@ -218,8 +236,32 @@ class DocumentLibrary:
             self._chunk_detail(chunk)
             for chunk in self._chunker.chunk(document)
         )
-        record = await async_repository.get_document_record(document_id)
         return DocumentDetail(self._summary(file_name, record), chunks)
+
+    def _chunks_from_snapshot(
+        self, snapshot: PreparedSourceSnapshot, *, document_id: str
+    ) -> tuple[dict[str, object], ...]:
+        """Project the prepared snapshot chunks for one logical document.
+
+        Detail must not reload, re-parse or re-chunk the source: the shared
+        ``IngestionService.prepare`` already did all three once, so the chunk
+        instances come straight from the snapshot and are projected to the
+        legacy ``MarkdownChunk`` shape the detail DTO still emits (staged
+        migration per design.md until step 10 removes the legacy boundary).
+        """
+        prepared = next(
+            (p for p in snapshot.prepared_documents
+             if p.document.document_id == document_id),
+            None,
+        )
+        if prepared is None:
+            raise markdown_source.DocumentNotFoundError(
+                "The requested document does not exist."
+            )
+        return tuple(
+            self._chunk_detail(to_markdown_chunk(chunk))
+            for chunk in prepared.chunks
+        )
 
     async def _file_name_async(self, document_id: str) -> str:
         for summary in await self.list_async():
