@@ -6,9 +6,11 @@ from typing import Literal, Sequence
 from llama_index.core import VectorStoreIndex
 
 from backend.core.contracts import MarkdownChunk
+from backend.core.documents import PreparedSourceSnapshot
 from backend.loaders.markdown_source import MarkdownDocument
 from backend.persistence.repository import IngestionRepository, IndexState
 from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+from backend.workflows.legacy_projection import to_markdown_chunk, to_markdown_document
 from backend.workflows.llamaindex_nodes import markdown_chunk_to_text_node
 
 
@@ -63,3 +65,39 @@ def index_document(
         except Exception as metadata_error:
             raise metadata_error from error
         raise
+
+
+
+def index_prepared_source(
+    *,
+    snapshot: PreparedSourceSnapshot,
+    identity: CollectionIdentity,
+    repository: IngestionRepository,
+    vector_store: ChromaDocumentStore,
+    index: "VectorStoreIndex",
+) -> tuple[IndexDocumentResult, ...]:
+    """Publish every prepared document in ``snapshot`` through the direct publisher.
+
+    The snapshot is the sole parse/chunk input: each ``PreparedDocument`` is
+    projected to its legacy ``(MarkdownDocument, MarkdownChunk)`` shape and
+    delegated to ``index_document``. No source reload, re-parse or re-chunk
+    happens here (design.md ``Workflow and Publication``: direct and graph
+    publishers receive the same aggregate and may derive storage-specific
+    records but cannot alter text, identity or provenance). The legacy
+    ``index_document`` helper remains the single write/retry boundary.
+    """
+    results: list[IndexDocumentResult] = []
+    for prepared in snapshot.prepared_documents:
+        document = to_markdown_document(prepared, source=snapshot.source)
+        chunks = [to_markdown_chunk(chunk) for chunk in prepared.chunks]
+        results.append(
+            index_document(
+                document=document,
+                chunks=chunks,
+                identity=identity,
+                repository=repository,
+                vector_store=vector_store,
+                index=index,
+            )
+        )
+    return tuple(results)

@@ -81,3 +81,77 @@ def test_to_markdown_chunk_is_pure_and_preserves_identity_across_calls() -> None
     assert first == second
     assert first.chunk_index == 2
     assert first.text == "second"
+
+
+
+def test_to_markdown_document_projects_publisher_read_fields_verbatim() -> None:
+    """The direct/graph publishers read document_id/relative_path/content_hash."""
+    from backend.core.documents import (
+        Chunk,
+        ParsedDocument,
+        PreparedDocument,
+        SourceFile,
+        SourceSpan,
+        TextBlock,
+    )
+    from backend.loaders.markdown_source import MarkdownDocument
+    from backend.workflows.legacy_projection import to_markdown_document
+
+    span = SourceSpan(source_id="src-1", relative_locator="guide.md", start_offset=0, end_offset=5)
+    block = TextBlock(
+        block_id="d1:b0",
+        block_index=0,
+        kind="prose",
+        text="hello",
+        heading_path=(),
+        spans=(span,),
+    )
+    document = ParsedDocument(
+        document_id="d1",
+        source_id="src-1",
+        logical_key="markdown",
+        parser_id="markdown",
+        parser_version="1",
+        content_hash="c" * 64,
+        blocks=(block,),
+        source_boundaries=tuple(range(0, 6)),
+        title=None,
+    )
+    chunk = Chunk(
+        document_id="d1",
+        chunk_id="d1:abcdef:0",
+        chunk_index=0,
+        text="hello",
+        source_path="guide.md",
+        content_hash="c" * 64,
+        chunking_policy_version="markdown-clean-bge-v2:t",
+        token_count=2,
+        heading_path=(),
+        start_offset=0,
+        end_offset=5,
+        source_id="src-1",
+        source_version="v1",
+        contributing_block_ids=("d1:b0",),
+        spans=(span,),
+    )
+    prepared = PreparedDocument(document=document, chunks=(chunk,))
+    source = SourceFile(
+        workspace_id="default",
+        source_id="src-1",
+        file_name="guide.md",
+        relative_path="guide.md",
+        media_type="text/markdown",
+        content=b"# guide\nhello\n",
+        content_hash="c" * 64,
+        source_version="v1",
+    )
+
+    legacy = to_markdown_document(prepared, source=source)
+
+    assert isinstance(legacy, MarkdownDocument)
+    assert legacy.document_id == document.document_id
+    assert legacy.file_name == source.file_name
+    assert legacy.relative_path == source.relative_path
+    assert legacy.content_hash == document.content_hash
+    assert legacy.text == "hello"  # reconstructed cleaned block text
+

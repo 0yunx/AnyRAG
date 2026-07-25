@@ -1076,3 +1076,138 @@ Reverting this slice = revert this commit; steps 1-5 core stay valid.
   source: SourceFile) -> MarkdownDocument` adapter. Then step 6
   (source-level persistence, Alembic revision after
   `20260721_markdown_chunk_metadata`).
+
+## Session 25 — unified-parser-core step 5 item 4a (direct publisher snapshot entry point)
+
+### Context
+
+Resumed `07-24-unified-parser-core` (in_progress, step 5). Session 24
+landed step 5 item 3 (document detail routing) at commit `9d5734a` with
+313 passed / 3 skipped. This session advanced step 5 item 4 (change direct
+and graph Publisher ports to accept the prepared snapshot) for the DIRECT
+publisher only and explicitly deferred the graph publisher (item 4b) to a
+later session.
+
+### Scope decision
+
+Item 4 spans two publishers with very different risk profiles:
+
+- Direct publisher (`document_indexing.index_document`): synchronous,
+  single vector store, retry boundary = `begin_attempt`/`mark_indexed`.
+  Bounded and low-risk to rewire.
+- Graph publisher (`graph_indexing.index_graph_document`): async, three
+  vector stores (chunk/entity/relation), embeddings, graph extraction,
+  lease/generation lifecycle, vector read-back validation. Substantially
+  larger and high-risk to rewire without a dedicated async RED spy set.
+
+Per the staged approach (keep legacy signatures as internal helpers, add
+new snapshot-accepting entry points that delegate), this session landed
+the direct publisher entry point and deferred the graph publisher entry
+point plus production composition wiring.
+
+### What landed (this session)
+
+- `src/backend/workflows/legacy_projection.py`: added
+  `to_markdown_document(PreparedDocument, *, source: SourceFile) ->
+  MarkdownDocument`. Projects the three fields the publishers read
+  verbatim — `document_id` (from `prepared.document.document_id`),
+  `relative_path` (from `source.relative_path`), `content_hash` (from
+  `prepared.document.content_hash`) — plus `file_name` (from `source`)
+  and a `text` reconstructed by concatenating block text (cleaned text,
+  only consumed by the legacy chunker path the snapshot publishers
+  bypass, so it never reaches a publisher write path). Lossless on
+  every field a publisher reads.
+- `src/backend/workflows/document_indexing.py`: added
+  `index_prepared_source(*, snapshot: PreparedSourceSnapshot, identity,
+  repository, vector_store, index) -> tuple[IndexDocumentResult, ...]`.
+  Iterates the snapshot's prepared documents, projects each via
+  `to_markdown_document` + `to_markdown_chunk`, and delegates to the
+  legacy `index_document` helper (the single write/retry boundary
+  stays intact). The snapshot is the sole parse/chunk input: no
+  reload/reparse/rechunk. New top-level imports: `PreparedSourceSnapshot`
+  from `backend.core.documents`, `to_markdown_chunk`/`to_markdown_document`
+  from `backend.workflows.legacy_projection`.
+- `tests/backend/workflows/test_legacy_projection.py`: added
+  `test_to_markdown_document_projects_publisher_read_fields_verbatim`
+  (constructs a `PreparedDocument` + `SourceFile`, asserts the projected
+  `MarkdownDocument` carries the publisher-read fields verbatim and
+  reconstructs cleaned block text).
+- `tests/backend/workflows/test_document_indexing_prepare.py` (new, 2
+  spy tests):
+  - `test_index_prepared_source_publishes_snapshot_chunks_without_reload_or_rechunk`:
+    builds a recording `IngestionService`, calls `prepare` once, then
+    `index_prepared_source`. Spies: a recording node adapter
+    (`monkeypatch.setattr(document_indexing, "markdown_chunk_to_text_node",
+    spy)`) captures the projected `MarkdownChunk` reaching the vector
+    write path; a recording repository + store capture the document
+    identity offered to `begin_attempt` and the `delete_document` call.
+    Asserts load/resolve/chunk each ran exactly 1x (only by `prepare`),
+    the captured chunk id/text/token_count match the snapshot projected
+    chunk, the repository saw the snapshot document_id/relative_path/
+    content_hash, and `store.deleted` == the snapshot document_id.
+  - `test_index_prepared_source_is_unchanged_when_repository_reports_compatible_state`:
+    when the repository reports an indexed state whose content hash and
+    chunking policy identity match, `index_prepared_source` returns
+    `unchanged` with no delete-before-insert and no `mark_indexed`.
+
+### Validation
+
+- `uv run ruff check src tests` -> All checks passed.
+- `uv run mypy` -> Success: no issues found in 77 source files (unchanged
+  vs. `9d5734a`; the new `index_prepared_source` and
+  `to_markdown_document` are fully typed).
+- `uv run pytest -q` -> 316 passed, 3 skipped (was 313 passed, 3 skipped
+  at `9d5734a`; +3 tests: 1 projection unit + 2 direct-publisher spies).
+- `uv run pytest tests/backend/workflows/test_document_indexing_prepare.py -q`
+  -> 2 passed.
+- `uv run pytest tests/backend/workflows/test_legacy_projection.py -q`
+  -> 4 passed.
+- `uv run pytest tests/backend/chunkers/test_markdown_golden_baseline.py -q`
+  -> 15 passed (golden baseline unchanged).
+
+### Rollback point
+
+`index_prepared_source` and `to_markdown_document` are purely additive:
+no production caller (no composition wiring, no `DocumentLibrary` path)
+consumes them yet. The legacy `index_document` helper is unchanged and
+remains the production direct-publisher entry point. Reverting this slice
+= revert this commit; sessions 24 (item 3) and earlier stay valid.
+
+### Known constraints carried into item 4b (graph publisher, next session)
+
+- The graph publisher `index_graph_document` is async and reads
+  `document.document_id`/`document.relative_path`/`document.content_hash`
+  plus `chunks` (each `MarkdownChunk`) for extraction/embedding. A new
+  `index_graph_prepared_source(*, snapshot, ...)` entry point will project
+  via `to_markdown_document`/`to_markdown_chunk` and delegate to the
+  legacy `index_graph_document` helper, preserving the lease/generation
+  lifecycle and vector read-back validation.
+- The async RED spy set must prove: `prepare` runs once; the snapshot
+  projected chunks reach extraction/embedding/the three vector stores
+  unchanged; the legacy chunker is NOT called. Spying the node adapter is
+  sync-only; the graph path needs spies on `extractor.extract`,
+  `embedding.embed`, and `chunk_store`/`entity_store`/`relation_store`
+  `upsert` (or the `index_graph_document` boundary via a recording
+  wrapper).
+- Production composition wiring (`build_chat_dependencies`/
+  `build_graph_dependencies` passing a workspace-root-aligned
+  `IngestionService`) is deferred until BOTH publisher entry points land,
+  to avoid a half-wired production path. The workspace-isolation footgun
+  from session 24 handoff still applies: `SourceFileLoader` must receive
+  a workspace-scoped root in production wiring.
+- The `document_id` derivation inconsistency (MarkdownParser uses
+  `sha256(file_name)`, non-workspace-scoped; `DocumentLibrary._document_id`
+  IS workspace-scoped) is still latent and must be reconciled when the
+  production path consumes the snapshot.
+
+### Next
+
+- Next session: implement.md step 5 item 4b — write the async graph
+  Workflow-and-Publication RED spy set (spies proving the graph publisher
+  receives one `PreparedSourceSnapshot`, no reload/reparse/rechunk), then
+  add `index_graph_prepared_source(*, snapshot, ...)` delegating to the
+  legacy `index_graph_document` helper. After both publisher entry points
+  land, wire `build_chat_dependencies`/`build_graph_dependencies` to pass
+  a workspace-root-aligned `IngestionService`. Then step 6 (source-level
+  persistence, Alembic revision after `20260721_markdown_chunk_metadata`).
+

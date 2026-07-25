@@ -12,7 +12,8 @@ boundaries. Projection is pure and lossless on the fields the publishers read.
 from __future__ import annotations
 
 from backend.core.contracts import MarkdownChunk
-from backend.core.documents import Chunk
+from backend.core.documents import Chunk, PreparedDocument, SourceFile
+from backend.loaders.markdown_source import MarkdownDocument
 
 
 def to_markdown_chunk(chunk: Chunk) -> MarkdownChunk:
@@ -38,4 +39,26 @@ def to_markdown_chunk(chunk: Chunk) -> MarkdownChunk:
         heading_path=chunk.heading_path,
         start_offset=chunk.start_offset,
         end_offset=chunk.end_offset,
+    )
+
+
+def to_markdown_document(prepared: PreparedDocument, *, source: SourceFile) -> MarkdownDocument:
+    """Project a ``PreparedDocument`` + ``SourceFile`` to a legacy ``MarkdownDocument``.
+
+    The legacy direct and graph publishers read ``document_id`` /
+    ``relative_path`` / ``content_hash`` from ``MarkdownDocument`` (and the
+    direct publisher also passes the object to ``repository.begin_attempt``).
+    Those three fields are carried verbatim from the prepared document and
+    source, so the projection is lossless on every field a publisher reads.
+    ``file_name`` is sourced from ``SourceFile``; ``text`` is reconstructed by
+    concatenating block text (the cleaned text) and is only consumed by the
+    legacy chunker path, which the snapshot publishers bypass, so it never
+    reaches a publisher write path.
+    """
+    return MarkdownDocument(
+        document_id=prepared.document.document_id,
+        file_name=source.file_name,
+        relative_path=source.relative_path,
+        content_hash=prepared.document.content_hash,
+        text="".join(block.text for block in prepared.document.blocks),
     )
