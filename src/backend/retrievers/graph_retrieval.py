@@ -7,7 +7,7 @@ from importlib import import_module
 import re
 from typing import Literal
 
-from backend.persistence.graph_repository import AsyncGraphRepository
+from backend.persistence.graph_repository import AsyncGraphRepository, PointerDomain
 from backend.vector_store.contracts import AsyncVectorStore, VectorKind, VectorSearchResult
 
 RetrievalRoute = Literal["direct", "entity", "relation"]
@@ -120,6 +120,7 @@ async def search_active_vectors(
     initial_candidates: int | None = None,
     candidate_cap: int = 100,
     record_ids: Sequence[str] | None = None,
+    pointer_domain: PointerDomain | None = None,
 ) -> tuple[VectorSearchResult, ...]:
     """Refill after SQL pointer validation without recomputing the query embedding."""
     if record_ids is not None and not record_ids:
@@ -140,7 +141,16 @@ async def search_active_vectors(
                 top_k=requested,
             )
         active_ids = await repository.active_physical_ids(
-            kind=kind, physical_ids=[candidate.physical_id for candidate in coarse]
+            kind=kind,
+            physical_ids=[candidate.physical_id for candidate in coarse],
+            pointer_domain=(
+                pointer_domain
+                or (
+                    "source"
+                    if store.identity.schema_version == "source-vector-v1"
+                    else "both"
+                )
+            ),
         )
         for candidate in coarse:
             if candidate.physical_id in active_ids and candidate.record_id not in seen:

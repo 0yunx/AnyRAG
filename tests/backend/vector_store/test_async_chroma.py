@@ -40,6 +40,24 @@ class FakeCollection:
         self.deleted = kwargs
 
 
+def test_source_vector_schema_uses_an_isolated_deterministic_collection_name() -> None:
+    legacy = VectorCollectionIdentity("chunks", "chunk")
+    source = VectorCollectionIdentity(
+        "chunks", "chunk", schema_version="source-vector-v1"
+    )
+    same = VectorCollectionIdentity(
+        "chunks", "chunk", schema_version="source-vector-v1"
+    )
+    entity = VectorCollectionIdentity(
+        "chunks", "entity", schema_version="source-vector-v1"
+    )
+
+    assert legacy.physical_name == "chunks"
+    assert source.physical_name == same.physical_name
+    assert source.physical_name.startswith("chunks_chunk_")
+    assert source.physical_name != entity.physical_name
+
+
 def test_precomputed_vector_is_written_and_searched_without_embedding_callback() -> None:
     async def scenario() -> None:
         collection = FakeCollection()

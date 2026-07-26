@@ -52,7 +52,7 @@ Likely files:
 ### 4. Shared Chunker and Node Adapter
 
 - [x] Refactor the existing Markdown chunker to consume `ParsedDocument/TextBlock` and emit shared `Chunk` without semantic changes.
-- [x] Keep temporary compatibility helpers only for staged test migration.
+- [x] Keep temporary compatibility helpers only through parity, then remove the newly introduced projections after production cutover.
 - [x] Generalize `markdown_chunk_to_text_node` to the shared Chunk plus publication context.
 - [x] Deterministically serialize heading paths/source spans and reject unsafe metadata.
 - [x] Prove exact Chunk text/order/ID/token/heading/offset parity across the golden corpus.
@@ -70,9 +70,9 @@ Rollback point: old workflow entry points remain wired until parity passes.
 
 - [x] Add `IngestionService.prepare(SourceFile) -> PreparedSourceSnapshot`.
 - [x] Validate complete Parser output before Publisher mutation (`PreparedSourceSnapshot.__post_init__` enforces unique document IDs, unique logical keys, source ownership, contiguous chunk indexes; `IngestionService.prepare` constructs it once per source).
-- [x] Route document detail through the shared prepare result. *(detail path landed: document_library.detail/detail_async delegate to IngestionService.prepare(file_name) when ingestion_service is wired, else legacy fallback; legacy_projection.to_markdown_chunk(Chunk) -> MarkdownChunk projects the 11 shared fields verbatim; 	est_document_library_prepare.py spies prove load/resolve/chunk each run exactly once and the legacy chunker is NOT called. Direct/graph publisher rewiring is item 4 below, still deferred.)*
-- [x] Change direct and graph Publisher ports to accept the prepared snapshot or its prepared documents. *(direct publisher landed previously: `document_indexing.index_prepared_source(*, snapshot, identity, repository, vector_store, index) -> tuple[IndexDocumentResult, ...]` projects each `PreparedDocument` via `to_markdown_document`/`to_markdown_chunk` and delegates to the legacy `index_document` helper; `test_document_indexing_prepare.py` spies prove one prepare, exact projected chunks at the vector write path, no reload/reparse/rechunk. Graph publisher landed this session: `graph_indexing.index_prepared_source(*, snapshot, repository, chunk_store, entity_store, relation_store, embedding, extractor, summarize, owner_id, ...) -> tuple[GraphIndexingResult, ...]` projects each `PreparedDocument` via the same legacy projection and delegates to the legacy `index_graph_document` helper, passing `snapshot.chunking_policy_identity` as the `chunking_policy_version` so the SQL generation boundary matches the snapshot identity; `test_graph_indexing_prepare.py` combines the recording-service pattern (load/resolve/chunk each run exactly once) with the graph fake-repository/stores/embedding/extractor pattern to prove the projected chunks reach the extraction, embedding and chunk-vector write paths with the snapshot's document identity, source path, content hash and policy identity, plus an empty-snapshot case proving zero extraction/embedding/vector writes. Production composition wiring of `IngestionService` into `build_chat_dependencies`/`build_graph_dependencies` is deferred: both prepared publishers now exist but production still calls the legacy `index_document`/`index_graph_document` paths until a dedicated composition-wiring session swaps the call sites.)*
-- [x] Use spies to prove no Publisher reloads, reparses or rechunks (`test_source_ingestion.py` spies assert load/resolve/parse/chunk each run exactly once per `prepare`; Publisher-side spy proof is part of the deferred Workflow-and-Publication test set once items 3-4 land).
+- [x] Route document detail through the shared prepare result. *(`DocumentLibrary.detail/detail_async` read shared `Chunk` instances directly; `test_document_library_prepare.py` proves load/resolve/parse/chunk each execute once and the legacy chunker is not called.)*
+- [x] Change direct and graph Publisher ports to accept the prepared snapshot or its prepared documents. *(`graph_indexing.index_prepared_source` owns the source transaction and writes the direct Chunk plus entity/relation routes from one immutable snapshot; production composition invokes only this source-owned port.)*
+- [x] Use spies to prove no Publisher reloads, reparses or rechunks. *(`test_source_ingestion.py`, `test_document_library_prepare.py`, and `test_graph_indexing_prepare.py` cover the prepare, detail, direct Chunk and graph paths.)*
 
 Likely files:
 
@@ -89,7 +89,7 @@ Likely files:
 - [x] Add an Alembic revision after `20260721_markdown_chunk_metadata` for sources, source generations/leases and source-generation ownership of logical documents/chunks. *(3a: migration `20260724_unified_parser_sources` — `sources`/`source_generations`/`source_leases` + nullable `source_generation_id` on `chunks`/`entities`/`relations`/`vector_pointers`.)*
 - [x] Keep the migration additive; do not drop legacy structures. *(3a: `document_generations`/`document_leases` retained; upgrade/downgrade/re-upgrade verified on temp SQLite.)*
 - [x] Add repository ports for source state, fenced lease, generation staging, transition, atomic publish, failure recovery and active-pointer validation. *(3a done: `acquire_source_lease`/`release_source_lease`/`current_source_state`/`begin_source_generation`/`transition_source_generation`/`publish_source_generation`/`mark_source_generation_failed`/`recover_abandoned_source_generations` + SQL round-trip tests. **3b done:** nullable migration + design contracts (commit `4a1dc60`). **3c done:** `stage_source_chunks`, full atomic `publish_source_generation` (pointer/aggregate/tombstone switching via `_publish_source_pointer` + reused `_activate_aggregate_revision`/`_tombstone_logical_record`), `validate_source_pointers` read-only drift probe, parallel `uq_chunk_source_generation` + `ix_chunk_source_active_lookup` (migration `20260725_chunk_source_constraints`), +11 persistence/migration tests. Section 8 retrieval hard-dependency deferred per Q8.)*
-- [ ] Change internal reindex ownership from document to source while preserving current Markdown API projections. *(Deferred to §9 — reindex cutover is where document→source ownership actually lands.)*
+- [x] Change internal reindex ownership from document to source while preserving current Markdown API projections. *(Completed in §9: nullable `reindex_job_items.source_id`, source identity verification before work, external `document_id` response unchanged.)*
 - [x] Test upgrade from the previous head and SQL round trips for Parser/provenance/table state. *(3a: 4 new `tests/backend/persistence/test_source_repository.py` — lease lifecycle+conflict, generation publish round-trip, failure+recovery, workspace isolation; persistence 17 passed, backend 322 passed.)*
 
 High-risk files:
@@ -146,11 +146,15 @@ the next round boundary per Q8.
   the source domain whose `source_generation_id != active`, returns a full
   count + separately bounded deterministic sample. Not wired into
   `current_source_state` (Q7).
-- [ ] §8 retrieval reads `source_generation_id` — hard dependency triggered
+- [x] §8 retrieval reads `source_generation_id` — hard dependency triggered
   by source-owned pointer rows entering `vector_pointers` (Q8). **Deferred to
-  the next round** per the Q8 boundary: slice 3c only writes source-owned
-  pointers and validates drift; retrieval still reads the document-generation
-  domain. §8 is the next large slice.
+  the next round** per the Q8 boundary. *(Completed 2026-07-26: active Chunk
+  reads, physical pointer validation, graph source-chunk mapping and graph
+  neighborhoods now accept either the active document generation or active
+  source generation. Pointer-domain transfer hides the legacy Chunk; source
+  pointers are invisible before commit and after drift/tombstone. Source
+  persistence 17 passed, graph repository/retriever 22 passed, full backend
+  335 passed / 3 skipped; Ruff and mypy passed.)*
 - [x] Validation: round-trip test for source-owned chunk staging + publish;
   ruff/mypy/pytest; alembic upgrade/downgrade reversible. 11 new tests in
   `tests/backend/persistence/test_source_repository.py`: stage+publish with
@@ -161,14 +165,23 @@ the next round boundary per Q8.
 
 ### 7. Atomic Direct and Graph Publication
 
-- [ ] Move source lease/generation coordination above individual logical documents.
-- [ ] Stage every logical document and Chunk before vector publication.
-- [ ] Remove direct-index delete-before-insert behavior.
-- [ ] Tag direct TextNodes and graph VectorRecords with safe source-generation identity, flush and read back every required record.
-- [ ] Publish all source pointers and version/cursor state in one fenced SQL transaction.
-- [ ] Queue replaced vectors for rollback-protected GC only after commit.
-- [ ] Extend restart-based crash tests to a two-document source and both Publisher paths.
-- [ ] 增加并发测试：同一 `source_id` 并发上传串行化（后到者等待或失败、不交叉写替代际），不同 `source_id` 可并行。
+- [x] Move source lease/generation coordination above individual logical documents.
+- [x] Stage every logical document and Chunk before vector publication.
+- [x] Remove direct-index delete-before-insert behavior.
+- [x] Tag direct TextNodes and graph VectorRecords with safe source-generation identity, flush and read back every required record.
+- [x] Publish all source pointers and version/cursor state in one fenced SQL transaction.
+- [x] Queue replaced vectors for rollback-protected GC only after commit.
+- [x] Extend restart-based crash tests to a two-document source and both Publisher paths.
+- [x] 增加并发测试：同一 `source_id` 并发上传串行化（后到者等待或失败、不交叉写替代际），不同 `source_id` 可并行。
+
+Completed 2026-07-26. One source generation stages `source_documents`, typed
+block/table provenance and shared Chunks, then persists a complete vector
+manifest before Chunk/entity/relation upserts. Readback precedes one fenced SQL
+publish. Cancellation records `FAILED`; abandoned manifests enter recoverable
+GC; post-commit lease cleanup cannot mask success. Tombstones publish no Chunk
+pointers but may republish graph aggregates. Final shared-entity deletion is
+allowed across a deleted pointer owner only after SQL proves no other active
+evidence remains.
 
 High-risk files:
 
@@ -181,10 +194,16 @@ High-risk files:
 
 ### 8. Active Visibility and Retrieval
 
-- [ ] Validate direct and graph candidates against the active source generation/pointers.
-- [ ] Oversample deterministically when stale physical records consume a candidate window.
-- [ ] Preserve current retrieval DTOs, source paths, scores and Markdown API behavior.
-- [ ] Test uncommitted and stale vectors, removed logical documents, workspace isolation and direct collection failure.
+- [x] Validate direct and graph candidates against the active source generation/pointers.
+- [x] Oversample deterministically when stale physical records consume a candidate window.
+- [x] Preserve current retrieval DTOs, source paths, scores and Markdown API behavior.
+- [x] Test uncommitted and stale vectors, removed logical documents, workspace isolation and direct collection failure.
+
+Completed 2026-07-26. `active_physical_ids`, `get_active_chunks`,
+`source_chunk_ids`, and `graph_neighborhood` use dual document/source activity
+checks while still requiring the current logical pointer. Existing refill logic
+therefore rejects stale source-owned physical records and expands the candidate
+window without re-embedding. No retrieval DTO changed.
 
 Likely files:
 
@@ -196,20 +215,42 @@ Likely files:
 
 ### 9. Reindex Migration and Cutover
 
-- [ ] Add independent ingestion/node/vector schema identities without changing Markdown rule versions.
-- [ ] Queue/reuse `migration:unified-parser-v1` for every Markdown source.
-- [ ] Resume stale claims and partial jobs using existing worker fencing.
-- [ ] Add cutover validation for item completion, source/document/chunk counts, golden parity and absence of FAILED generations (four objective criteria).
-- [ ] 暴露迁移期间 per-source 状态、进度计数和失败列表，供运维定位失败来源。
-- [ ] Preserve old tables/collections and document the operational maintenance/cutover/rollback sequence.
-- [ ] Keep existing admin reindex request/response and frontend schema unchanged.
+- [x] Add independent ingestion/node/vector schema identities without changing Markdown rule versions.
+- [x] Queue/reuse `migration:unified-parser-v1` for every Markdown source.
+- [x] Resume stale claims and partial jobs using existing worker fencing.
+- [x] Add cutover validation for item completion, source/document/chunk counts, golden parity and absence of FAILED generations (four objective criteria).
+- [x] 暴露迁移期间 per-source 状态、进度计数和失败列表，供运维定位失败来源。
+- [x] Preserve old tables/collections and document the operational maintenance/cutover/rollback sequence.
+- [x] Keep existing admin reindex request/response and frontend schema unchanged.
+
+Completed 2026-07-26. `source-node-v1` and `source-vector-v1` isolate new
+metadata/collections while the Markdown cleaning/chunk policy identity remains
+unchanged. Reindex claims persist `source_id`, reconciliation reuses one
+`migration:unified-parser-v1` job, and `UnifiedCutoverStatus` exposes per-source
+state, progress, failures, actual legacy/unified counts and the four objective
+gates. The maintenance/cutover/rollback runbook is recorded in `design.md`.
 
 ### 10. Remove Production Markdown-Specific Boundaries
 
-- [ ] Replace remaining production imports of `MarkdownDocument` and `MarkdownChunk` in document detail, direct indexing, graph indexing, persistence and composition.
-- [ ] Remove compatibility helpers only after all migrated tests use shared contracts.
-- [ ] Confirm the next local text-PDF Parser can register and reach both Publishers using only shared interfaces; use a fake Parser contract test, not a production PDF implementation.
-- [ ] Update `.trellis/spec/backend/` contracts after implementation through `trellis-update-spec`.
+- [x] Replace remaining production imports of `MarkdownDocument` and `MarkdownChunk` in document detail, direct indexing, graph indexing, persistence and composition.
+- [x] Remove compatibility helpers only after all migrated tests use shared contracts.
+- [x] Confirm the next local text-PDF Parser can register and reach both Publishers using only shared interfaces; use a fake Parser contract test, not a production PDF implementation.
+- [x] Update `.trellis/spec/backend/` contracts after implementation through `trellis-update-spec`.
+
+Production composition now builds only `IngestionService`/`DocumentChunker`
+for preparation and the source-owned publisher; it no longer constructs the
+legacy direct Chroma/index/repository stack. The temporary `legacy_projection`
+and prepared-to-legacy publisher tests were removed one explicit file at a
+time. Pre-existing synchronous compatibility entry points remain isolated for
+rollback, as allowed by the task's Out of Scope cleanup boundary. A fake
+`application/pdf` Parser with page provenance reaches the shared Chunk, node
+metadata and source publisher without any Markdown projection.
+
+Final review added executable contracts in
+`.trellis/spec/backend/unified-source-ingestion-guidelines.md` and closed
+workspace-scoped document identity, strict delimiter width, replacement-lease
+recovery, shared graph pointer carry-forward, dual-domain recovery, source
+lease HTTP mapping and retrieval P95 enforcement gaps.
 
 ## Validation Commands
 
@@ -234,12 +275,12 @@ Migration tests must create a temporary SQLite database, upgrade it from `202607
 
 ## Review Gates
 
-- [ ] Domain contracts and Registry tests pass before workflow migration.
-- [ ] Markdown golden parity passes before old production types are removed.
-- [ ] Source-level crash matrix passes before the new read path can be enabled.
-- [ ] Migration resume and rollback evidence passes before maintenance cutover is documented as ready.
-- [ ] `trellis-check` completes after implementation and again after any cross-layer correction.
-- [ ] No batch file/directory deletion command is used; legacy cleanup remains out of scope.
+- [x] Domain contracts and Registry tests pass before workflow migration.
+- [x] Markdown golden parity passes before old production types are removed.
+- [x] Source-level crash matrix passes before the new read path can be enabled.
+- [x] Migration resume and rollback evidence passes before maintenance cutover is documented as ready.
+- [x] `trellis-check` completes after implementation and again after any cross-layer correction.
+- [x] No batch file/directory deletion command is used; legacy cleanup remains out of scope.
 
 
 

@@ -55,7 +55,7 @@ def test_gc_runner_deletes_due_physical_vectors(tmp_path: Path) -> None:
                             next_retry_at=None,
                             error_code=None,
                             eligible_at=now - timedelta(hours=offset),
-                            rollback_protected=False,
+                            rollback_protected=True,
                             created_at=now - timedelta(hours=offset),
                             updated_at=now,
                         )
@@ -108,7 +108,7 @@ def test_gc_runner_records_retryable_vector_failure(tmp_path: Path) -> None:
                             next_retry_at=None,
                             error_code=None,
                             eligible_at=now - timedelta(hours=offset),
-                            rollback_protected=False,
+                            rollback_protected=True,
                             created_at=now - timedelta(hours=offset),
                             updated_at=now,
                         )

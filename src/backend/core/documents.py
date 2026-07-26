@@ -11,7 +11,7 @@ Field contracts live in ``.trellis/tasks/07-24-unified-parser-core/design.md``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 BlockKind = Literal[
     "prose",
@@ -26,6 +26,53 @@ BlockKind = Literal[
 ]
 
 TableState = Literal["structured", "text_only"]
+
+
+def _is_safe_relative_locator(value: str) -> bool:
+    normalized = value.replace("\\", "/")
+    return (
+        bool(value)
+        and not normalized.startswith("/")
+        and ":" not in normalized.split("/", 1)[0]
+        and ".." not in normalized.split("/")
+    )
+
+
+class ChunkProjection(Protocol):
+    """Common immutable fields read by legacy and source-owned publishers."""
+
+    @property
+    def document_id(self) -> str: ...
+
+    @property
+    def chunk_id(self) -> str: ...
+
+    @property
+    def chunk_index(self) -> int: ...
+
+    @property
+    def text(self) -> str: ...
+
+    @property
+    def source_path(self) -> str: ...
+
+    @property
+    def content_hash(self) -> str: ...
+
+    @property
+    def chunking_policy_version(self) -> str: ...
+
+    @property
+    def token_count(self) -> int: ...
+
+    @property
+    def heading_path(self) -> tuple[str, ...]: ...
+
+    @property
+    def start_offset(self) -> int: ...
+
+    @property
+    def end_offset(self) -> int: ...
 
 
 class PreparedSnapshotError(ValueError):
@@ -49,10 +96,16 @@ class SourceSpan:
     def __post_init__(self) -> None:
         if not self.source_id:
             raise PreparedSnapshotError("SourceSpan.source_id must be non-empty.")
-        if not self.relative_locator:
-            raise PreparedSnapshotError("SourceSpan.relative_locator must be non-empty.")
+        if not _is_safe_relative_locator(self.relative_locator):
+            raise PreparedSnapshotError(
+                "SourceSpan.relative_locator must be a safe relative locator."
+            )
         if self.page_number is not None and self.page_number < 1:
             raise PreparedSnapshotError("SourceSpan.page_number must be one-based.")
+        if (self.start_offset is None) != (self.end_offset is None):
+            raise PreparedSnapshotError(
+                "SourceSpan offsets must both be present or both be absent."
+            )
         if self.start_offset is not None and self.start_offset < 0:
             raise PreparedSnapshotError("SourceSpan.start_offset must be non-negative.")
         if self.end_offset is not None and self.end_offset < 0:
@@ -85,6 +138,8 @@ class TableData:
                     raise PreparedSnapshotError(
                         "Structured table rows must match the header width."
                     )
+        elif self.headers or self.rows:
+            raise PreparedSnapshotError("Text-only tables cannot carry guessed structure.")
 
 
 @dataclass(frozen=True)
@@ -154,6 +209,10 @@ class ParsedDocument:
         for index, block in enumerate(self.blocks):
             if block.block_index != index:
                 raise PreparedSnapshotError("TextBlock indexes must be contiguous from 0.")
+            if any(span.source_id != self.source_id for span in block.spans):
+                raise PreparedSnapshotError(
+                    "Every TextBlock source span must belong to its document source."
+                )
         total_text_len = sum(len(block.text) for block in self.blocks)
         if len(self.source_boundaries) != total_text_len + 1:
             raise PreparedSnapshotError(
@@ -201,18 +260,26 @@ class Chunk:
             raise PreparedSnapshotError("Chunk.chunk_index must be non-negative.")
         if not self.text.strip():
             raise PreparedSnapshotError("Chunk.text must be non-blank.")
+        if not self.content_hash or not self.chunking_policy_version:
+            raise PreparedSnapshotError("Chunk requires stable content and policy identities.")
         if self.token_count <= 0:
             raise PreparedSnapshotError("Chunk.token_count must be positive.")
         if not self.source_id:
             raise PreparedSnapshotError("Chunk.source_id must be non-empty.")
         if not self.source_version:
             raise PreparedSnapshotError("Chunk.source_version must be non-empty.")
+        if not _is_safe_relative_locator(self.source_path):
+            raise PreparedSnapshotError("Chunk.source_path must be a safe relative locator.")
         if not self.contributing_block_ids:
             raise PreparedSnapshotError("Chunk requires at least one contributing block.")
         if not self.spans:
             raise PreparedSnapshotError("Chunk requires at least one SourceSpan.")
-        if self.end_offset < self.start_offset:
-            raise PreparedSnapshotError("Chunk.end_offset precedes start_offset.")
+        if any(span.source_id != self.source_id for span in self.spans):
+            raise PreparedSnapshotError("Every Chunk source span must belong to its source.")
+        if self.start_offset < 0:
+            raise PreparedSnapshotError("Chunk.start_offset must be non-negative.")
+        if self.end_offset <= self.start_offset:
+            raise PreparedSnapshotError("Chunk offsets must form a non-empty span.")
 
 
 @dataclass(frozen=True)
@@ -233,10 +300,10 @@ class SourceFile:
             raise PreparedSnapshotError("SourceFile.workspace_id must be non-empty.")
         if not self.source_id:
             raise PreparedSnapshotError("SourceFile.source_id must be non-empty.")
-        if not self.file_name:
-            raise PreparedSnapshotError("SourceFile.file_name must be non-empty.")
-        if not self.relative_path:
-            raise PreparedSnapshotError("SourceFile.relative_path must be non-empty.")
+        if not self.file_name or "/" in self.file_name or "\\" in self.file_name:
+            raise PreparedSnapshotError("SourceFile.file_name must be one safe name.")
+        if not _is_safe_relative_locator(self.relative_path):
+            raise PreparedSnapshotError("SourceFile.relative_path must be a safe relative locator.")
         if not self.media_type:
             raise PreparedSnapshotError("SourceFile.media_type must be non-empty.")
         if not self.content_hash:
@@ -253,6 +320,7 @@ class PreparedDocument:
     chunks: tuple[Chunk, ...]
 
     def __post_init__(self) -> None:
+        block_ids = {block.block_id for block in self.document.blocks}
         chunk_ids = [chunk.chunk_id for chunk in self.chunks]
         if len(set(chunk_ids)) != len(chunk_ids):
             raise PreparedSnapshotError("Chunk IDs must be unique within a prepared document.")
@@ -263,6 +331,10 @@ class PreparedDocument:
                 raise PreparedSnapshotError("Chunk.document_id must match its owner.")
             if chunk.source_id != self.document.source_id:
                 raise PreparedSnapshotError("Chunk.source_id must match its owner.")
+            if not set(chunk.contributing_block_ids).issubset(block_ids):
+                raise PreparedSnapshotError(
+                    "Chunk contributing block IDs must exist in its document."
+                )
 
 
 @dataclass(frozen=True)
@@ -285,9 +357,7 @@ class PreparedSourceSnapshot:
         if not self.parser_id:
             raise PreparedSnapshotError("PreparedSourceSnapshot.parser_id must be non-empty.")
         if not self.parser_version:
-            raise PreparedSnapshotError(
-                "PreparedSourceSnapshot.parser_version must be non-empty."
-            )
+            raise PreparedSnapshotError("PreparedSourceSnapshot.parser_version must be non-empty.")
         if not self.chunking_policy_identity:
             raise PreparedSnapshotError(
                 "PreparedSourceSnapshot.chunking_policy_identity must be non-empty."
@@ -298,10 +368,43 @@ class PreparedSourceSnapshot:
         logical_keys = [prepared.document.logical_key for prepared in self.prepared_documents]
         if len(set(logical_keys)) != len(logical_keys):
             raise PreparedSnapshotError("Logical keys must be unique within a snapshot.")
+        block_ids = [
+            block.block_id
+            for prepared in self.prepared_documents
+            for block in prepared.document.blocks
+        ]
+        if len(set(block_ids)) != len(block_ids):
+            raise PreparedSnapshotError("TextBlock IDs must be unique within a snapshot.")
+        chunk_ids = [
+            chunk.chunk_id for prepared in self.prepared_documents for chunk in prepared.chunks
+        ]
+        if len(set(chunk_ids)) != len(chunk_ids):
+            raise PreparedSnapshotError("Chunk IDs must be unique within a snapshot.")
         source_id = self.source.source_id
         for prepared in self.prepared_documents:
             if prepared.document.source_id != source_id:
                 raise PreparedSnapshotError(
                     "Every parsed document must belong to the snapshot source."
                 )
-
+            if (
+                prepared.document.parser_id != self.parser_id
+                or prepared.document.parser_version != self.parser_version
+            ):
+                raise PreparedSnapshotError(
+                    "Every parsed document must match the resolved Parser identity."
+                )
+            if not prepared.chunks and any(
+                block.kind not in ("blank", "heading") and bool(block.text.strip())
+                for block in prepared.document.blocks
+            ):
+                raise PreparedSnapshotError(
+                    "A non-blank indexable document must produce at least one Chunk."
+                )
+            if any(
+                chunk.source_path != self.source.relative_path
+                or chunk.source_version != self.source.source_version
+                for chunk in prepared.chunks
+            ):
+                raise PreparedSnapshotError(
+                    "Every Chunk must match the snapshot source path and version."
+                )

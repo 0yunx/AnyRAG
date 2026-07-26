@@ -6,6 +6,7 @@ The sole runtime boundary that reads `.env` and constructs infrastructure settin
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping
 from urllib.parse import urlparse
@@ -19,19 +20,14 @@ from backend.core.contracts import (
 )
 
 if TYPE_CHECKING:
-    from llama_index.core import VectorStoreIndex
-
     from backend.agents.rag_agent import AgentChatWorkflow
-    from backend.chunkers.markdown_chunker import MarkdownChunker
     from backend.extractors.openai_compatible import OpenAICompatibleDescriptionSummarizer
     from backend.persistence.graph_repository import AsyncGraphRepository
-    from backend.persistence.repository import DocumentRepository
     from backend.vector_store.async_chroma import AsyncChromaVectorStore
-    from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
     from backend.rerankers.local_installer import LocalRerankerManager
-    from backend.workflows.document_library import GraphIndexer
+    from backend.workflows.document_library import SourceIndexer
     from backend.workflows.source_ingestion import IngestionService
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
@@ -114,6 +110,7 @@ class GraphSettings:
     relation_context_max_tokens: int
     gc_retention_hours: int
     gc_retention_versions: int
+    unified_golden_parity_passed: bool
 
 
 @dataclass(frozen=True)
@@ -148,14 +145,11 @@ class AppSettings:
 
 @dataclass(frozen=True)
 class IndexingDependencies:
-    """Concrete infrastructure assembled once at the composition boundary."""
+    """Unified source-preparation dependencies assembled once at startup."""
 
     settings: AppSettings
-    identity: "CollectionIdentity"
-    chunker: "MarkdownChunker"
-    repository: "DocumentRepository"
-    vector_store: "ChromaDocumentStore"
-    index: "VectorStoreIndex"
+    chunking_policy_identity: str
+    ingestion_service: "IngestionService"
 
 
 @dataclass(frozen=True)
@@ -178,7 +172,7 @@ class GraphDependencies:
     answer_rag: "MixedAnswerWorkflow"
     extractor: "RetryingCachedGraphExtractor"
     summarize: "OpenAICompatibleDescriptionSummarizer"
-    index_document: "GraphIndexer"
+    index_document: "SourceIndexer"
     gc_runner: "GraphGcRunner"
     local_reranker: "LocalRerankerManager"
     embedding_health: Callable[[], Awaitable[None]]
@@ -312,9 +306,9 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     source_metadata_policy = environment.get("GRAPH_SOURCE_METADATA_POLICY", "KEEP").upper()
     if source_metadata_policy not in {"KEEP", "FIFO"}:
         raise RagConfigurationError("GRAPH_SOURCE_METADATA_POLICY must be KEEP or FIFO.")
-    raw_related_chunk_selection = environment.get(
-        "GRAPH_RELATED_CHUNK_SELECTION", "VECTOR"
-    ).strip().upper()
+    raw_related_chunk_selection = (
+        environment.get("GRAPH_RELATED_CHUNK_SELECTION", "VECTOR").strip().upper()
+    )
     if raw_related_chunk_selection not in {"VECTOR", "WEIGHT"}:
         raise RagConfigurationError("GRAPH_RELATED_CHUNK_SELECTION must be VECTOR or WEIGHT.")
     related_chunk_selection: Literal["VECTOR", "WEIGHT"] = (
@@ -374,6 +368,10 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         gc_retention_versions=_defaulted_int(
             environment, name="GC_RETENTION_VERSIONS", default=2, minimum=2, maximum=100
         ),
+        unified_golden_parity_passed=_boolean(
+            environment,
+            "UNIFIED_GOLDEN_PARITY_PASSED",
+        ),
     )
     from backend.rerankers.local_installer import (
         ALLOWED_MODEL_REPOSITORY,
@@ -421,61 +419,13 @@ def load_storage_settings() -> StorageSettings:
 
 
 def build_indexing_dependencies() -> IndexingDependencies:
-    """Construct the explicit persistent-indexing graph without global LlamaIndex state."""
-    from backend.chunkers.markdown_chunker import (
+    """Construct the format-neutral prepare path used by source publication."""
+    from backend.chunkers.document_chunker import (
         ChunkPolicy,
+        DocumentChunker,
         HuggingFaceMarkdownTokenizer,
-        MarkdownChunker,
     )
-    from backend.embeddings.openai_compatible import build_llamaindex_embedding
-    from backend.persistence.repository import DocumentRepository
-    from backend.vector_store.chroma_store import CollectionIdentity, build_chroma_store
-    from backend.workflows.llamaindex_index import create_storage_context, create_vector_index
-
-    settings = load_settings()
-    tokenizer = HuggingFaceMarkdownTokenizer.from_file(
-        model_id=settings.embedding.model,
-        tokenizer_path=settings.chunking.tokenizer_path,
-    )
-    chunker = MarkdownChunker(
-        tokenizer,
-        ChunkPolicy(settings.chunking.max_tokens, settings.chunking.overlap_tokens),
-    )
-    identity = CollectionIdentity(
-        embedding_model=settings.embedding.model,
-        chunking_policy_version=chunker.policy_version,
-    )
-    vector_store = build_chroma_store(
-        embedding=settings.embedding, storage=settings.storage, identity=identity
-    )
-    index = create_vector_index(
-        storage_context=create_storage_context(vector_store=vector_store.as_llamaindex_store()),
-        embed_model=build_llamaindex_embedding(settings.embedding),
-    )
-    return IndexingDependencies(
-        settings=settings,
-        identity=identity,
-        chunker=chunker,
-        repository=DocumentRepository(
-            settings.storage.sqlite_database_url,
-            workspace_id=settings.graph.workspace_id,
-        ),
-        vector_store=vector_store,
-        index=index,
-    )
-
-
-def build_ingestion_service() -> "IngestionService":
-    """Construct the unified prepare entry point additively.
-
-    Wires the real ``SourceFileLoader`` / ``ParserRegistry`` /
-    ``DocumentChunker`` behind ``IngestionService.prepare`` without
-    rewiring the existing direct/graph publishers, which still consume the
-    legacy ``MarkdownChunker`` path until items 3-5 of implement.md step 5
-    migrate them onto ``PreparedSourceSnapshot``.
-    """
-    from backend.chunkers.document_chunker import ChunkPolicy, DocumentChunker
-    from backend.chunkers.markdown_chunker import HuggingFaceMarkdownTokenizer
+    from backend.loaders import markdown_source
     from backend.loaders.source_file import SourceFileLoader
     from backend.parsers.markdown_parser import MarkdownParser
     from backend.parsers.registry import ParserRegistry
@@ -486,15 +436,31 @@ def build_ingestion_service() -> "IngestionService":
         model_id=settings.embedding.model,
         tokenizer_path=settings.chunking.tokenizer_path,
     )
-    chunker = DocumentChunker(
-        tokenizer,
-        ChunkPolicy(settings.chunking.max_tokens, settings.chunking.overlap_tokens),
-    )
-    return IngestionService(
-        loader=SourceFileLoader(workspace_id=settings.graph.workspace_id),
+    policy = ChunkPolicy(settings.chunking.max_tokens, settings.chunking.overlap_tokens)
+    document_chunker = DocumentChunker(tokenizer, policy)
+    document_root = markdown_source.MVP_DOCUMENT_DIRECTORY
+    if settings.graph.workspace_id != "default":
+        document_root = (
+            document_root / sha256(settings.graph.workspace_id.encode("utf-8")).hexdigest()[:16]
+        )
+    ingestion_service = IngestionService(
+        loader=SourceFileLoader(
+            workspace_id=settings.graph.workspace_id,
+            root=document_root,
+        ),
         registry=ParserRegistry((MarkdownParser(),)),
-        chunker=chunker,
+        chunker=document_chunker,
     )
+    return IndexingDependencies(
+        settings=settings,
+        chunking_policy_identity=document_chunker.policy_version,
+        ingestion_service=ingestion_service,
+    )
+
+
+def build_ingestion_service() -> "IngestionService":
+    """Construct the single unified source-preparation entry point."""
+    return build_indexing_dependencies().ingestion_service
 
 
 def build_chat_dependencies() -> ChatDependencies:
@@ -535,12 +501,11 @@ def build_chat_dependencies() -> ChatDependencies:
 
 def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     """Build the async graph/query stack from already validated settings."""
-    from collections.abc import Sequence
     from uuid import uuid4
 
     from tiktoken import encoding_for_model, get_encoding
 
-    from backend.core.contracts import MarkdownChunk
+    from backend.core.documents import PreparedSourceSnapshot
     from backend.embeddings.openai_compatible import build_async_embedding_client
     from backend.extractors.openai_compatible import (
         OpenAICompatibleAnswerGenerator,
@@ -550,7 +515,6 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     )
     from backend.persistence.extraction_cache import SqlLlmCache
     from backend.persistence.graph_repository import AsyncGraphRepository
-    from backend.loaders.markdown_source import MarkdownDocument
     from backend.rerankers.cohere import CohereRemoteReranker
     from backend.rerankers.fallback import FallbackReranker, LocalBgeReranker
     from backend.rerankers.local_installer import LocalRerankerManager, SecureLocalRerankerInstaller
@@ -560,7 +524,10 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.workflows.context_budget import ContextBudgeter
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
-    from backend.workflows.graph_indexing import GraphIndexingResult, index_graph_document
+    from backend.workflows.graph_indexing import (
+        GraphIndexingResult,
+        index_prepared_source,
+    )
     from backend.workflows.mixed_answer import MixedAnswerWorkflow
     from backend.workflows.retrieve_rag import RetrieveRagWorkflow
     from backend.health.providers import OpenAICompatibleProviderProbe
@@ -576,15 +543,27 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         "source_metadata_policy": settings.graph.source_metadata_policy,
     }
     chunk_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(settings.graph.chunk_collection, "chunk"),
+        identity=VectorCollectionIdentity(
+            settings.graph.chunk_collection,
+            "chunk",
+            schema_version="source-vector-v1",
+        ),
         **store_kwargs,  # type: ignore[arg-type]
     )
     entity_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(settings.graph.entity_collection, "entity"),
+        identity=VectorCollectionIdentity(
+            settings.graph.entity_collection,
+            "entity",
+            schema_version="source-vector-v1",
+        ),
         **store_kwargs,  # type: ignore[arg-type]
     )
     relation_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(settings.graph.relation_collection, "relation"),
+        identity=VectorCollectionIdentity(
+            settings.graph.relation_collection,
+            "relation",
+            schema_version="source-vector-v1",
+        ),
         **store_kwargs,  # type: ignore[arg-type]
     )
     gc_runner = GraphGcRunner(
@@ -696,16 +675,11 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         generator=OpenAICompatibleAnswerGenerator(settings.llm),
     )
 
-    async def graph_indexer(
-        document: MarkdownDocument,
-        chunks: Sequence[MarkdownChunk],
-        tombstone: bool,
-        chunking_policy_version: str,
-    ) -> GraphIndexingResult:
-        return await index_graph_document(
-            document=document,
-            chunks=chunks,
-            chunking_policy_version=chunking_policy_version,
+    async def source_indexer(
+        snapshot: PreparedSourceSnapshot, tombstone: bool
+    ) -> tuple[GraphIndexingResult, ...]:
+        return await index_prepared_source(
+            snapshot=snapshot,
             repository=repository,
             chunk_store=chunk_store,
             entity_store=entity_store,
@@ -727,7 +701,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         answer_rag=answer,
         extractor=extraction,
         summarize=summarizer,
-        index_document=graph_indexer,
+        index_document=source_indexer,
         gc_runner=gc_runner,
         local_reranker=local_reranker_manager,
         embedding_health=embedding_health,

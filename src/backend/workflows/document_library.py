@@ -1,39 +1,51 @@
 """Application workflow for the local single-file Markdown library."""
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import List
+from typing import TYPE_CHECKING, List, Protocol
 
-from llama_index.core import VectorStoreIndex
-
-from backend.chunkers.markdown_chunker import MarkdownChunker
-from backend.core.contracts import MarkdownChunk
+from backend.core.documents import ChunkProjection, PreparedSourceSnapshot
 from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders import markdown_source
-from backend.loaders.markdown_source import MAX_MARKDOWN_BYTES, MarkdownDocument
-from backend.persistence.graph_repository import AsyncDocumentRecord, AsyncGraphRepository
-from backend.persistence.repository import DocumentRecord, DocumentRepository
-from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
-from backend.core.documents import PreparedSourceSnapshot
-from backend.workflows.document_indexing import IndexDocumentResult, index_document
+from backend.loaders.markdown_source import DocumentSizeError, MAX_MARKDOWN_BYTES
+from backend.loaders.source_file import derive_document_id, derive_source_id
+from backend.persistence.graph_repository import (
+    AsyncDocumentRecord,
+    AsyncGraphRepository,
+    SourceSummary,
+)
 from backend.workflows.graph_indexing import GraphIndexingResult
-from backend.workflows.legacy_projection import to_markdown_chunk
 from backend.workflows.source_ingestion import IngestionService
 
-GraphIndexer = Callable[
-    [MarkdownDocument, Sequence[MarkdownChunk], bool, str], Awaitable[GraphIndexingResult]
+if TYPE_CHECKING:
+    from llama_index.core import VectorStoreIndex
+
+    from backend.persistence.repository import DocumentRecord, DocumentRepository
+    from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+    from backend.workflows.document_indexing import IndexDocumentResult
+
+
+GraphIndexer = Callable[..., Awaitable[GraphIndexingResult]]
+SourceIndexer = Callable[
+    [PreparedSourceSnapshot, bool],
+    Awaitable[tuple[GraphIndexingResult, ...]],
 ]
+
+
+class _LegacyChunker(Protocol):
+    @property
+    def policy_version(self) -> str: ...
+
+    def chunk(self, document: object) -> Sequence[ChunkProjection]: ...
 
 
 class DocumentConflictError(RuntimeError):
     """Raised when an upload would overwrite an existing source."""
-
-
-class DocumentSizeError(ValueError):
-    """Raised when one uploaded Markdown file exceeds the local limit."""
 
 
 @dataclass(frozen=True)
@@ -55,12 +67,18 @@ class DocumentDetail:
 
 class DocumentLibrary:
     def __init__(
-        self, *, repository: DocumentRepository, vector_store: ChromaDocumentStore,
-        identity: CollectionIdentity, index: VectorStoreIndex, chunker: MarkdownChunker,
+        self,
+        *,
+        repository: DocumentRepository | None = None,
+        vector_store: "ChromaDocumentStore | None" = None,
+        identity: "CollectionIdentity | None" = None,
+        index: "VectorStoreIndex | None" = None,
+        chunker: _LegacyChunker | None = None,
         graph_indexer: GraphIndexer | None = None,
         async_repository: AsyncGraphRepository | None = None,
         workspace_id: str = DEFAULT_WORKSPACE_ID,
         ingestion_service: IngestionService | None = None,
+        source_indexer: SourceIndexer | None = None,
     ) -> None:
         self._repository = repository
         self._ingestion_service = ingestion_service
@@ -69,35 +87,33 @@ class DocumentLibrary:
         self._index = index
         self._chunker = chunker
         self._graph_indexer = graph_indexer
+        self._source_indexer = source_indexer
         self._async_repository = async_repository
         self._workspace_id = workspace_id
 
     @staticmethod
-    def _document_id(
-        file_name: str, workspace_id: str = DEFAULT_WORKSPACE_ID
-    ) -> str:
-        seed = file_name if workspace_id == DEFAULT_WORKSPACE_ID else f"{workspace_id}\0{file_name}"
-        return sha256(seed.encode("utf-8")).hexdigest()
+    def _document_id(file_name: str, workspace_id: str = DEFAULT_WORKSPACE_ID) -> str:
+        return derive_document_id(workspace_id=workspace_id, file_name=file_name)
 
     def _summary(
         self,
         file_name: str,
-        record: DocumentRecord | AsyncDocumentRecord | None,
+        record: DocumentRecord | AsyncDocumentRecord | SourceSummary | None,
     ) -> DocumentSummary:
+        document_id = self._document_id(
+            file_name,
+            getattr(self, "_workspace_id", DEFAULT_WORKSPACE_ID),
+        )
+        record_document_id = getattr(record, "document_id", None)
+        if isinstance(record_document_id, str):
+            document_id = record_document_id
         return DocumentSummary(
-            document_id=(
-                record.document_id
-                if record is not None
-                else self._document_id(
-                    file_name,
-                    getattr(self, "_workspace_id", DEFAULT_WORKSPACE_ID),
-                )
-            ),
+            document_id=document_id,
             file_name=file_name,
             status=record.status if record else "not_indexed",
             chunk_count=record.chunk_count if record else 0,
             updated_at=record.updated_at.isoformat() if record else None,
-            content_hash=record.content_hash if record else None,
+            content_hash=(record.content_hash if record is not None else None),
             error_code=record.error_code if record else None,
         )
 
@@ -108,10 +124,15 @@ class DocumentLibrary:
         return root / sha256(self._workspace_id.encode("utf-8")).hexdigest()[:16]
 
     def list(self) -> List[DocumentSummary]:
+        repository = self._repository
+        if repository is None:
+            raise RuntimeError("The legacy synchronous document repository is unavailable.")
         root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
-        records = {record.source_path: record for record in self._repository.list_documents()}
-        names = sorted(path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md")
+        records = {record.source_path: record for record in repository.list_documents()}
+        names = sorted(
+            path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md"
+        )
         if self._workspace_id != DEFAULT_WORKSPACE_ID:
             names = [name for name in names if name in records]
         return [self._summary(name, records.get(name)) for name in names]
@@ -122,14 +143,16 @@ class DocumentLibrary:
             return await asyncio.to_thread(self.list)
         root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
-        records = {
-            record.source_path: record
-            for record in await async_repository.list_documents()
-        }
+        if getattr(self, "_source_indexer", None) is not None:
+            records = {
+                record.relative_path: record for record in await async_repository.list_sources()
+            }
+        else:
+            records = {
+                record.source_path: record for record in await async_repository.list_documents()
+            }
         names = sorted(
-            path.name
-            for path in root.iterdir()
-            if path.is_file() and path.suffix.lower() == ".md"
+            path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md"
         )
         return [
             self._summary(
@@ -146,7 +169,9 @@ class DocumentLibrary:
         try:
             text = content.decode("utf-8")
         except UnicodeDecodeError as error:
-            raise markdown_source.DocumentEncodingError("The document must be valid UTF-8.") from error
+            raise markdown_source.DocumentEncodingError(
+                "The document must be valid UTF-8."
+            ) from error
         root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
         target = root / file_name
@@ -164,49 +189,86 @@ class DocumentLibrary:
         raise markdown_source.DocumentNotFoundError("The requested document does not exist.")
 
     def detail(self, document_id: str) -> DocumentDetail:
+        repository = self._repository
+        if repository is None:
+            raise RuntimeError("The legacy synchronous document repository is unavailable.")
         file_name = self._file_name(document_id)
-        record = self._repository.get_record(document_id)
+        record = repository.get_record(document_id)
         ingestion = self._ingestion_service
         if ingestion is not None:
             chunks = self._chunks_from_snapshot(
                 ingestion.prepare(file_name), document_id=document_id
             )
             return DocumentDetail(self._summary(file_name, record), chunks)
+        chunker = self._chunker
+        if chunker is None:
+            raise RuntimeError("The legacy Markdown chunker is unavailable.")
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
-        chunks = tuple(
-            self._chunk_detail(chunk)
-            for chunk in self._chunker.chunk(document)
-        )
+        chunks = tuple(self._chunk_detail(chunk) for chunk in chunker.chunk(document))
         return DocumentDetail(self._summary(file_name, record), chunks)
 
     def index_document(self, document_id: str) -> IndexDocumentResult:
+        from backend.workflows.document_indexing import index_document
+
+        if (
+            self._repository is None
+            or self._vector_store is None
+            or self._identity is None
+            or self._index is None
+            or self._chunker is None
+        ):
+            raise RuntimeError("The legacy direct-indexing dependencies are unavailable.")
         file_name = self._file_name(document_id)
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
         return index_document(
-            document=document, chunks=self._chunker.chunk(document), identity=self._identity,
-            repository=self._repository, vector_store=self._vector_store, index=self._index,
+            document=document,
+            chunks=self._chunker.chunk(document),
+            identity=self._identity,
+            repository=self._repository,
+            vector_store=self._vector_store,
+            index=self._index,
         )
 
     async def index_document_async(
         self, document_id: str
     ) -> IndexDocumentResult | GraphIndexingResult:
         """Use fenced graph publication when the async graph stack is configured."""
+        source_indexer = getattr(self, "_source_indexer", None)
+        ingestion = self._ingestion_service
+        if source_indexer is not None and ingestion is not None:
+            file_name = await self._file_name_async(document_id)
+            snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
+            results = await source_indexer(snapshot, False)
+            matching = next(
+                (result for result in results if result.document_id == document_id),
+                None,
+            )
+            if matching is not None:
+                return matching
+            if len(results) == 1 and len(snapshot.prepared_documents) == 1:
+                return replace(results[0], document_id=document_id)
+            return GraphIndexingResult(document_id, None, "indexed", 0, 0, 0)
         graph_indexer = getattr(self, "_graph_indexer", None)
         if graph_indexer is None:
             return await asyncio.to_thread(self.index_document, document_id)
+        chunker = self._chunker
+        if chunker is None:
+            raise RuntimeError("The legacy Markdown chunker is unavailable.")
         file_name = await self._file_name_async(document_id)
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
         document = replace(document, document_id=document_id)
-        chunks = self._chunker.chunk(document)
-        return await graph_indexer(document, chunks, False, self._chunker.policy_version)
+        chunks = chunker.chunk(document)
+        return await graph_indexer(document, chunks, False, chunker.policy_version)
 
     def delete(self, document_id: str) -> None:
+        if self._repository is None or self._vector_store is None:
+            raise RuntimeError("The legacy deletion dependencies are unavailable.")
         file_name = self._file_name(document_id)
         path: Path = markdown_source.resolve_markdown_path(
             file_name=file_name, root=self._document_root()
@@ -220,22 +282,30 @@ class DocumentLibrary:
         if async_repository is None:
             return await asyncio.to_thread(self.detail, document_id)
         file_name = await self._file_name_async(document_id)
-        record = await async_repository.get_document_record(document_id)
         ingestion = self._ingestion_service
+        if ingestion is not None and getattr(self, "_source_indexer", None) is not None:
+            snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
+            record = await async_repository.get_source_summary(snapshot.source.source_id)
+            chunks = self._chunks_from_snapshot(
+                snapshot,
+                document_id=document_id,
+            )
+            return DocumentDetail(self._summary(file_name, record), chunks)
+        record = await async_repository.get_document_record(document_id)
         if ingestion is not None:
             chunks = self._chunks_from_snapshot(
                 await asyncio.to_thread(ingestion.prepare, file_name),
                 document_id=document_id,
             )
             return DocumentDetail(self._summary(file_name, record), chunks)
+        chunker = self._chunker
+        if chunker is None:
+            raise RuntimeError("The legacy Markdown chunker is unavailable.")
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
         document = replace(document, document_id=document_id)
-        chunks = tuple(
-            self._chunk_detail(chunk)
-            for chunk in self._chunker.chunk(document)
-        )
+        chunks = tuple(self._chunk_detail(chunk) for chunk in chunker.chunk(document))
         return DocumentDetail(self._summary(file_name, record), chunks)
 
     def _chunks_from_snapshot(
@@ -245,23 +315,22 @@ class DocumentLibrary:
 
         Detail must not reload, re-parse or re-chunk the source: the shared
         ``IngestionService.prepare`` already did all three once, so the chunk
-        instances come straight from the snapshot and are projected to the
-        legacy ``MarkdownChunk`` shape the detail DTO still emits (staged
-        migration per design.md until step 10 removes the legacy boundary).
+        instances come straight from the snapshot and are projected only into
+        the unchanged detail DTO fields.
         """
         prepared = next(
-            (p for p in snapshot.prepared_documents
-             if p.document.document_id == document_id),
+            (p for p in snapshot.prepared_documents if p.document.document_id == document_id),
             None,
         )
+        if (
+            prepared is None
+            and len(snapshot.prepared_documents) == 1
+            and document_id == self._document_id(snapshot.source.file_name, self._workspace_id)
+        ):
+            prepared = snapshot.prepared_documents[0]
         if prepared is None:
-            raise markdown_source.DocumentNotFoundError(
-                "The requested document does not exist."
-            )
-        return tuple(
-            self._chunk_detail(to_markdown_chunk(chunk))
-            for chunk in prepared.chunks
-        )
+            raise markdown_source.DocumentNotFoundError("The requested document does not exist.")
+        return tuple(self._chunk_detail(chunk) for chunk in prepared.chunks)
 
     async def _file_name_async(self, document_id: str) -> str:
         for summary in await self.list_async():
@@ -269,25 +338,47 @@ class DocumentLibrary:
                 return summary.file_name
         raise markdown_source.DocumentNotFoundError("The requested document does not exist.")
 
+    async def source_id_for_document(self, document_id: str) -> str:
+        """Map the legacy one-document API identity to its source owner."""
+        file_name = await self._file_name_async(document_id)
+        return derive_source_id(
+            workspace_id=self._workspace_id,
+            relative_path=file_name,
+        )
+
     async def delete_async(self, document_id: str) -> None:
         """Publish a tombstone before removing the one explicit source file."""
+        source_indexer = getattr(self, "_source_indexer", None)
+        ingestion = self._ingestion_service
+        if source_indexer is not None and ingestion is not None:
+            file_name = await self._file_name_async(document_id)
+            snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
+            await source_indexer(snapshot, True)
+            source_path = markdown_source.resolve_markdown_path(
+                file_name=file_name, root=self._document_root()
+            )
+            source_path.unlink()
+            return
         graph_indexer = getattr(self, "_graph_indexer", None)
         if graph_indexer is None:
             await asyncio.to_thread(self.delete, document_id)
             return
         file_name = await self._file_name_async(document_id)
+        chunker = self._chunker
+        if chunker is None:
+            raise RuntimeError("The legacy Markdown chunker is unavailable.")
         document = markdown_source.read_markdown_document(
             file_name=file_name, root=self._document_root()
         )
         document = replace(document, document_id=document_id)
-        await graph_indexer(document, (), True, self._chunker.policy_version)
+        await graph_indexer(document, (), True, chunker.policy_version)
         path: Path = markdown_source.resolve_markdown_path(
             file_name=file_name, root=self._document_root()
         )
         path.unlink()
 
     @staticmethod
-    def _chunk_detail(chunk: MarkdownChunk) -> dict[str, object]:
+    def _chunk_detail(chunk: ChunkProjection) -> dict[str, object]:
         return {
             "chunk_id": chunk.chunk_id,
             "chunk_index": chunk.chunk_index,

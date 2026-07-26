@@ -51,6 +51,8 @@ class DocumentState(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class SourceState(Base):
     """Current publication state for one source, keyed by workspace and source.
 
@@ -77,8 +79,6 @@ class SourceState(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
 
 
 class IngestionAttempt(Base):
@@ -146,6 +146,8 @@ class DocumentGeneration(Base):
     expected_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
 class SourceGeneration(Base):
     """One publication attempt of one source with fencing and expected counts.
 
@@ -189,6 +191,114 @@ class SourceGeneration(Base):
     committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class SourceDocumentRecord(Base):
+    """One logical document staged inside a source generation."""
+
+    __tablename__ = "source_documents"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "source_generation_id",
+            "document_id",
+            name="uq_source_document_id",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "source_generation_id",
+            "logical_key",
+            name="uq_source_document_logical_key",
+        ),
+        Index(
+            "ix_source_documents_active",
+            "workspace_id",
+            "source_id",
+            "source_generation_id",
+        ),
+    )
+
+    source_document_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_generation_id: Mapped[str] = mapped_column(
+        ForeignKey("source_generations.source_generation_id"), nullable=False
+    )
+    source_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    document_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    logical_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parser_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    parser_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SourceBlockRecord(Base):
+    """Typed provenance and optional table state for one parsed block."""
+
+    __tablename__ = "source_blocks"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "source_generation_id",
+            "block_id",
+            name="uq_source_block_id",
+        ),
+        Index(
+            "ix_source_blocks_document",
+            "workspace_id",
+            "source_generation_id",
+            "document_id",
+            "block_index",
+        ),
+    )
+
+    source_block_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_generation_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_document_pk: Mapped[str] = mapped_column(
+        ForeignKey("source_documents.source_document_pk"), nullable=False
+    )
+    document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    block_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    block_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    heading_path: Mapped[str] = mapped_column(Text, nullable=False)
+    source_spans: Mapped[str] = mapped_column(Text, nullable=False)
+    table_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    table_headers: Mapped[str | None] = mapped_column(Text, nullable=True)
+    table_rows: Mapped[str | None] = mapped_column(Text, nullable=True)
+    table_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SourceGenerationVector(Base):
+    """Physical-vector manifest used to recover failed source publications."""
+
+    __tablename__ = "source_generation_vectors"
+    __table_args__ = (
+        UniqueConstraint(
+            "workspace_id",
+            "source_generation_id",
+            "vector_kind",
+            "logical_id",
+            name="uq_source_generation_vector",
+        ),
+        Index(
+            "ix_source_generation_vectors",
+            "workspace_id",
+            "source_generation_id",
+        ),
+    )
+
+    manifest_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_generation_id: Mapped[str] = mapped_column(
+        ForeignKey("source_generations.source_generation_id"), nullable=False
+    )
+    vector_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    logical_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class ChunkRecord(Base):
@@ -210,6 +320,12 @@ class ChunkRecord(Base):
             "document_id",
             "source_generation_id",
         ),
+        Index(
+            "ix_chunks_logical_document",
+            "workspace_id",
+            "source_generation_id",
+            "logical_document_id",
+        ),
     )
 
     chunk_pk: Mapped[str] = mapped_column(String(255), primary_key=True)
@@ -228,6 +344,9 @@ class ChunkRecord(Base):
     source_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     content_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    logical_document_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    contributing_block_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_spans: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -384,6 +503,8 @@ class DocumentLease(Base):
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class SourceLease(Base):
     """Per (workspace, source) publication concurrency boundary.
 
@@ -409,8 +530,6 @@ class SourceLease(Base):
     fencing_token: Mapped[int] = mapped_column(Integer, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     renewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
 
 
 class GcLease(Base):
@@ -473,11 +592,15 @@ class ReindexJob(Base):
 
 class ReindexJobItem(Base):
     __tablename__ = "reindex_job_items"
-    __table_args__ = (UniqueConstraint("job_id", "document_id", name="uq_reindex_job_document"),)
+    __table_args__ = (
+        UniqueConstraint("job_id", "document_id", name="uq_reindex_job_document"),
+        Index("ix_reindex_item_source", "source_id", "state"),
+    )
 
     item_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     job_id: Mapped[str] = mapped_column(ForeignKey("reindex_jobs.job_id"), nullable=False)
     document_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    source_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     state: Mapped[str] = mapped_column(String(32), nullable=False)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)

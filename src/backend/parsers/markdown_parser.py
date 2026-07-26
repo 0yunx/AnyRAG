@@ -17,7 +17,6 @@ sections and same-kind runs from blocks alone.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from hashlib import sha256
 
 from backend.core.documents import (
     BlockKind,
@@ -27,6 +26,7 @@ from backend.core.documents import (
     TableData,
     TextBlock,
 )
+from backend.loaders.source_file import derive_document_id
 from backend.parsers.markdown_blocks import MarkdownLine, _is_table_separator, scan_markdown_lines
 from backend.preprocess.markdown_cleaner import CleanedMarkdown, clean_markdown
 
@@ -111,7 +111,12 @@ def _build_table_data(block_text: str) -> TableData:
     header_cells = _split_table_row(lines[0])
     if header_cells is None:
         return TableData(state="text_only", faithful_text=block_text)
-    if not _is_table_separator(lines[1]):
+    separator_cells = _split_table_row(lines[1])
+    if (
+        separator_cells is None
+        or len(separator_cells) != len(header_cells)
+        or not _is_table_separator(lines[1])
+    ):
         return TableData(state="text_only", faithful_text=block_text)
 
     data_lines = lines[2:]
@@ -251,7 +256,10 @@ class MarkdownParser:
         text = _decode(source)
         cleaned = clean_markdown(text)
         lines = scan_markdown_lines(cleaned.text)
-        document_id = sha256(source.file_name.encode("utf-8")).hexdigest()
+        document_id = derive_document_id(
+            workspace_id=source.workspace_id,
+            file_name=source.file_name,
+        )
         blocks = _build_blocks(
             document_id=document_id,
             source=source,

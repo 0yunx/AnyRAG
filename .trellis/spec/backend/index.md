@@ -20,6 +20,7 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 | [Logging](./logging-guidelines.md) | Safe operational logs |
 | [LlamaIndex](./llamaindex-guidelines.md) | RAG engine boundaries and usage |
 | [Markdown ingestion](./markdown-ingestion-guidelines.md) | Fixed-directory MVP source-to-index contract |
+| [Unified source ingestion](./unified-source-ingestion-guidelines.md) | Format-neutral Parser, provenance, source generations, vector manifests, and active visibility |
 | [Quality](./quality-guidelines.md) | Tests and review |
 
 ## Pre-Development Checklist
@@ -29,6 +30,9 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
   answer synthesis.
 - Read `markdown-ingestion-guidelines.md` before changing Markdown source
   loading, chunking, or indexing.
+- Read `unified-source-ingestion-guidelines.md` before adding a Parser/format or
+  changing prepared snapshots, source publication, reindex cutover, or active
+  source retrieval.
 - Read database guidance before changing persisted metadata.
 - Read `embedding-storage-guidelines.md` before changing embedding, Chroma, or
   SQLite ingestion coordination.

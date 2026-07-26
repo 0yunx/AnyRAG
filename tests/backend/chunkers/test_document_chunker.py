@@ -23,9 +23,10 @@ from backend.chunkers.document_chunker import (
     DocumentChunker,
     TokenizedText,
 )
-from backend.core.documents import Chunk, SourceFile
+from backend.core.documents import Chunk, PreparedSnapshotError, SourceFile
+from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.parsers.markdown_parser import MarkdownParser
-from backend.workflows.llamaindex_nodes import chunk_to_text_node
+from backend.workflows.llamaindex_nodes import NodePublicationContext, chunk_to_text_node
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "markdown"
 GOLDEN_DIR = FIXTURE_DIR / "golden"
@@ -45,7 +46,12 @@ class OffsetTokenizer:
         )
 
 
-def _source(file_name: str, *, content: bytes, workspace_id: str = "ws") -> SourceFile:
+def _source(
+    file_name: str,
+    *,
+    content: bytes,
+    workspace_id: str = DEFAULT_WORKSPACE_ID,
+) -> SourceFile:
     return SourceFile(
         workspace_id=workspace_id,
         source_id=sha256(f"{workspace_id}\0{file_name}".encode("utf-8")).hexdigest(),
@@ -124,12 +130,18 @@ def test_document_chunker_nodes_carry_safe_metadata(fixture_name: str) -> None:
     text = (FIXTURE_DIR / fixture_name).read_text(encoding="utf-8")
     chunks = _chunk_document(fixture_name, text)
     for chunk in chunks:
-        node = chunk_to_text_node(chunk)
+        node = chunk_to_text_node(
+            chunk,
+            NodePublicationContext("default", "source-generation-1"),
+        )
         assert node.node_id == chunk.chunk_id
         assert node.text == chunk.text
         metadata = dict(node.metadata)
         assert metadata["document_id"] == chunk.document_id
         assert metadata["source_path"] == chunk.source_path
+        assert metadata["workspace_id"] == "default"
+        assert metadata["source_generation_id"] == "source-generation-1"
+        assert metadata["node_schema_version"] == "source-node-v1"
         assert metadata["heading_path"] == json.dumps(
             chunk.heading_path, ensure_ascii=False, separators=(",", ":")
         )
@@ -159,11 +171,9 @@ def test_document_chunker_rejects_unsafe_source_path() -> None:
     source = _source("doc.md", content=text.encode("utf-8"))
     parsed = MarkdownParser().parse(source)[0]
     chunker = DocumentChunker(OffsetTokenizer(), ChunkPolicy(MAX_TOKENS, OVERLAP_TOKENS))
-    chunks = chunker.chunk(
-        parsed,
-        source_path="/etc/passwd",
-        source_version=source.content_hash,
-    )
-    assert chunks  # chunker emits chunks; the node adapter is what rejects unsafe paths
-    with pytest.raises(Exception):
-        chunk_to_text_node(chunks[0])
+    with pytest.raises(PreparedSnapshotError, match="safe relative"):
+        chunker.chunk(
+            parsed,
+            source_path="/etc/passwd",
+            source_version=source.content_hash,
+        )

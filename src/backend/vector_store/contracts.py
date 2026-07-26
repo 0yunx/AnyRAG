@@ -1,6 +1,7 @@
 """Project-owned async vector-store contracts shared by graph workflows and fakes."""
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 import math
 from typing import Literal, Mapping, Protocol, Sequence, TypeAlias
 
@@ -31,6 +32,25 @@ class VectorCollectionIdentity:
     embedding_model: str = MVP_EMBEDDING_MODEL
     embedding_dimension: int = EMBEDDING_DIMENSION
     metric: str = "cosine"
+
+    @property
+    def physical_name(self) -> str:
+        """Isolate source-generation vectors without renaming legacy collections."""
+        if self.schema_version != "source-vector-v1":
+            return self.name
+        compatibility = "\0".join(
+            (
+                self.name,
+                self.kind,
+                self.schema_version,
+                self.embedding_protocol,
+                self.embedding_model,
+                str(self.embedding_dimension),
+                self.metric,
+            )
+        )
+        digest = sha256(compatibility.encode("utf-8")).hexdigest()[:16]
+        return f"{self.name}_{self.kind}_{digest}"
 
     def metadata(self) -> dict[str, MetadataValue]:
         return {

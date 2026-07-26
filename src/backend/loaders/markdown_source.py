@@ -28,6 +28,10 @@ class DocumentReadError(OSError):
     """Raised for safe non-encoding file-read failures."""
 
 
+class DocumentSizeError(ValueError):
+    """Raised when one Markdown source exceeds the local size limit."""
+
+
 @dataclass(frozen=True)
 class MarkdownDocument:
     """Added loader output: exact raw text plus stable identities for chunking."""

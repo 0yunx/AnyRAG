@@ -81,6 +81,40 @@ def test_stale_physical_pointer_is_filtered_and_candidate_window_refills() -> No
     asyncio.run(scenario())
 
 
+def test_source_vector_schema_uses_source_pointer_validation_only() -> None:
+    class Store:
+        identity = VectorCollectionIdentity(
+            "chunks-v1", "chunk", schema_version="source-vector-v1"
+        )
+
+        async def search(self, **_: object) -> Sequence[VectorSearchResult]:
+            return (VectorSearchResult("active", "physical-active", 0.8, {}),)
+
+    class Repository:
+        def __init__(self) -> None:
+            self.pointer_domains: list[str] = []
+
+        async def active_physical_ids(self, **kwargs: object) -> set[str]:
+            self.pointer_domains.append(str(kwargs["pointer_domain"]))
+            return set(kwargs["physical_ids"])  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        repository = Repository()
+        results = await search_active_vectors(
+            store=Store(),  # type: ignore[arg-type]
+            repository=repository,  # type: ignore[arg-type]
+            kind="chunk",
+            query_embedding=[0.0] * 1024,
+            workspace_id="default",
+            top_k=1,
+        )
+
+        assert [result.physical_id for result in results] == ["physical-active"]
+        assert repository.pointer_domains == ["source"]
+
+    asyncio.run(scenario())
+
+
 def test_subset_search_refills_after_stale_pointer_without_reembedding() -> None:
     class Store:
         identity = VectorCollectionIdentity("chunks-v1", "chunk")

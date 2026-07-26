@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from backend.core.documents import SourceFile
+from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders.source_file import load_source_file
 from backend.parsers.markdown_parser import (
     MARKDOWN_PARSER_ID,
@@ -27,7 +28,12 @@ FIXTURE_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "markdown"
 FIXTURES = sorted(p.name for p in FIXTURE_DIR.glob("*.md"))
 
 
-def _source(file_name: str, *, content: bytes, workspace_id: str = "ws") -> SourceFile:
+def _source(
+    file_name: str,
+    *,
+    content: bytes,
+    workspace_id: str = DEFAULT_WORKSPACE_ID,
+) -> SourceFile:
     return SourceFile(
         workspace_id=workspace_id,
         source_id=sha256(f"{workspace_id}\0{file_name}".encode("utf-8")).hexdigest(),
@@ -64,6 +70,18 @@ def test_parse_returns_exactly_one_document_with_legacy_identity() -> None:
     assert document.parser_id == "markdown"
     assert document.parser_version == MARKDOWN_PARSER_VERSION
     assert document.content_hash == source.content_hash
+
+
+def test_non_default_workspace_document_identity_matches_library_scope() -> None:
+    source = _source(
+        "guide.md",
+        content=b"# Workspace guide\n",
+        workspace_id="tenant-a",
+    )
+
+    document = MarkdownParser().parse(source)[0]
+
+    assert document.document_id == sha256(b"tenant-a\0guide.md").hexdigest()
 
 
 @pytest.mark.parametrize(
@@ -140,6 +158,15 @@ def test_inconsistent_cell_count_downgrades_to_text_only() -> None:
     table = document.blocks[0].table_data
     assert table is not None
     assert table.state == "text_only"
+
+
+def test_separator_width_mismatch_downgrades_to_text_only() -> None:
+    text = "| a | b |\n| --- | --- | --- |\n| 1 | 2 |\n"
+    document = MarkdownParser().parse(_source_from_text("t.md", text))[0]
+    table = document.blocks[0].table_data
+    assert table is not None
+    assert table.state == "text_only"
+    assert table.faithful_text == text
 
 
 def test_markdown_parser_is_registerable_and_resolves_for_markdown_source(

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from backend.embeddings.openai_compatible import EmbeddingError
 from backend.loaders.markdown_source import DocumentNotFoundError
+from backend.loaders.source_file import derive_document_id, derive_source_id
 from backend.persistence.graph_repository import (
     AsyncGraphRepository,
     DocumentLeaseConflictError,
@@ -16,18 +17,22 @@ from backend.persistence.graph_repository import (
     ReindexItemClaim,
     ReindexJobSnapshot,
     StaleFencingTokenError,
+    UnifiedCutoverStatus,
 )
 from backend.persistence.repository import DocumentBusyError, MetadataStoreError
 from backend.vector_store.contracts import AsyncVectorStoreError
 from backend.workflows.graph_indexing import GraphIndexingError
 
 _logger = logging.getLogger(__name__)
+_UNIFIED_MIGRATION_REQUESTER = "migration:unified-parser-v1"
 
 
 class ReindexDocumentService(Protocol):
     async def list_async(self) -> Sequence[object]: ...
 
     async def index_document_async(self, document_id: str) -> object: ...
+
+    async def source_id_for_document(self, document_id: str) -> str: ...
 
 
 class ReindexCoordinator:
@@ -75,7 +80,71 @@ class ReindexCoordinator:
             selected = [str(getattr(summary, "document_id")) for summary in summaries]
         else:
             selected = list(document_ids)
-        return await self._repository.create_reindex_job(selected, requested_by="admin")
+        source_ids = await self._resolve_source_ids(selected)
+        return await self._repository.create_reindex_job(
+            selected,
+            requested_by="admin",
+            source_ids=source_ids,
+        )
+
+    async def reconcile_unified_sources(
+        self,
+        policy_version: str,
+        *,
+        vector_schema_version: str = "source-vector-v1",
+    ) -> ReindexJobSnapshot | None:
+        """Queue every legacy or stale Markdown source for the unified cutover."""
+        if not policy_version.strip() or not vector_schema_version.strip():
+            raise ValueError("Unified reindex identities must not be blank.")
+        legacy_records = await self._repository.list_documents()
+        source_records = await self._repository.list_sources()
+        sources_by_path = {record.relative_path: record for record in source_records}
+        selected: dict[str, str] = {}
+        for record in legacy_records:
+            if record.status != "indexed":
+                continue
+            source = sources_by_path.get(record.source_path)
+            if source is None or self._source_needs_reindex(
+                source,
+                policy_version=policy_version,
+                vector_schema_version=vector_schema_version,
+            ):
+                selected[record.document_id] = derive_source_id(
+                    workspace_id=self._repository.workspace_id,
+                    relative_path=record.source_path,
+                )
+        for source in source_records:
+            if source.status == "deleted" or not self._source_needs_reindex(
+                source,
+                policy_version=policy_version,
+                vector_schema_version=vector_schema_version,
+            ):
+                continue
+            selected.setdefault(
+                derive_document_id(
+                    workspace_id=self._repository.workspace_id,
+                    file_name=source.relative_path,
+                ),
+                source.source_id,
+            )
+        if not selected:
+            previous = await self._repository.latest_reindex_job(
+                requested_by=_UNIFIED_MIGRATION_REQUESTER
+            )
+            if previous is not None:
+                return previous
+            if not legacy_records:
+                return None
+            return await self._repository.create_reindex_job_if_absent(
+                (),
+                requested_by=_UNIFIED_MIGRATION_REQUESTER,
+                source_ids={},
+            )
+        return await self._repository.create_reindex_job_if_absent(
+            tuple(selected),
+            requested_by=_UNIFIED_MIGRATION_REQUESTER,
+            source_ids=selected,
+        )
 
     async def reconcile_policy(self, policy_version: str) -> ReindexJobSnapshot | None:
         """Queue indexed documents whose active generation uses an older policy."""
@@ -97,6 +166,14 @@ class ReindexCoordinator:
 
     async def status(self, job_id: str) -> ReindexJobSnapshot | None:
         return await self._repository.get_reindex_job(job_id)
+
+    async def cutover_status(
+        self, job_id: str, *, golden_parity_passed: bool
+    ) -> UnifiedCutoverStatus | None:
+        return await self._repository.unified_cutover_status(
+            job_id=job_id,
+            golden_parity_passed=golden_parity_passed,
+        )
 
     async def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -180,6 +257,28 @@ class ReindexCoordinator:
 
     async def _process(self, claim: ReindexItemClaim) -> None:
         current_claim = claim
+        try:
+            if claim.source_id is not None:
+                resolved_source_id = await self._documents.source_id_for_document(
+                    claim.document_id
+                )
+                if resolved_source_id != claim.source_id:
+                    await self._repository.mark_reindex_item_failed(
+                        claim,
+                        error_code="source_identity_mismatch",
+                        max_retries=self._max_retries,
+                    )
+                    return
+        except Exception as error:
+            try:
+                await self._repository.mark_reindex_item_failed(
+                    claim,
+                    error_code=self._safe_error_code(error),
+                    max_retries=self._max_retries,
+                )
+            except StaleFencingTokenError:
+                _logger.warning("stale reindex source resolution ignored: job=%s", claim.job_id)
+            return
         index_task = asyncio.create_task(self._documents.index_document_async(claim.document_id))
         try:
             while True:
@@ -235,6 +334,32 @@ class ReindexCoordinator:
             )
         except GraphMetadataStoreError:
             _logger.warning("reindex worker failure heartbeat failed")
+
+    async def _resolve_source_ids(
+        self, document_ids: Sequence[str]
+    ) -> dict[str, str]:
+        resolver = getattr(self._documents, "source_id_for_document", None)
+        if resolver is None:
+            return {}
+        return {
+            document_id: await resolver(document_id)
+            for document_id in document_ids
+        }
+
+    @staticmethod
+    def _source_needs_reindex(
+        source: object,
+        *,
+        policy_version: str,
+        vector_schema_version: str,
+    ) -> bool:
+        collection_identity = getattr(source, "collection_identity", None)
+        return (
+            getattr(source, "status", None) != "indexed"
+            or getattr(source, "chunking_policy_identity", None) != policy_version
+            or not isinstance(collection_identity, str)
+            or vector_schema_version not in collection_identity
+        )
 
     @staticmethod
     def _safe_error_code(error: Exception) -> str:

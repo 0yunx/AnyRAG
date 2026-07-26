@@ -1,18 +1,36 @@
 """Map completed project chunks to the only LlamaIndex node shape used by MVP."""
 
 import json
+from dataclasses import dataclass
 
 from llama_index.core.schema import TextNode
 
-from backend.core.contracts import MarkdownChunk, RagIngestionError
-from backend.core.documents import Chunk, SourceSpan
+from backend.core.contracts import RagIngestionError
+from backend.core.documents import Chunk, ChunkProjection, SourceSpan
 
 _UNSAFE_PATH_PREFIXES = ("/", "\\")
 _PARENT_TRAVERSAL = ".."
 
 
+@dataclass(frozen=True)
+class NodePublicationContext:
+    """Safe storage identity added only when a prepared Chunk is published."""
+
+    workspace_id: str
+    source_generation_id: str
+    node_schema_version: str = "source-node-v1"
+
+    def __post_init__(self) -> None:
+        if not self.workspace_id.strip() or not self.source_generation_id.strip():
+            raise ValueError("Node publication context requires safe identities.")
+        if not self.node_schema_version.strip():
+            raise ValueError("Node publication context requires a schema identity.")
+
+
 def _is_safe_relative_path(path: str) -> bool:
-    return bool(path) and not path.startswith(_UNSAFE_PATH_PREFIXES) and _PARENT_TRAVERSAL not in path
+    return (
+        bool(path) and not path.startswith(_UNSAFE_PATH_PREFIXES) and _PARENT_TRAVERSAL not in path
+    )
 
 
 def _validate_common_chunk_fields(
@@ -54,7 +72,7 @@ def _serialize_spans(spans: tuple[SourceSpan, ...]) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def chunk_to_text_node(chunk: Chunk) -> TextNode:
+def chunk_to_text_node(chunk: Chunk, context: NodePublicationContext | None = None) -> TextNode:
     """Create one traceable node from a shared ``Chunk`` without reinterpreting it.
 
     Generalizes ``markdown_chunk_to_text_node`` to the shared project-to-index
@@ -86,44 +104,52 @@ def chunk_to_text_node(chunk: Chunk) -> TextNode:
             raise RagIngestionError("Chunk source spans must use safe relative locators.")
 
     # The node ID deliberately equals chunk_id so re-indexing can delete exact vectors later.
+    metadata: dict[str, str | int] = {
+        "document_id": chunk.document_id,
+        "chunk_index": chunk.chunk_index,
+        "source_path": chunk.source_path,
+        "content_hash": chunk.content_hash,
+        "chunking_policy_version": chunk.chunking_policy_version,
+        "token_count": chunk.token_count,
+        "heading_path": json.dumps(chunk.heading_path, ensure_ascii=False, separators=(",", ":")),
+        "start_offset": chunk.start_offset,
+        "end_offset": chunk.end_offset,
+        "source_id": chunk.source_id,
+        "source_version": chunk.source_version,
+        "contributing_block_ids": json.dumps(
+            chunk.contributing_block_ids, ensure_ascii=False, separators=(",", ":")
+        ),
+        "spans": _serialize_spans(chunk.spans),
+    }
+    if context is not None:
+        metadata.update(
+            {
+                "workspace_id": context.workspace_id,
+                "source_generation_id": context.source_generation_id,
+                "node_schema_version": context.node_schema_version,
+            }
+        )
     return TextNode(
         text=chunk.text,
         id_=chunk.chunk_id,
-        metadata={
-            "document_id": chunk.document_id,
-            "chunk_index": chunk.chunk_index,
-            "source_path": chunk.source_path,
-            "content_hash": chunk.content_hash,
-            "chunking_policy_version": chunk.chunking_policy_version,
-            "token_count": chunk.token_count,
-            "heading_path": json.dumps(
-                chunk.heading_path, ensure_ascii=False, separators=(",", ":")
-            ),
-            "start_offset": chunk.start_offset,
-            "end_offset": chunk.end_offset,
-            "source_id": chunk.source_id,
-            "source_version": chunk.source_version,
-            "contributing_block_ids": json.dumps(
-                chunk.contributing_block_ids, ensure_ascii=False, separators=(",", ":")
-            ),
-            "spans": _serialize_spans(chunk.spans),
-        },
+        metadata=metadata,
     )
 
 
-def markdown_chunk_to_text_node(chunk: MarkdownChunk) -> TextNode:
-    """Create one traceable node without parsing, cleaning, or changing text."""
-    # Added validation keeps unsafe provenance out of later vector/log response paths.
-    if not chunk.text or not chunk.text.strip():
-        raise RagIngestionError("Markdown chunks must contain non-blank text.")
-    if not chunk.document_id or not chunk.chunk_id or not chunk.content_hash:
-        raise RagIngestionError("Markdown chunks require stable document and content identities.")
-    if not chunk.source_path or chunk.source_path.startswith(("/", "\\")) or ".." in chunk.source_path:
-        raise RagIngestionError("Markdown chunk source paths must be safe relative paths.")
-    if chunk.chunk_index < 0 or not chunk.chunking_policy_version:
-        raise RagIngestionError("Markdown chunks require a valid index and chunking policy.")
-    if chunk.token_count <= 0 or not 0 <= chunk.start_offset < chunk.end_offset:
-        raise RagIngestionError("Markdown chunks require valid token and source offsets.")
+def markdown_chunk_to_text_node(chunk: ChunkProjection) -> TextNode:
+    """Compatibility adapter for the legacy projection without a type dependency."""
+    _validate_common_chunk_fields(
+        text=chunk.text,
+        document_id=chunk.document_id,
+        chunk_id=chunk.chunk_id,
+        content_hash=chunk.content_hash,
+        source_path=chunk.source_path,
+        chunk_index=chunk.chunk_index,
+        chunking_policy_version=chunk.chunking_policy_version,
+        token_count=chunk.token_count,
+        start_offset=chunk.start_offset,
+        end_offset=chunk.end_offset,
+    )
 
     # The node ID deliberately equals chunk_id so re-indexing can delete exact vectors later.
     return TextNode(

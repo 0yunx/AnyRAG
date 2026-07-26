@@ -1,5 +1,6 @@
 """API tests exercise injected services only; they never construct providers or stores."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
@@ -8,7 +9,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from backend.agents.rag_agent import AgentChatWorkflow, RagTool
-from backend.api.app import AppServices, create_app
+from backend.api.app import AppServices, _recover_generation_backlog, create_app
 from backend.core.contracts import (
     ContextBudgetReport,
     GraphContextReport,
@@ -28,7 +29,11 @@ from backend.core.contracts import (
 )
 from backend.logging import InvocationContext
 from backend.health import DependencyProbe, HealthProbeError, HealthService
-from backend.persistence.graph_repository import ReindexJobItemSnapshot, ReindexJobSnapshot
+from backend.persistence.graph_repository import (
+    ReindexJobItemSnapshot,
+    ReindexJobSnapshot,
+    SourceLeaseConflictError,
+)
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.workflows.gc_runtime import GcRunResult
@@ -294,6 +299,35 @@ def test_rag_routes_reject_whitespace_only_questions(path: str) -> None:
     assert response.json()["error"]["code"] == "validation_error"
 
 
+@pytest.mark.parametrize("path", ("/rag/retrieve", "/rag/ask", "/agent/chat"))
+def test_rag_routes_remain_unavailable_until_unified_cutover(path: str) -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    retrieval = FakeRetrieveWorkflow(_retrieval())
+
+    async def read_path_ready() -> bool:
+        return False
+
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                retrieve_rag=retrieval,  # type: ignore[arg-type]
+                read_path_ready=read_path_ready,
+            )
+        )
+    )
+
+    response = client.post(path, json={"question": "What is indexed?"})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "unified_migration_pending"
+    assert rag.last_options is None
+    assert retrieval.calls == 0
+
+
 def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> None:
     rag = FakeAnswerWorkflow(_answer())
     agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
@@ -509,6 +543,44 @@ def test_graph_indexing_failure_maps_to_safe_service_error() -> None:
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "document_service_unavailable"
     assert "private" not in response.text
+
+
+def test_source_indexing_conflict_preserves_document_conflict_response() -> None:
+    class BusySourceLibrary(FakeDocumentLibrary):
+        def index_document(self, document_id: str) -> None:
+            raise SourceLeaseConflictError(f"private source conflict for {document_id}")
+
+    response = _client(_answer(), documents=BusySourceLibrary()).post(
+        "/api/documents/doc-1/index"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"] == {
+        "code": "document_conflict",
+        "message": "Document indexing is already in progress.",
+    }
+    assert "private" not in response.text
+
+
+def test_generation_recovery_covers_legacy_and_source_domains() -> None:
+    class RecoveryRepository:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+
+        async def recover_abandoned_generations(self, *, limit: int) -> int:
+            self.calls.append(("legacy", limit))
+            return 2
+
+        async def recover_abandoned_source_generations(self, *, limit: int) -> int:
+            self.calls.append(("source", limit))
+            return 3
+
+    repository = RecoveryRepository()
+
+    recovered = asyncio.run(_recover_generation_backlog(repository, limit=7))
+
+    assert recovered == 5
+    assert repository.calls == [("legacy", 7), ("source", 7)]
 
 
 def test_ready_status_and_admin_detail_auth_are_safe() -> None:

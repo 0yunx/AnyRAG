@@ -173,7 +173,7 @@ def main() -> int:
         print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if args.command == "perf" and result.get("regressed") is True else 0
 
 
 if __name__ == "__main__":

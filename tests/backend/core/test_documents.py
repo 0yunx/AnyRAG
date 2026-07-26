@@ -9,6 +9,8 @@ ownership).
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from backend.core.documents import (
@@ -50,7 +52,7 @@ def _parsed_document(
     source_id: str = "src-1",
     blocks: tuple[TextBlock, ...] | None = None,
 ) -> ParsedDocument:
-    blocks = blocks if blocks is not None else (_block(),)
+    blocks = blocks if blocks is not None else (_block(source_id=source_id),)
     return ParsedDocument(
         document_id=document_id,
         source_id=source_id,
@@ -106,6 +108,11 @@ def test_source_span_rejects_zero_page_number() -> None:
         SourceSpan(source_id="src-1", relative_locator="doc.md", page_number=0)
 
 
+def test_source_span_offsets_must_be_both_present_or_both_absent() -> None:
+    with pytest.raises(PreparedSnapshotError, match="both be present"):
+        SourceSpan(source_id="src-1", relative_locator="doc.md", start_offset=0)
+
+
 def test_table_data_structured_requires_headers_and_rectangular_rows() -> None:
     with pytest.raises(PreparedSnapshotError):
         TableData(state="structured", faithful_text="x")
@@ -117,6 +124,11 @@ def test_table_data_structured_requires_headers_and_rectangular_rows() -> None:
             rows=(("1",),),
         )
     TableData(state="structured", faithful_text="x", headers=("a", "b"), rows=(("1", "2"),))
+
+
+def test_text_only_table_rejects_guessed_structure() -> None:
+    with pytest.raises(PreparedSnapshotError, match="Text-only tables"):
+        TableData(state="text_only", faithful_text="| a |", headers=("a",))
 
 
 def test_text_block_requires_table_data_for_table_kind() -> None:
@@ -214,6 +226,13 @@ def test_chunk_rejects_blank_text_and_non_positive_token_count() -> None:
         )
 
 
+def test_chunk_rejects_invalid_identity_and_negative_offsets() -> None:
+    with pytest.raises(PreparedSnapshotError, match="content and policy"):
+        replace(_chunk(), content_hash="")
+    with pytest.raises(PreparedSnapshotError, match="non-negative"):
+        replace(_chunk(), start_offset=-1)
+
+
 def test_prepared_document_pairs_chunks_and_rejects_mismatched_owner() -> None:
     PreparedDocument(document=_parsed_document(), chunks=(_chunk(0),))
     with pytest.raises(PreparedSnapshotError):
@@ -253,11 +272,55 @@ def test_prepared_snapshot_rejects_duplicate_logical_keys() -> None:
         )
 
 
+def test_prepared_snapshot_rejects_cross_document_block_and_chunk_id_collisions() -> None:
+    first_document = _parsed_document(document_id="d1", logical_key="k1")
+    second_block = replace(_block(), block_id="b1")
+    second_document = _parsed_document(
+        document_id="d2",
+        logical_key="k2",
+        blocks=(second_block,),
+    )
+    duplicate_chunks = (
+        PreparedDocument(first_document, (_chunk(document_id="d1"),)),
+        PreparedDocument(
+            second_document,
+            (
+                replace(
+                    _chunk(document_id="d2"),
+                    contributing_block_ids=("b1",),
+                ),
+            ),
+        ),
+    )
+    with pytest.raises(PreparedSnapshotError, match="Chunk IDs"):
+        PreparedSourceSnapshot(
+            source=_source_file(),
+            parser_id="markdown",
+            parser_version="1",
+            chunking_policy_identity="v1",
+            prepared_documents=duplicate_chunks,
+        )
+
+    duplicate_blocks = (
+        PreparedDocument(first_document, ()),
+        PreparedDocument(
+            replace(second_document, blocks=(_block(),)),
+            (),
+        ),
+    )
+    with pytest.raises(PreparedSnapshotError, match="TextBlock IDs"):
+        PreparedSourceSnapshot(
+            source=_source_file(),
+            parser_id="markdown",
+            parser_version="1",
+            chunking_policy_identity="v1",
+            prepared_documents=duplicate_blocks,
+        )
+
+
 def test_prepared_snapshot_rejects_document_from_a_different_source() -> None:
     prepared = (
-        PreparedDocument(
-            document=_parsed_document(document_id="d1", source_id="other"), chunks=()
-        ),
+        PreparedDocument(document=_parsed_document(document_id="d1", source_id="other"), chunks=()),
     )
     with pytest.raises(PreparedSnapshotError):
         PreparedSourceSnapshot(
@@ -280,3 +343,75 @@ def test_prepared_snapshot_accepts_zero_documents() -> None:
     assert snapshot.prepared_documents == ()
 
 
+def test_prepared_snapshot_rejects_indexable_document_without_chunks() -> None:
+    with pytest.raises(PreparedSnapshotError, match="must produce at least one Chunk"):
+        PreparedSourceSnapshot(
+            source=_source_file(),
+            parser_id="markdown",
+            parser_version="1",
+            chunking_policy_identity="v1",
+            prepared_documents=(
+                PreparedDocument(document=_parsed_document(), chunks=()),
+            ),
+        )
+
+
+def test_prepared_snapshot_accepts_heading_only_document_without_chunks() -> None:
+    heading = replace(_block(text="# Heading\n"), kind="heading")
+    document = _parsed_document(blocks=(heading,))
+    snapshot = PreparedSourceSnapshot(
+        source=_source_file(),
+        parser_id="markdown",
+        parser_version="1",
+        chunking_policy_identity="v1",
+        prepared_documents=(PreparedDocument(document=document, chunks=()),),
+    )
+    assert snapshot.prepared_documents[0].chunks == ()
+
+
+def test_domain_rejects_unsafe_or_cross_source_provenance() -> None:
+    with pytest.raises(PreparedSnapshotError, match="safe relative"):
+        SourceSpan(source_id="src-1", relative_locator="../secret.md")
+
+    with pytest.raises(PreparedSnapshotError, match="TextBlock source span"):
+        _parsed_document(blocks=(_block(source_id="other"),))
+
+    with pytest.raises(PreparedSnapshotError, match="Chunk source span"):
+        replace(_chunk(), spans=(_span(source_id="other"),))
+
+
+def test_prepared_document_rejects_unknown_contributing_block() -> None:
+    with pytest.raises(PreparedSnapshotError, match="contributing block IDs"):
+        PreparedDocument(
+            document=_parsed_document(),
+            chunks=(replace(_chunk(), contributing_block_ids=("missing",)),),
+        )
+
+
+def test_prepared_snapshot_rejects_parser_identity_mismatch() -> None:
+    with pytest.raises(PreparedSnapshotError, match="Parser identity"):
+        PreparedSourceSnapshot(
+            source=_source_file(),
+            parser_id="other-parser",
+            parser_version="1",
+            chunking_policy_identity="v1",
+            prepared_documents=(PreparedDocument(document=_parsed_document(), chunks=(_chunk(),)),),
+        )
+
+
+def test_prepared_snapshot_rejects_chunk_source_snapshot_mismatch() -> None:
+    source = _source_file()
+    document = _parsed_document()
+    with pytest.raises(PreparedSnapshotError, match="source path and version"):
+        PreparedSourceSnapshot(
+            source=source,
+            parser_id="markdown",
+            parser_version="1",
+            chunking_policy_identity="v1",
+            prepared_documents=(
+                PreparedDocument(
+                    document=document,
+                    chunks=(replace(_chunk(), source_version="other-version"),),
+                ),
+            ),
+        )

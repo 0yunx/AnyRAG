@@ -21,6 +21,8 @@ from backend.loaders.markdown_source import (
     DocumentNameError,
     DocumentNotFoundError,
     DocumentReadError,
+    DocumentSizeError,
+    MAX_MARKDOWN_BYTES,
     UnsupportedDocumentTypeError,
 )
 from backend.loaders.source_file import SourceFileLoader, load_source_file
@@ -96,15 +98,21 @@ def test_invalid_utf8_is_detected_at_load_time(document_root: Path) -> None:
         load_source_file(file_name="bad.md")
 
 
+def test_oversized_source_is_rejected_before_full_read(document_root: Path) -> None:
+    _write(document_root, "large.md", b"x" * (MAX_MARKDOWN_BYTES + 1))
+    with pytest.raises(DocumentSizeError, match="2 MiB"):
+        load_source_file(file_name="large.md")
+
+
 def test_read_failure_maps_to_document_read_error(
     document_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write(document_root, "guide.md", "# x\n")
 
-    def _raise_read_bytes(self: Path) -> bytes:  # type: ignore[no-untyped-def]
+    def _raise_open(self: Path, *_: object, **__: object) -> None:
         raise OSError("simulated read failure")
 
-    monkeypatch.setattr(Path, "read_bytes", _raise_read_bytes)
+    monkeypatch.setattr(Path, "open", _raise_open)
     with pytest.raises(DocumentReadError):
         load_source_file(file_name="guide.md")
 

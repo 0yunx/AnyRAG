@@ -257,14 +257,14 @@ def build_async_chroma_store(
 
         client = chromadb.PersistentClient(path=str(persist_directory))
         collection = client.get_or_create_collection(
-            name=identity.name, metadata=required_metadata
+            name=identity.physical_name, metadata=required_metadata
         )
     except Exception as error:
         raise AsyncVectorStoreError("Chroma persistence is unavailable.") from error
     actual_metadata = collection.metadata or {}
     if any(actual_metadata.get(key) != value for key, value in required_metadata.items()):
         raise VectorCollectionCompatibilityError(
-            f"Collection {identity.name!r} has incompatible immutable metadata."
+            f"Collection {identity.physical_name!r} has incompatible immutable metadata."
         )
     return AsyncChromaVectorStore(
         collection=collection,

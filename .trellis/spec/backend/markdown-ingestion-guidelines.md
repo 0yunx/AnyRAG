@@ -1,5 +1,11 @@
 # Markdown Ingestion Guidelines
 
+Production ingestion now enters the format-neutral contracts in
+[`unified-source-ingestion-guidelines.md`](./unified-source-ingestion-guidelines.md).
+The Markdown rules below remain the compatibility baseline for scanning,
+cleaning, chunk identity, and rollback-only legacy entry points; do not build a
+second Markdown-specific publication workflow from their historical signatures.
+
 Read [the Markdown ingestion contract](../../../docs/markdown-ingestion-design.md) before changing any source-to-index path.
 
 ## Scenario: Cleaned, model-tokenized Markdown chunks

@@ -4,7 +4,14 @@ from pathlib import Path
 
 import pytest
 
-from backend.composition import RagConfigurationError, build_graph_dependencies, load_settings
+from backend.chunkers.document_chunker import TokenizedText
+from backend.composition import (
+    RagConfigurationError,
+    build_graph_dependencies,
+    build_indexing_dependencies,
+    load_settings,
+)
+from backend.loaders import markdown_source
 from backend.workflows.gc_runtime import GraphGcRunner
 
 
@@ -77,6 +84,9 @@ def test_settings_validate_graph_aware_retrieval_options() -> None:
     )
     assert not settings.graph.aware_retrieval_enabled
     assert settings.graph.related_chunk_selection == "WEIGHT"
+    assert not settings.graph.unified_golden_parity_passed
+    confirmed = load_settings(_environment(UNIFIED_GOLDEN_PARITY_PASSED="true"))
+    assert confirmed.graph.unified_golden_parity_passed
 
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(GRAPH_RELATED_CHUNK_SELECTION="random"))
@@ -102,3 +112,45 @@ def test_graph_composition_builds_runtime_gc_runner(tmp_path: Path) -> None:
     dependencies = build_graph_dependencies(settings)
 
     assert isinstance(dependencies.gc_runner, GraphGcRunner)
+    assert dependencies.chunk_store.identity.schema_version == "source-vector-v1"
+    assert dependencies.entity_store.identity.schema_version == "source-vector-v1"
+    assert dependencies.relation_store.identity.schema_version == "source-vector-v1"
+    assert dependencies.chunk_store.identity.physical_name != (
+        dependencies.chunk_store.identity.name
+    )
+
+
+def test_indexing_composition_builds_only_the_unified_prepare_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Tokenizer:
+        model_id = "BAAI/bge-m3"
+        fingerprint = "test-tokenizer"
+
+        def encode(self, text: str) -> TokenizedText:
+            return TokenizedText(
+                tuple(range(len(text))),
+                tuple((index, index + 1) for index in range(len(text))),
+            )
+
+    settings = load_settings(
+        _environment(
+            CHROMA_PERSIST_DIRECTORY=str(tmp_path / "chroma"),
+            SQLITE_DATABASE_URL=f"sqlite:///{(tmp_path / 'anyrag.sqlite3').as_posix()}",
+        )
+    )
+    (tmp_path / "guide.md").write_text("# Guide\nText.\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    monkeypatch.setattr("backend.composition.load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "backend.chunkers.document_chunker.HuggingFaceMarkdownTokenizer.from_file",
+        classmethod(lambda _cls, **_: Tokenizer()),
+    )
+
+    dependencies = build_indexing_dependencies()
+    snapshot = dependencies.ingestion_service.prepare("guide.md")
+
+    assert dependencies.chunking_policy_identity.startswith("markdown-clean-bge-v2:")
+    assert snapshot.prepared_documents[0].document.title == "Guide"
+    assert not hasattr(dependencies, "vector_store")
+    assert not hasattr(dependencies, "repository")

@@ -11,21 +11,22 @@ deferred to a later session.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import cast
 
 from llama_index.core import VectorStoreIndex
 
 from backend.chunkers.document_chunker import ChunkPolicy, DocumentChunker, TokenizedText
-from backend.core.contracts import MarkdownChunk
 from backend.loaders import markdown_source
 from backend.loaders.source_file import SourceFileLoader
 from backend.parsers.markdown_parser import MarkdownParser
 from backend.parsers.registry import ParserRegistry
+from backend.persistence.graph_repository import AsyncGraphRepository
 from backend.persistence.repository import DocumentRecord, DocumentRepository
 from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
 from backend.workflows.document_library import DocumentLibrary
-from backend.workflows.legacy_projection import to_markdown_chunk
+from backend.workflows.graph_indexing import GraphIndexingResult
 from backend.workflows.source_ingestion import IngestionService
 
 
@@ -111,15 +112,53 @@ class _FakeVectorStore:
         pass
 
 
-def _build_service(root: Path) -> tuple[IngestionService, _RecordingLoader, _RecordingRegistry, _RecordingChunker]:
+class _FakeAsyncSourceRepository:
+    async def list_sources(self) -> tuple[()]:
+        return ()
+
+    async def get_source_summary(self, _source_id: str) -> None:
+        return None
+
+
+class _RecordingSourceIndexer:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[object, bool]] = []
+
+    async def __call__(self, snapshot, tombstone: bool):
+        self.calls.append((snapshot, tombstone))
+        if self.fail:
+            raise RuntimeError("source publication failed")
+        return tuple(
+            GraphIndexingResult(
+                prepared.document.document_id,
+                "source-generation",
+                "deleted" if tombstone else "indexed",
+                0 if tombstone else len(prepared.chunks),
+                0,
+                0,
+            )
+            for prepared in snapshot.prepared_documents
+        )
+
+
+def _build_service(
+    root: Path,
+) -> tuple[IngestionService, _RecordingLoader, _RecordingRegistry, _RecordingChunker]:
     loader = _RecordingLoader(SourceFileLoader(workspace_id="default", root=root))
     registry = _RecordingRegistry(ParserRegistry((MarkdownParser(),)))
     chunker = _RecordingChunker(DocumentChunker(OffsetTokenizer(), ChunkPolicy()))
-    return IngestionService(loader=loader, registry=registry, chunker=chunker), loader, registry, chunker
+    return (
+        IngestionService(loader=loader, registry=registry, chunker=chunker),
+        loader,
+        registry,
+        chunker,
+    )
 
 
 def test_detail_routes_through_prepare_once_and_reuses_snapshot_chunks(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     source = tmp_path / "guide.md"
     source.write_text("# Guide\nText\n", encoding="utf-8")
@@ -127,9 +166,6 @@ def test_detail_routes_through_prepare_once_and_reuses_snapshot_chunks(
     service, loader, registry, chunker = _build_service(tmp_path)
     library = DocumentLibrary(
         repository=cast(DocumentRepository, _FakeRepository()),
-        vector_store=cast(ChromaDocumentStore, _FakeVectorStore()),
-        identity=CollectionIdentity(),
-        index=cast(VectorStoreIndex, object()),
         chunker=cast(object, _RecordingMarkdownChunker()),
         ingestion_service=service,
     )
@@ -175,17 +211,14 @@ def test_detail_without_ingestion_service_keeps_legacy_path(tmp_path: Path, monk
     assert legacy_spy.chunk_calls == []  # spy unused; legacy path uses the real chunker
 
 
-def test_to_markdown_chunk_projection_matches_detail_output(tmp_path: Path, monkeypatch) -> None:
-    """The detail DTO emits the projected legacy shape field-for-field."""
+def test_shared_chunk_matches_detail_output(tmp_path: Path, monkeypatch) -> None:
+    """The detail DTO reads the shared Chunk field-for-field."""
     source = tmp_path / "guide.md"
     source.write_text("# Guide\nText\n", encoding="utf-8")
     monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
     service, _loader, _registry, chunker = _build_service(tmp_path)
     library = DocumentLibrary(
         repository=cast(DocumentRepository, _FakeRepository()),
-        vector_store=cast(ChromaDocumentStore, _FakeVectorStore()),
-        identity=CollectionIdentity(),
-        index=cast(VectorStoreIndex, object()),
         chunker=cast(object, _RecordingMarkdownChunker()),
         ingestion_service=service,
     )
@@ -194,16 +227,68 @@ def test_to_markdown_chunk_projection_matches_detail_output(tmp_path: Path, monk
     detail = library.detail(document_id)
     snapshot = service.prepare("guide.md")
     prepared = snapshot.prepared_documents[0]
-    projected = to_markdown_chunk(prepared.chunks[0])
-    assert isinstance(projected, MarkdownChunk)
+    shared = prepared.chunks[0]
 
     assert len(detail.chunks) == 1
     emitted = detail.chunks[0]
-    assert emitted["chunk_id"] == projected.chunk_id
-    assert emitted["chunk_index"] == projected.chunk_index
-    assert emitted["text"] == projected.text
-    assert emitted["token_count"] == projected.token_count
-    assert emitted["heading_path"] == list(projected.heading_path)
-    assert emitted["start_offset"] == projected.start_offset
-    assert emitted["end_offset"] == projected.end_offset
-    assert emitted["chunking_policy_version"] == projected.chunking_policy_version
+    assert emitted["chunk_id"] == shared.chunk_id
+    assert emitted["chunk_index"] == shared.chunk_index
+    assert emitted["text"] == shared.text
+    assert emitted["token_count"] == shared.token_count
+    assert emitted["heading_path"] == list(shared.heading_path)
+    assert emitted["start_offset"] == shared.start_offset
+    assert emitted["end_offset"] == shared.end_offset
+    assert emitted["chunking_policy_version"] == shared.chunking_policy_version
+
+
+def test_async_index_prepares_once_and_publishes_the_same_snapshot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "guide.md"
+    source.write_text("# Guide\nText\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    service, loader, registry, chunker = _build_service(tmp_path)
+    publisher = _RecordingSourceIndexer()
+    library = DocumentLibrary(
+        ingestion_service=service,
+        source_indexer=publisher,
+        async_repository=cast(AsyncGraphRepository, _FakeAsyncSourceRepository()),
+    )
+
+    result = asyncio.run(library.index_document_async(DocumentLibrary._document_id("guide.md")))
+
+    assert result.status == "indexed"
+    assert len(loader.load_calls) == 1
+    assert len(registry.resolve_calls) == 1
+    assert len(chunker.chunk_calls) == 1
+    assert len(publisher.calls) == 1
+    published, tombstone = publisher.calls[0]
+    assert tombstone is False
+    assert published.source.file_name == "guide.md"
+
+
+def test_async_delete_keeps_file_when_source_publication_fails(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "guide.md"
+    source.write_text("# Guide\nText\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    service, _loader, _registry, _chunker = _build_service(tmp_path)
+    publisher = _RecordingSourceIndexer(fail=True)
+    library = DocumentLibrary(
+        ingestion_service=service,
+        source_indexer=publisher,
+        async_repository=cast(AsyncGraphRepository, _FakeAsyncSourceRepository()),
+    )
+
+    async def scenario() -> None:
+        try:
+            await library.delete_async(DocumentLibrary._document_id("guide.md"))
+        except RuntimeError as error:
+            assert str(error) == "source publication failed"
+        else:  # pragma: no cover - protects the failure injection itself
+            raise AssertionError("The simulated publication failure did not occur.")
+
+    asyncio.run(scenario())
+
+    assert source.exists()
+    assert len(publisher.calls) == 1
+    assert publisher.calls[0][1] is True

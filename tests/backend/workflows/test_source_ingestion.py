@@ -59,10 +59,12 @@ def _span() -> object:
     return SourceSpan(source_id="src-1", relative_locator="doc.md", start_offset=0, end_offset=1)
 
 
-def _text_block(block_index: int = 0, text: str = "body") -> object:
+def _text_block(
+    block_index: int = 0, text: str = "body", block_id: str = "b0"
+) -> object:
     _Ing, _Snap, _SourceFile, _Parsed, TextBlock, _Span = _types()
     return TextBlock(
-        block_id="b0",
+        block_id=block_id,
         block_index=block_index,
         kind="prose",
         text=text,
@@ -89,13 +91,44 @@ def _parsed_document(document_id: str, logical_key: str, blocks: tuple = ()) -> 
 
 @dataclass
 class _FakeChunker:
-    chunks: tuple = ()
+    chunks: tuple | None = None
     calls: list = field(default_factory=list)
     policy_version: str = "fake-policy-v1"
 
     def chunk(self, parsed_document, *, source_path, source_version):  # type: ignore[no-untyped-def]
+        from backend.core.documents import Chunk
+
         self.calls.append(parsed_document)
-        return self.chunks
+        if self.chunks is not None:
+            return self.chunks
+        text = "".join(block.text for block in parsed_document.blocks)
+        if not text.strip():
+            return ()
+        return (
+            Chunk(
+                document_id=parsed_document.document_id,
+                chunk_id=f"{parsed_document.document_id}:chunk-0",
+                chunk_index=0,
+                text=text,
+                source_path=source_path,
+                content_hash=parsed_document.content_hash,
+                chunking_policy_version=self.policy_version,
+                token_count=1,
+                heading_path=parsed_document.blocks[0].heading_path,
+                start_offset=0,
+                end_offset=len(text),
+                source_id=parsed_document.source_id,
+                source_version=source_version,
+                contributing_block_ids=tuple(
+                    block.block_id for block in parsed_document.blocks
+                ),
+                spans=tuple(
+                    span
+                    for block in parsed_document.blocks
+                    for span in block.spans
+                ),
+            ),
+        )
 
 
 @dataclass
@@ -165,7 +198,9 @@ def test_prepare_returns_immutable_snapshot_bounded_to_the_source() -> None:
 def test_prepare_two_logical_documents_preserve_parser_output_order() -> None:
     _Ing, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     first = _parsed_document("d1", "k1", blocks=(_text_block(0, "a"),))
-    second = _parsed_document("d2", "k2", blocks=(_text_block(0, "b"),))
+    second = _parsed_document(
+        "d2", "k2", blocks=(_text_block(0, "b", "b1"),)
+    )
     parser = _FakeParser(documents=(first, second))
     chunker = _FakeChunker()
     service, _loader, _registry = _ingestion_service(parser, chunker)

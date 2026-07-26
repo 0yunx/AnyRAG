@@ -16,14 +16,15 @@ def test_measure_preparation_returns_schema_with_corpus_samples() -> None:
     assert result["perf_schema_version"] == PERF_SCHEMA_VERSION
     assert result["mode"] == "offline-prep"
     assert result["iterations"] == 2
-    assert result["retrieval_p95_ms"] is None
+    assert result["retrieval_reference_p95_ms"] >= 0.0
+    assert result["retrieval_p95_ms"] >= 0.0
     # The golden corpus is checked in; each fixture must produce a P95 sample.
     assert result["per_document_p95_ms"], "golden corpus should not be empty"
     assert all(value >= 0.0 for value in result["per_document_p95_ms"].values())
     assert result["ingest_p95_ms"] >= 0.0
 
 
-def test_compare_perf_skips_retrieval_when_baseline_lacks_it() -> None:
+def test_compare_perf_uses_same_run_retrieval_reference_when_baseline_lacks_it() -> None:
     baseline = {
         "perf_schema_version": PERF_SCHEMA_VERSION,
         "ingest_p95_ms": 1.0,
@@ -32,14 +33,17 @@ def test_compare_perf_skips_retrieval_when_baseline_lacks_it() -> None:
     current = {
         "perf_schema_version": PERF_SCHEMA_VERSION,
         "ingest_p95_ms": 1.1,  # +10%, within the 20% threshold
-        "retrieval_p95_ms": None,
+        "retrieval_reference_p95_ms": 2.0,
+        "retrieval_p95_ms": 2.1,
     }
     comparison = compare_perf(
         baseline=baseline, current=current, ingest_regression_pct=20, retrieval_regression_pct=10
     )
     assert comparison["regressed"] is False
     assert comparison["comparison"]["ingest_p95_ms"]["verdict"] == "unchanged"
-    assert comparison["comparison"]["retrieval_p95_ms"]["verdict"] == "skipped"
+    retrieval = comparison["comparison"]["retrieval_p95_ms"]
+    assert retrieval["verdict"] == "unchanged"
+    assert retrieval["reference"] == "same-run legacy document-pointer retrieval"
 
 
 def test_compare_perf_flags_ingest_regression_over_threshold() -> None:

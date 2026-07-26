@@ -1,0 +1,257 @@
+# Unified Source Ingestion Guidelines
+
+## Scenario: Format-neutral preparation and atomic source publication
+
+### 1. Scope / Trigger
+
+Use this contract when adding a file/connector format, changing Parser or Chunk
+provenance, publishing vectors, changing source-generation persistence, or
+filtering retrieval candidates. Markdown is the compatibility baseline; a new
+format adds source validation, a Parser, and only the block-to-Chunk policy it
+actually needs. It must not copy document detail, graph/direct publication,
+reindex, deletion, or active-visibility workflows.
+
+### 2. Signatures
+
+```python
+class Parser(Protocol):
+    parser_id: str
+    parser_version: str
+    supported_media_types: tuple[str, ...]
+    supported_extensions: tuple[str, ...]
+    def parse(self, source: SourceFile) -> tuple[ParsedDocument, ...]: ...
+
+IngestionService.prepare(source_locator: str) -> PreparedSourceSnapshot
+
+index_prepared_source(
+    *, snapshot: PreparedSourceSnapshot, repository: AsyncGraphRepository,
+    chunk_store: AsyncVectorStore, entity_store: AsyncVectorStore,
+    relation_store: AsyncVectorStore, ...
+) -> tuple[GraphIndexingResult, ...]
+
+AsyncGraphRepository.stage_source_documents(*, generation, documents) -> None
+AsyncGraphRepository.stage_source_chunks(*, generation, chunks) -> None
+AsyncGraphRepository.stage_source_vector_manifest(*, generation, entries) -> None
+AsyncGraphRepository.renew_source_lease(grant, *, ttl) -> SourceLeaseGrant
+AsyncGraphRepository.graph_pointer_baseline(
+    *, entity_ids, relation_ids
+) -> tuple[GraphPointerBaseline, ...]
+AsyncGraphRepository.publish_source_generation(
+    *, grant, generation, pointers, tombstones=(), graph_baseline=()
+) -> SourceGenerationSnapshot
+```
+
+The additive SQL ownership shape is `sources -> source_generations ->
+source_documents -> source_blocks`, with source-owned `chunks` and
+`source_generation_vectors`. A source-owned Chunk keeps `document_id=source_id`
+for the ownership join and stores the true logical identity in
+`logical_document_id`.
+
+### 3. Contracts
+
+- The only authoritative preparation chain is `SourceFile ->
+  ParsedDocument[] -> TextBlock[] -> Chunk[] -> TextNode[]`.
+- Core values are frozen, project-owned, and framework-neutral. Source locators
+  are safe relative values. SourceSpan offsets are both present or both absent;
+  Chunk offsets are non-negative and non-empty. A prepared snapshot verifies
+  Parser identity, source ownership, source path/version, unique IDs, contiguous
+  indexes, and contributing block IDs before a Publisher can mutate storage.
+  A heading/blank-only document may produce zero Chunks; any document with a
+  nonblank indexable block must produce at least one.
+- Local Markdown loading reads at most `MAX_MARKDOWN_BYTES + 1` bytes. The extra
+  byte detects overflow without loading an unbounded file placed directly in
+  the maintenance document root; overflow raises the same `DocumentSizeError`
+  used by upload validation.
+- Registry resolution uses one normalized `(media_type, extension)` selector.
+  Registration conflicts and no-match are typed failures; Parser failure never
+  falls through to another implementation.
+- Default-workspace Markdown preserves `sha256(file_name)`. Non-default
+  workspaces use `sha256(workspace_id + "\0" + file_name)` consistently in the
+  Parser, document library, and reindex reconciliation.
+- Strict structured Markdown tables require matching header, delimiter, and
+  data-row widths with no escaped-pipe/inline interference. Otherwise retain
+  faithful text and persist `text_only` with no guessed cells.
+- One `(workspace_id, source_id)` lease owns the complete publication. Stage
+  logical documents/blocks and Chunks, persist every physical-vector manifest
+  entry, then upsert/flush/read back vectors. Only one fenced SQL transaction
+  switches pointers, source version/cursor, Parser/schema identity, and the
+  generation to `COMMITTED`. Long-running publication renews the same fencing
+  identity before its TTL; renewal failure is checked before transition and
+  publish.
+- `PREPARING`/`VECTOR_WRITTEN` failure or cancellation keeps the prior active
+  source visible and queues every manifested physical vector for immediate,
+  non-rollback-protected GC. Recovery treats a missing, expired, or different
+  fencing-token lease as abandonment. Startup/admin/periodic recovery covers
+  both retained document generations and source generations. Retention-window
+  recalculation applies only to jobs still marked `rollback_protected=True`;
+  it must never re-protect an explicitly unprotected failed or unpublished
+  vector.
+- Retrieval accepts a Chunk only when the current logical pointer and either
+  the active document generation or active indexed source generation match.
+  Keep legacy/source predicates as separately indexable SQL branches (for
+  example `UNION ALL`); avoid a dual outer-join plus `OR` hot path.
+- Entity/relation aggregation snapshots every affected graph pointer before it
+  reads active evidence. Publication CAS-claims those baselines in sorted order;
+  a conflict reopens the same fenced generation, reuses extraction evidence,
+  rereads active evidence, and retries within a fixed budget.
+- A reopened generation keeps its vector manifest append-only by
+  `(vector_kind, logical_id)`, and a key cannot change physical identity.
+  Publication requires every current pointer to be manifested, then atomically
+  queues any manifested-but-unpublished retry vectors for immediate,
+  non-rollback-protected GC. Do not replace the manifest between CAS attempts:
+  an affected graph ID may disappear and later reappear with the same physical
+  identity before the retry budget is exhausted.
+- A physically isolated `source-vector-v1` collection validates candidates
+  through the source-pointer SQL branch only. Compatibility collections may use
+  both separately indexable legacy/source branches. Performance comparisons run
+  both domains through the same refill coordinator and vary only collection and
+  pointer ownership.
+- A source publication must carry forward entity/relation pointers owned by its
+  active generation even when its current chunks no longer contribute that
+  graph ID. A graph pointer owned by another source may be tombstoned only when
+  authoritative SQL proves no active evidence remains after excluding the
+  publishing source. Chunk pointers are never tombstoned across source owners.
+- Production composition builds the shared preparation service and source-owned
+  Publisher only. Legacy synchronous types/tables/collections may remain for
+  rollback, but they are not a second production parse/index path.
+- An upgrade migration may run in the background, but RAG/Agent reads and the
+  required readiness probe remain unavailable until the latest migration job,
+  actual counts, unresolved-failure check, and
+  `UNIFIED_GOLDEN_PARITY_PASSED=true` all pass. Fresh databases with no migration
+  job do not require this operator acknowledgement.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| duplicate/invalid Parser selector or no exact match | typed Registry error before parse |
+| cross-source span, unknown block ID, unsafe path, mismatched source version | `PreparedSnapshotError` before Publisher mutation |
+| nonblank indexable document produces zero Chunks | `PreparedSnapshotError` before Publisher mutation; heading/blank-only remains valid |
+| local Markdown source exceeds `MAX_MARKDOWN_BYTES` | bounded read raises `DocumentSizeError`; do not parse or publish |
+| invalid UTF-8 Markdown | preserve the safe document encoding error |
+| same source has another live lease | `SourceLeaseConflictError`; document API returns 409 |
+| lease missing/expired/replaced before transition or publish | stale fencing failure; old active generation remains visible |
+| source work approaches lease TTL | CAS-renew the same fencing token; never reacquire and replace it |
+| affected graph pointer changes after evidence was read | rollback publish, reopen generation, recompute from active evidence, bounded retry |
+| a re-staged manifest key changes physical ID | reject staging; one generation/key has one deterministic physical identity |
+| a committed retry manifest contains records absent from final pointers | enqueue those physical IDs for immediate non-rollback-protected GC in the publish transaction |
+| GC retention is recalculated after an immediate source-vector job is queued | the job remains unprotected and is claimable as soon as it is eligible |
+| vector count/readback or manifest/pointer set differs | publication fails; generation becomes recoverable `FAILED` |
+| cancellation before commit | mark/shield failure recording, queue manifested vectors, propagate cancellation |
+| lease release fails after commit | log safe cause type; do not change the committed success |
+| stale physical Chroma record | SQL pointer validation rejects it and refill continues |
+| graph tombstone still has other active evidence | reject cross-owner tombstone |
+| migration job/count/golden/unresolved-failure gate is incomplete | readiness and RAG/Agent routes return safe 503; maintenance APIs remain available |
+| performance comparison exceeds ingest 20% or retrieval 10% | `backend.evaluation perf` returns non-zero |
+
+### 5. Good / Base / Bad Cases
+
+- Good: one source emits two logical documents; both documents, blocks, Chunks,
+  direct vectors, graph aggregates, pointers, and source version become visible
+  in one commit.
+- Base: empty Markdown emits one logical document and zero Chunks; a Parser may
+  also emit zero logical documents to atomically remove the prior source.
+- Base: heading/blank-only Markdown emits one logical document and zero Chunks;
+  prose, code, list, quote, table, or HTML content cannot silently do so.
+- Good: source A and B share an entity. A removes its evidence twice; A carries
+  the aggregate pointer backed by B. When B is the final contributor and is
+  deleted, SQL proves no evidence remains and tombstones the graph pointer.
+- Good: two different sources concurrently add the same entity; one publisher
+  detects the changed baseline and recomputes an aggregate containing both.
+- Good: a retry drops a graph ID written by an earlier attempt; the old physical
+  ID remains manifested until commit and then enters GC. If the ID reappears on
+  a later attempt, the final pointer keeps it and no GC job is created for it.
+- Base: a failed source attempt is retained for audit but a later committed
+  generation for that source resolves it for cutover readiness.
+- Bad: publish each logical document independently, delete old vectors before
+  the source commit, read an unbounded maintenance file, trust Chroma metadata
+  as active state, silently try a second Parser, allow a source to tombstone
+  another source's Chunk pointer,
+  replace the vector manifest on every CAS attempt, run a guaranteed-empty
+  legacy SQL branch for an isolated source collection, compare asymmetric
+  retrieval coordinators, re-protect an explicitly unprotected GC job, serve a
+  partially migrated collection, or reacquire instead of renewing a
+  long-running source lease.
+
+### 6. Tests Required
+
+- Domain/Registry tests: unsafe locators, paired offsets, Parser identity,
+  duplicate document/block/Chunk IDs, selector conflict/no-match, zero output,
+  heading-only zero Chunks, rejected indexable zero Chunks, and source
+  path/version mismatch.
+- Markdown golden tests: text/order/IDs/token counts/headings/raw offsets,
+  default and non-default workspace IDs, front matter, strict table delimiter
+  width, text-only fallback without text loss, and an oversized local file that
+  fails through `DocumentSizeError` before parsing.
+- Migration-backed publication tests: multi-document atomicity, empty/tombstone
+  snapshots, staged document/block/table round trips, complete vector manifest,
+  same/different-source concurrency, cancellation, crash/restart, lease
+  replacement, GC, and workspace isolation.
+- Shared-graph regressions: deleted owner, active non-contributing owner,
+  repeated update-away, final contributor deletion, concurrent same-ID CAS
+  retry without repeated extraction, retry-manifest shrink/reappearance with
+  exact post-commit GC claim despite rollback retention, and forbidden
+  cross-source Chunk tombstone.
+- Retrieval tests: uncommitted/stale pointers, pointer-domain transfer,
+  isolated source-domain SQL selection, stale legacy evidence after pointer
+  transfer, deterministic refill, active source logical document IDs, and
+  collection loss behavior.
+- Cutover tests: RAG routes/readiness remain unavailable before all four gates,
+  latest completed migration is reused after restart, and a historical failed
+  attempt followed by a later commit no longer blocks readiness.
+- Full gate: Ruff, mypy, offline pytest, Alembic old-head/head round trip,
+  deterministic evaluation, frontend checks, and the offline same-run
+  legacy/source Chroma+SQLite P95 comparison.
+
+### 7. Wrong vs Correct
+
+Wrong:
+
+```python
+for document in parser.parse(source):
+    delete_old_vectors(document.id)
+    publish_document(document)
+
+# Also wrong: aggregate shared graph evidence, then overwrite its pointer
+# without checking whether another source published in between.
+
+# Also wrong: delete the previous retry manifest before writing the next one.
+delete_manifest(generation.id)
+stage_manifest(current_attempt)
+
+# Also wrong: let rollback retention re-protect failed/unpublished vectors.
+for index, job in enumerate(all_pending_jobs):
+    job.rollback_protected = index < keep_old
+
+# Also wrong: load an operator-placed file without enforcing the upload cap.
+raw_bytes = path.read_bytes()
+```
+
+Correct:
+
+```python
+snapshot = ingestion.prepare(source_locator)
+generation = await repository.begin_source_generation(...)
+await repository.stage_source_documents(generation=generation, documents=snapshot.prepared_documents)
+await repository.stage_source_chunks(generation=generation, chunks=snapshot.chunks)
+await repository.stage_source_vector_manifest(generation=generation, entries=manifest)
+await write_flush_and_validate_vectors(manifest)
+await repository.publish_source_generation(
+    grant=grant,
+    generation=vector_written,
+    pointers=pointers,
+    tombstones=tombstones,
+    graph_baseline=graph.pointer_baseline,
+)
+
+# Only jobs created as rollback-protected participate in retention aging.
+protected_jobs = [job for job in pending_jobs if job.rollback_protected]
+
+with path.open("rb") as source:
+    raw_bytes = source.read(MAX_MARKDOWN_BYTES + 1)
+if len(raw_bytes) > MAX_MARKDOWN_BYTES:
+    raise DocumentSizeError(...)
+
+# Isolated source collections skip the guaranteed-empty legacy SQL branch.
+await search_active_vectors(store=source_store, pointer_domain="source", ...)
+```

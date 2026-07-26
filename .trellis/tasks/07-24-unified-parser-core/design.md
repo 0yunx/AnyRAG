@@ -134,7 +134,7 @@ Markdown table structure is additive. The faithful table text continues through 
 7. Direct and graph Publishers receive the same aggregate. They may derive storage-specific records but cannot alter text, identity or provenance.
 8. The source-generation coordinator publishes all logical documents as one source snapshot.
 
-Delete is also source-scoped. A tombstone generation contains zero prepared documents, publishes atomically, and only then removes the explicit local file according to the existing single-file safety rule.
+Delete is also source-scoped. A tombstone generation contains zero prepared documents and no Chunk pointers, but it may publish entity/relation pointers re-aggregated from other active sources. It publishes atomically and only then removes the explicit local file according to the existing single-file safety rule.
 
 ## Source-Level Publication
 
@@ -142,7 +142,9 @@ Delete is also source-scoped. A tombstone generation contains zero prepared docu
 
 An additive migration introduces source-owned state and generation records. A source state is keyed by workspace and `source_id`, stores its safe locator, active source generation, current version, parser identity, schema identities, status and last safe error code. A source generation stores its fencing token, state, expected document/chunk counts and commit timestamps.
 
-Existing logical document and Chunk rows are attached to a source generation. Existing document-generation history can remain for rollback compatibility, but new visibility is determined by the active source generation. A logical document removed from a newer snapshot disappears when the source pointer switches; no per-document publish loop is allowed.
+`source_documents` and `source_blocks` persist every logical document identity, title, Parser identity, ordered block, typed source span/page number and conservative table state under one source generation. Source-owned Chunk rows retain `document_id` as the source-ownership join key for the approved Q5 compatibility shape, while the additive `logical_document_id`, contributing-block IDs and source spans preserve the actual logical-document identity and provenance. A source-generation vector manifest records every physical Chunk/entity/relation vector before upsert so failed or abandoned generations can enqueue exact GC work.
+
+Existing document-generation history remains for rollback compatibility, but new visibility is determined by the active source generation. A logical document removed from a newer snapshot disappears when the source pointer switches; no per-document publish loop is allowed. Cutover counts use the committed `source_documents` and active source-owned Chunk rows, not only expected-count declarations.
 
 Reindex job items become source-owned internally. Because Markdown is one source to one document, the existing reindex API still accepts and returns `document_id`; the service resolves it to `source_id` before claiming work.
 
@@ -258,6 +260,24 @@ the Q2-Q7 contracts verbatim. Three clarifications worth recording:
   next round MUST teach retrieval to filter by the active source generation
   before enabling the source-owned read path.
 
+### Tombstone Graph-Pointer Correction (2026-07-26)
+
+The original Q6 shorthand that tombstone generations publish no pointers was
+too strong. Deleting one of two sources that share an entity must publish a new
+entity/relation aggregate from the remaining active evidence. The corrected
+contract is:
+
+- a tombstone generation never publishes Chunk pointers;
+- it may publish entity/relation pointers re-aggregated from other active sources;
+- graph pointers owned by an active deleted-source generation remain visible,
+  while that source's Chunk evidence is not visible;
+- a source generation carries forward graph pointers owned by its prior active
+  generation even when that source no longer contributes the logical ID;
+- deleting the final contributing source may tombstone a graph pointer owned by
+  another source only when an authoritative SQL evidence query proves the owner
+  and every other active source have no remaining evidence;
+- Chunk pointers can never be tombstoned across source ownership.
+
 ### State Machine
 
 Concurrency boundary: concurrent uploads for the same `workspace_id + source_id` must serialize — a later request waits or fails and must not interleave generation writes — while uploads for different `source_id` values may proceed in parallel. The lease/fencing steps below enforce this.
@@ -266,13 +286,19 @@ Concurrency boundary: concurrent uploads for the same `workspace_id + source_id`
 2. Read the immutable source snapshot while the lease owns publication ordering.
 3. Record an attempt and prepare the complete snapshot before vector mutation.
 4. If source version, Parser version, chunk policy and storage identities equal the active state, mark unchanged and stop.
-5. Create a `PREPARING` source generation and stage all logical documents, blocks needed for provenance and chunks.
-6. Publishers write all direct and graph vector records, flush, then read them back.
+5. Create a `PREPARING` source generation and stage all logical documents, block provenance/table state and chunks.
+6. Build and persist the complete physical-vector manifest, then write all direct and graph vector records, flush, and read them back.
 7. Transition to `VECTOR_WRITTEN` only after every required record is verified.
 8. In one fenced SQL transaction, set all active pointers, tombstone removed logical IDs, advance source version/cursor and commit the source generation.
 9. Queue replaced physical vectors for rollback-protected GC and release the lease.
 
-Before step 8, failures leave the previous source generation query-visible. Recovery marks abandoned `PREPARING` or `VECTOR_WRITTEN` generations `FAILED`. A crash after the publish transaction observes the new `COMMITTED` source snapshot and must not revert only part of it.
+Before step 8, failures leave the previous source generation query-visible. Explicit failure, cancellation and restart recovery mark abandoned `PREPARING` or `VECTOR_WRITTEN` generations `FAILED` and enqueue every manifested physical vector for immediate, non-rollback-protected GC. A crash after the publish transaction observes the new `COMMITTED` source snapshot and must not revert only part of it. Lease-release failure after commit is logged but cannot change a successful publication result; the lease remains bounded by TTL.
+
+Recovery treats a missing, expired, or different-fencing-token source lease as
+abandonment, so a replacement worker cannot keep an older generation in
+`PREPARING`. Startup, periodic and administrator recovery process both retained
+document generations and source generations because the recovery-backlog probe
+counts both domains.
 
 ### Direct Vector Visibility
 
@@ -303,6 +329,15 @@ Errors retain chained causes internally but expose safe stage codes. Logs may in
 5. Require all items to succeed before switching the single active read path. The objective all-passed gate requires all four: (a) every migration item is `committed`; (b) source/document/chunk counts match the pre-migration counts exactly; (c) the Markdown golden regression passes; (d) there is no `FAILED` source generation. During the maintenance window the migration exposes per-source status, a progress count and a failed-source list so operators can locate failures.
 6. Leave old application tables and vector collections intact. A failed migration remains in maintenance and resumes, or the deployment selects the previous code/read path. There is no normal-operation dual-read or dual-write.
 7. Deletion of legacy storage and compatibility code is a separate, explicitly reviewed cleanup task.
+
+### Maintenance-Window Runbook
+
+1. Back up the SQLite database and Chroma directory, stop document mutations, and apply `uv run alembic upgrade head`.
+2. Startup calls `reconcile_unified_sources()` with requester `migration:unified-parser-v1`; repeated startup reuses the same active job. Reindex items keep the external `document_id` but persist and fence the resolved `source_id`.
+3. Monitor `ReindexCoordinator.status(job_id)` for item progress and `cutover_status(job_id, golden_parity_passed=...)` for per-source state, committed/failed counts and the failed-source list.
+4. Run the checked-in Markdown golden regression and pass its result into the cutover status. Enable the unified read path only when `ready` is true: every item succeeded, actual legacy/unified source-document-Chunk counts match, golden parity passed, and no failed source generation exists.
+5. If any gate fails, remain in maintenance, fix/retry the fenced job, and rerun the four gates. Do not dual-read or dual-write.
+6. Rollback selects the previous application/read path and retained legacy collections/tables. Schema downgrade is optional and must be tested on a copy; it discards only source-owned rows introduced after the legacy head.
 
 The slice 3c migration downgrade discards only source-owned Chunk rows
 (`generation_id IS NULL` with a non-NULL `source_generation_id`) before the
@@ -342,6 +377,25 @@ Use a checked-in, non-sensitive corpus covering preamble/headings, fenced pseudo
 ### Performance Non-Regression
 
 On the golden corpus, single-document ingestion wall-clock P95 must not regress by more than 20% and retrieval P95 by more than 10% relative to the pre-migration baseline. There is no absolute threshold; the comparison is environment-relative to avoid false failures on CI noise.
+
+The historical baseline contains no retrieval sample. The executable offline
+gate therefore runs ephemeral Chroma and migrated temporary SQLite in one
+process, comparing the exact retained legacy document-pointer query with the
+source-generation pointer query over identical synthetic vectors. The CLI exits
+non-zero on either threshold breach. Legacy/source Chunk predicates remain
+separate indexable `UNION ALL` branches rather than a dual outer-join `OR` hot
+path.
+
+### Final Contract Corrections (2026-07-26)
+
+- Markdown document identity is `sha256(file_name)` in the default workspace
+  and `sha256(workspace_id + "\0" + file_name)` elsewhere; Parser, document
+  library and migration reconciliation share one helper.
+- Strict structured tables require the delimiter width to equal the header
+  width in addition to consistent data rows. Width mismatch is `text_only`.
+- SourceSpan offsets are paired; Chunk content/policy identity, non-negative
+  offsets and snapshot source path/version are validated before publication.
+- Source lease conflict preserves the existing document API 409 response.
 
 ### Quality Gate
 

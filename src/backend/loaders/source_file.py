@@ -7,11 +7,10 @@ error mappings stay byte-for-byte identical to the MVP loader. The loader
 does not decode Markdown into text and does not assign a logical document
 identity; those are the Parser's responsibilities.
 
-The 2 MiB upload cap is enforced at the document-library upload boundary
-(``DocumentSizeError``); on-disk files read by the reindex path were already
-validated at upload time, so the loader reads exact bounded bytes without a
-second size check. ``workspace_id`` reuses the shared ``DEFAULT_WORKSPACE_ID``
-scope so source identity is stable across the graph and ingestion layers.
+The 2 MiB cap is enforced both at upload and here because maintenance reindex
+may encounter files placed in the document root outside the upload API.
+``workspace_id`` reuses the shared ``DEFAULT_WORKSPACE_ID`` scope so source
+identity is stable across the graph and ingestion layers.
 """
 
 from __future__ import annotations
@@ -24,6 +23,8 @@ from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders.markdown_source import (
     DocumentEncodingError,
     DocumentReadError,
+    DocumentSizeError,
+    MAX_MARKDOWN_BYTES,
     resolve_markdown_path,
     validate_markdown_name,
 )
@@ -41,10 +42,16 @@ def _normalize_relative_path(file_name: str) -> str:
     return PurePosixPath(file_name).as_posix()
 
 
-def _derive_source_id(*, workspace_id: str, relative_path: str) -> str:
+def derive_source_id(*, workspace_id: str, relative_path: str) -> str:
     """Stable digest of workspace plus normalized locator, independent of content."""
     payload = f"{workspace_id}\0{relative_path}".encode("utf-8")
     return sha256(payload).hexdigest()
+
+
+def derive_document_id(*, workspace_id: str, file_name: str) -> str:
+    """Preserve the document-library identity while scoping non-default workspaces."""
+    seed = file_name if workspace_id == DEFAULT_WORKSPACE_ID else f"{workspace_id}\0{file_name}"
+    return sha256(seed.encode("utf-8")).hexdigest()
 
 
 def load_source_file(
@@ -57,9 +64,12 @@ def load_source_file(
     validate_markdown_name(file_name)
     path = resolve_markdown_path(file_name=file_name, root=root)
     try:
-        raw_bytes = path.read_bytes()
+        with path.open("rb") as source:
+            raw_bytes = source.read(MAX_MARKDOWN_BYTES + 1)
     except OSError as error:
         raise DocumentReadError("The document could not be read.") from error
+    if len(raw_bytes) > MAX_MARKDOWN_BYTES:
+        raise DocumentSizeError("The Markdown document exceeds the 2 MiB limit.")
 
     # The loader does not parse Markdown, but it must (1) preserve the existing
     # invalid-UTF-8 error mapping at load time and (2) keep content_hash and
@@ -80,7 +90,7 @@ def load_source_file(
     content_hash = sha256(content).hexdigest()
     return SourceFile(
         workspace_id=workspace_id,
-        source_id=_derive_source_id(
+        source_id=derive_source_id(
             workspace_id=workspace_id, relative_path=relative_path
         ),
         file_name=file_name,

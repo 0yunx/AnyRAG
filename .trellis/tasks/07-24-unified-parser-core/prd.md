@@ -96,24 +96,24 @@
 
 ## Acceptance Criteria
 
-- [ ] 所有 Parser 通过同一 Protocol 和 Registry 调用，并返回同一种有序 `ParsedDocument` 序列。
-- [ ] 每个 Parser 声明 `parser_id` / `parser_version` / `supported_media_types` / `supported_extensions`，Registry 用 `(media_type, extension)` 选择器去重并能检测重复注册冲突。
-- [ ] `source_version = content_hash` 在来源代际提交事务内持久化，提交前失败、租约丢失或进程崩溃不越过未提交数据；并发上传同一 `source_id` 串行化、不同 `source_id` 可并行的行为有测试覆盖。
-- [ ] Markdown 黄金回归覆盖含 front matter 的样本并锁定其当前清洗行为；`title` 取首个 H1、无则 None 的语义有断言。
-- [ ] 黄金语料上单文档摄取 P95 退化不超过 20%、检索 P95 退化不超过 10%。
-- [ ] 迁移“全量验证通过”由四项客观判据机器判定（全部 committed / 计数一致 / 黄金回归通过 / 无 FAILED），并暴露 per-source 进度与失败列表。
-- [ ] Registry 冲突、重复注册、无匹配、解析失败、非法领域值和非法来源 metadata 都有确定性错误测试。
-- [ ] Markdown 从来源读取到 TextNode 的每一阶段职责单一，并且文档详情、直接索引和图索引不再导入或要求 Markdown 专用文档/Chunk 类型。
-- [ ] 调用计数测试证明一个请求只准备一次来源快照，两个 Publisher 消费同一个 `PreparedSourceSnapshot`。
-- [ ] Markdown 黄金回归逐字段证明清洗文本、Chunk 文本/顺序/ID、token 数、标题路径、原文偏移、策略版本和 TextNode metadata 等价。
-- [ ] Markdown 表格保留忠实文本；可靠表格提供结构化单元格，不可靠表格显式降级为 text-only 且内容不丢失。
-- [ ] 双逻辑文档来源的失败注入和进程崩溃矩阵证明检索可见状态只能是全旧或全新，游标只在完整提交后推进。
-- [ ] 零文档来源、空 Markdown、标题-only Markdown、零 Chunk 和新快照移除旧逻辑文档均有互不混淆的测试。
-- [ ] 直接索引不再先删后写；暂存或陈旧向量被 SQL 活动代际校验排除，提交后才进入 GC。
-- [ ] Alembic 从 `20260721_markdown_chunk_metadata` 升级成功，可恢复重建能够续跑，旧表/旧集合保留且新旧架构版本物理隔离。
-- [ ] 现有 Markdown API、前端 schema 和文档管理行为回归通过，且不会泄漏绝对路径、原文或任意 metadata。
-- [ ] `ruff`、`mypy`、离线 pytest、Alembic、离线检索评估及前端 lint/typecheck/test/build 全部通过；默认测试不访问网络。
-- [ ] 下一个文本型 PDF 子任务无需复制文档详情、直接索引、图索引、节点写入、重建、删除或来源代际发布工作流。
+- [x] 所有 Parser 通过同一 Protocol 和 Registry 调用，并返回同一种有序 `ParsedDocument` 序列。
+- [x] 每个 Parser 声明 `parser_id` / `parser_version` / `supported_media_types` / `supported_extensions`，Registry 用 `(media_type, extension)` 选择器去重并能检测重复注册冲突。
+- [x] `source_version = content_hash` 在来源代际提交事务内持久化，提交前失败、租约丢失或进程崩溃不越过未提交数据；并发上传同一 `source_id` 串行化、不同 `source_id` 可并行的行为有测试覆盖。
+- [x] Markdown 黄金回归覆盖含 front matter 的样本并锁定其当前清洗行为；`title` 取首个 H1、无则 None 的语义有断言。
+- [x] 黄金语料上单文档摄取 P95 退化不超过 20%、检索 P95 退化不超过 10%。
+- [x] 迁移“全量验证通过”由四项客观判据机器判定（全部 committed / 计数一致 / 黄金回归通过 / 无 FAILED），并暴露 per-source 进度与失败列表。
+- [x] Registry 冲突、重复注册、无匹配、解析失败、非法领域值和非法来源 metadata 都有确定性错误测试。
+- [x] Markdown 从来源读取到 TextNode 的每一阶段职责单一，并且文档详情、直接索引和图索引不再导入或要求 Markdown 专用文档/Chunk 类型。
+- [x] 调用计数测试证明一个请求只准备一次来源快照，两个 Publisher 消费同一个 `PreparedSourceSnapshot`。
+- [x] Markdown 黄金回归逐字段证明清洗文本、Chunk 文本/顺序/ID、token 数、标题路径、原文偏移、策略版本和 TextNode metadata 等价。
+- [x] Markdown 表格保留忠实文本；可靠表格提供结构化单元格，不可靠表格显式降级为 text-only 且内容不丢失。
+- [x] 双逻辑文档来源的失败注入和进程崩溃矩阵证明检索可见状态只能是全旧或全新，游标只在完整提交后推进。
+- [x] 零文档来源、空 Markdown、标题-only Markdown、零 Chunk 和新快照移除旧逻辑文档均有互不混淆的测试。
+- [x] 直接索引不再先删后写；暂存或陈旧向量被 SQL 活动代际校验排除，提交后才进入 GC。
+- [x] Alembic 从 `20260721_markdown_chunk_metadata` 升级成功，可恢复重建能够续跑，旧表/旧集合保留且新旧架构版本物理隔离。
+- [x] 现有 Markdown API、前端 schema 和文档管理行为回归通过，且不会泄漏绝对路径、原文或任意 metadata。
+- [x] `ruff`、`mypy`、离线 pytest、Alembic、离线检索评估及前端 lint/typecheck/test/build 全部通过；默认测试不访问网络。
+- [x] 下一个文本型 PDF 子任务无需复制文档详情、直接索引、图索引、节点写入、重建、删除或来源代际发布工作流。
 
 ## Out of Scope
 

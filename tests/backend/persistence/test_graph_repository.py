@@ -355,7 +355,7 @@ def test_stale_gc_worker_cannot_complete_claim_or_change_active_pointer(tmp_path
                         next_retry_at=None,
                         error_code=None,
                         eligible_at=now - timedelta(hours=25),
-                        rollback_protected=False,
+                        rollback_protected=True,
                         created_at=now - timedelta(hours=25),
                         updated_at=now,
                     )
@@ -372,7 +372,7 @@ def test_stale_gc_worker_cannot_complete_claim_or_change_active_pointer(tmp_path
                         next_retry_at=None,
                         error_code=None,
                         eligible_at=now - timedelta(hours=24),
-                        rollback_protected=False,
+                        rollback_protected=True,
                         created_at=now - timedelta(hours=24),
                         updated_at=now,
                     )

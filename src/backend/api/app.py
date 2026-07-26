@@ -45,6 +45,7 @@ from backend.persistence.graph_repository import (
     DocumentLeaseConflictError,
     GraphMetadataStoreError,
     ReindexJobSnapshot,
+    SourceLeaseConflictError,
 )
 from backend.retrievers.mixed_retriever import RetrievalRouteUnavailableError
 from backend.embeddings.openai_compatible import EmbeddingError
@@ -72,6 +73,20 @@ _REQUEST_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _logger = logging.getLogger(__name__)
 
 
+class GenerationRecoveryRepository(Protocol):
+    async def recover_abandoned_generations(self, *, limit: int = 100) -> int: ...
+
+    async def recover_abandoned_source_generations(self, *, limit: int = 100) -> int: ...
+
+
+async def _recover_generation_backlog(
+    repository: GenerationRecoveryRepository, *, limit: int = 100
+) -> int:
+    legacy = await repository.recover_abandoned_generations(limit=limit)
+    source = await repository.recover_abandoned_source_generations(limit=limit)
+    return legacy + source
+
+
 class LocalRerankerService(Protocol):
     async def status(self) -> LocalRerankerStatus: ...
 
@@ -93,6 +108,10 @@ class ReindexService(Protocol):
     async def create_job(self, document_ids: list[str] | None = None) -> ReindexJobSnapshot: ...
 
     async def status(self, job_id: str) -> ReindexJobSnapshot | None: ...
+
+
+class UnifiedReadPathUnavailableError(RuntimeError):
+    """Raised while the source-generation cutover is incomplete."""
 
 
 @dataclass(frozen=True)
@@ -117,6 +136,7 @@ class AppServices:
     embedding_model: str = MVP_EMBEDDING_MODEL
     chunking_policy_version: str = CHUNKING_POLICY_VERSION
     reranker_model: str | None = None
+    read_path_ready: Callable[[], Awaitable[bool]] | None = None
 
     @property
     def effective_candidate_top_k(self) -> int:
@@ -124,6 +144,13 @@ class AppServices:
         if self.retrieval_candidate_top_k is None:
             return self.rerank_candidate_top_k
         return min(self.rerank_candidate_top_k, self.retrieval_candidate_top_k)
+
+
+async def _require_read_path_ready(services: AppServices) -> None:
+    if services.read_path_ready is not None and not await services.read_path_ready():
+        raise UnifiedReadPathUnavailableError(
+            "The unified retrieval migration has not completed."
+        )
 
 
 class AskRagRequest(BaseModel):
@@ -641,13 +668,12 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                         "Local model is not ready.",
                     )
 
+            async def recover_generations() -> int:
+                return await _recover_generation_backlog(dependencies.graph.repository)
+
             document_library = DocumentLibrary(
-                repository=dependencies.indexing.repository,
-                vector_store=dependencies.indexing.vector_store,
-                identity=dependencies.indexing.identity,
-                index=dependencies.indexing.index,
-                chunker=dependencies.indexing.chunker,
-                graph_indexer=dependencies.graph.index_document,
+                ingestion_service=dependencies.indexing.ingestion_service,
+                source_indexer=dependencies.graph.index_document,
                 async_repository=dependencies.graph.repository,
                 workspace_id=dependencies.graph.repository.workspace_id,
             )
@@ -657,29 +683,51 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 repository=dependencies.graph.repository,
                 documents=document_library,
             )
-            await reindex_service.reconcile_policy(
-                dependencies.indexing.chunker.policy_version
+            await recover_generations()
+            migration_job = await reindex_service.reconcile_unified_sources(
+                dependencies.indexing.chunking_policy_identity
             )
             await reindex_service.start()
+            cutover_complete = migration_job is None
+
+            async def unified_read_path_ready() -> bool:
+                nonlocal cutover_complete
+                if cutover_complete or migration_job is None:
+                    return True
+                status = await reindex_service.cutover_status(
+                    migration_job.job_id,
+                    golden_parity_passed=(
+                        dependencies.indexing.settings.graph.unified_golden_parity_passed
+                    ),
+                )
+                cutover_complete = status is not None and status.ready
+                return cutover_complete
+
+            async def unified_cutover_health() -> None:
+                if not await unified_read_path_ready():
+                    raise HealthProbeError(
+                        "unified_migration_pending",
+                        "The unified retrieval migration is not ready.",
+                    )
 
             app.state.services = AppServices(
                 answer_rag=dependencies.answer_rag,
                 chat_agent=dependencies.chat_agent,
                 rerank_candidate_top_k=dependencies.indexing.settings.rerank.candidate_top_k,
                 retrieve_rag=dependencies.graph.retrieve_rag,
-                retrieval_candidate_top_k=(
-                    dependencies.indexing.settings.graph.candidate_top_k
-                ),
+                retrieval_candidate_top_k=(dependencies.indexing.settings.graph.candidate_top_k),
                 max_input_tokens=SERVER_MAX_INPUT_TOKENS,
                 reserved_answer_tokens=RESERVED_ANSWER_TOKENS,
                 embedding_model=dependencies.indexing.settings.embedding.model,
-                chunking_policy_version=dependencies.indexing.chunker.policy_version,
+                chunking_policy_version=dependencies.indexing.chunking_policy_identity,
                 reranker_model=dependencies.indexing.settings.rerank.model,
+                read_path_ready=unified_read_path_ready,
                 documents=document_library,
                 traces=TraceReader(dependencies.indexing.settings.invocation_log.directory),
                 health=HealthService(
                     [
                         DependencyProbe("sqlite", True, graph_sql_health),
+                        DependencyProbe("unified_cutover", True, unified_cutover_health),
                         DependencyProbe("chroma_chunk", True, dependencies.graph.chunk_store.ping),
                         DependencyProbe(
                             "chroma_entity", True, dependencies.graph.entity_store.ping
@@ -702,20 +750,16 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     ]
                 ),
                 admin_token=dependencies.indexing.settings.admin.api_token,
-                recover_graph=lambda: dependencies.graph.repository.recover_abandoned_generations(
-                    limit=100
-                ),
+                recover_graph=recover_generations,
                 collect_graph=dependencies.graph.gc_runner.run_once,
                 local_reranker=local_reranker_service,
                 reindex=reindex_service,
             )
-            await graph_repository.recover_abandoned_generations(limit=100)
-
             async def recovery_loop() -> None:
                 while True:
                     await asyncio.sleep(60)
                     try:
-                        await graph_repository.recover_abandoned_generations(limit=100)
+                        await _recover_generation_backlog(graph_repository)
                         await dependencies.graph.gc_runner.run_once()
                     except Exception as error:
                         _logger.warning(
@@ -814,6 +858,21 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         )
         return _error("reranker_service_unavailable", "The reranker service is unavailable.", 503)
 
+    @app.exception_handler(UnifiedReadPathUnavailableError)
+    async def unified_read_path_unavailable(
+        request: Request, error: UnifiedReadPathUnavailableError
+    ) -> JSONResponse:
+        _logger.warning(
+            "unified retrieval unavailable: request_id=%s cause=%s",
+            request.state.request_id,
+            type(error).__name__,
+        )
+        return _error(
+            "unified_migration_pending",
+            "Retrieval is unavailable while document migration completes.",
+            503,
+        )
+
     @app.exception_handler(DocumentNameError)
     @app.exception_handler(DocumentEncodingError)
     @app.exception_handler(DocumentSizeError)
@@ -846,8 +905,9 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         return _error("document_service_unavailable", "The document service is unavailable.", 503)
 
     @app.exception_handler(DocumentLeaseConflictError)
+    @app.exception_handler(SourceLeaseConflictError)
     async def graph_document_conflict(
-        request: Request, error: DocumentLeaseConflictError
+        request: Request, error: DocumentLeaseConflictError | SourceLeaseConflictError
     ) -> JSONResponse:
         return _error("document_conflict", "Document indexing is already in progress.", 409)
 
@@ -1059,6 +1119,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         request_body: RetrieveRagRequest,
         services: Annotated[AppServices, Depends(get_services)],
     ) -> RagRetrieveResponse:
+        await _require_read_path_ready(services)
         candidate_top_k, max_input_tokens = _retrieve_limits(
             request_body=request_body,
             services=services,
@@ -1089,6 +1150,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         request_body: AskRagRequest,
         services: Annotated[AppServices, Depends(get_services)],
     ) -> RagResponse:
+        await _require_read_path_ready(services)
         _validate_rerank_limit(
             similarity_top_k=request_body.similarity_top_k,
             services=services,
@@ -1112,6 +1174,7 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         request_body: AgentChatRequest,
         services: Annotated[AppServices, Depends(get_services)],
     ) -> RagResponse:
+        await _require_read_path_ready(services)
         _validate_rerank_limit(
             similarity_top_k=request_body.similarity_top_k,
             services=services,
@@ -1157,7 +1220,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         services: Annotated[AppServices, Depends(get_services)],
     ) -> dict[str, object]:
         document_service = _required_service(services.documents)
-        if getattr(document_service, "_graph_indexer", None) is not None:
+        if (
+            getattr(document_service, "_source_indexer", None) is not None
+            or getattr(document_service, "_graph_indexer", None) is not None
+        ):
             result = await document_service.index_document_async(document_id)
         else:
             result = document_service.index_document(document_id)
@@ -1169,7 +1235,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         services: Annotated[AppServices, Depends(get_services)],
     ) -> Response:
         document_service = _required_service(services.documents)
-        if getattr(document_service, "_graph_indexer", None) is not None:
+        if (
+            getattr(document_service, "_source_indexer", None) is not None
+            or getattr(document_service, "_graph_indexer", None) is not None
+        ):
             await document_service.delete_async(document_id)
         else:
             document_service.delete(document_id)

@@ -63,6 +63,7 @@ class AppSettings:
 | `LOCAL_RERANKER_DOWNLOAD_ENABLED` | permit explicit admin installation | boolean; default `false` |
 | `ADMIN_API_TOKEN` | admin-only health, recovery, GC, and model management | optional non-blank secret; never log/return |
 | `GRAPH_AWARE_RETRIEVAL_ENABLED` | enable one-hop expansion and structured graph prompting | boolean; default `true`; `false` restores legacy graph-route mapping and Sources-only prompts |
+| `UNIFIED_GOLDEN_PARITY_PASSED` | operator acknowledgement that the checked-in Markdown golden regression passed for the unified cutover | boolean; default `false`; required only while validating an upgrade migration job |
 | `GRAPH_RELATED_CHUNK_SELECTION` | select graph-evidence chunks by restricted vector search or deterministic weighted polling | `VECTOR` or `WEIGHT`; default `VECTOR`; vector failures automatically use weighted fallback |
 | `GRAPH_ENTITY_CONTEXT_MAX_TOKENS` | independent intermediate entity-context cap | integer from 1 to 10,799; default `2000` |
 | `GRAPH_RELATION_CONTEXT_MAX_TOKENS` | independent intermediate relation-context cap | integer from 1 to 10,799; default `3000` |
