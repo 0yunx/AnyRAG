@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Protocol
 from uuid import uuid4
@@ -91,9 +91,10 @@ class ReindexCoordinator:
         self,
         policy_version: str,
         *,
+        policy_identity_for: Callable[[str], str] | None = None,
         vector_schema_version: str = "source-vector-v1",
     ) -> ReindexJobSnapshot | None:
-        """Queue every legacy or stale Markdown source for the unified cutover."""
+        """Queue every legacy or stale source for the unified cutover."""
         if not policy_version.strip() or not vector_schema_version.strip():
             raise ValueError("Unified reindex identities must not be blank.")
         legacy_records = await self._repository.list_documents()
@@ -107,6 +108,7 @@ class ReindexCoordinator:
             if source is None or self._source_needs_reindex(
                 source,
                 policy_version=policy_version,
+                policy_identity_for=policy_identity_for,
                 vector_schema_version=vector_schema_version,
             ):
                 selected[record.document_id] = derive_source_id(
@@ -117,6 +119,7 @@ class ReindexCoordinator:
             if source.status == "deleted" or not self._source_needs_reindex(
                 source,
                 policy_version=policy_version,
+                policy_identity_for=policy_identity_for,
                 vector_schema_version=vector_schema_version,
             ):
                 continue
@@ -351,12 +354,19 @@ class ReindexCoordinator:
         source: object,
         *,
         policy_version: str,
+        policy_identity_for: Callable[[str], str] | None = None,
         vector_schema_version: str,
     ) -> bool:
+        expected_policy = policy_version
+        parser_id = getattr(source, "parser_id", None)
+        if policy_identity_for is not None and isinstance(parser_id, str) and parser_id:
+            expected_policy = policy_identity_for(parser_id)
+            if not expected_policy.strip():
+                raise ValueError("Chunk policy identity must not be blank.")
         collection_identity = getattr(source, "collection_identity", None)
         return (
             getattr(source, "status", None) != "indexed"
-            or getattr(source, "chunking_policy_identity", None) != policy_version
+            or getattr(source, "chunking_policy_identity", None) != expected_policy
             or not isinstance(collection_identity, str)
             or vector_schema_version not in collection_identity
         )

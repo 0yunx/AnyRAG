@@ -16,11 +16,14 @@ from pathlib import Path
 from typing import cast
 
 from llama_index.core import VectorStoreIndex
+import pymupdf
 
 from backend.chunkers.document_chunker import ChunkPolicy, DocumentChunker, TokenizedText
 from backend.loaders import markdown_source
 from backend.loaders.source_file import SourceFileLoader
 from backend.parsers.markdown_parser import MarkdownParser
+from backend.parsers.csv_parser import CsvParser
+from backend.parsers.pdf_parser import PdfParser
 from backend.parsers.registry import ParserRegistry
 from backend.persistence.graph_repository import AsyncGraphRepository
 from backend.persistence.repository import DocumentRecord, DocumentRepository
@@ -79,6 +82,9 @@ class _RecordingChunker:
         return self._inner.chunk(
             parsed_document, source_path=source_path, source_version=source_version
         )
+
+    def policy_version_for(self, parser_id: str) -> str:
+        return self._inner.policy_version_for(parser_id)
 
 
 class _RecordingMarkdownChunker:
@@ -146,7 +152,7 @@ def _build_service(
     root: Path,
 ) -> tuple[IngestionService, _RecordingLoader, _RecordingRegistry, _RecordingChunker]:
     loader = _RecordingLoader(SourceFileLoader(workspace_id="default", root=root))
-    registry = _RecordingRegistry(ParserRegistry((MarkdownParser(),)))
+    registry = _RecordingRegistry(ParserRegistry((MarkdownParser(), PdfParser(), CsvParser())))
     chunker = _RecordingChunker(DocumentChunker(OffsetTokenizer(), ChunkPolicy()))
     return (
         IngestionService(loader=loader, registry=registry, chunker=chunker),
@@ -183,6 +189,34 @@ def test_detail_routes_through_prepare_once_and_reuses_snapshot_chunks(
     assert chunk["start_offset"] == 0
     assert chunk["end_offset"] == len("# Guide\nText\n")
     assert str(chunk["chunking_policy_version"]).startswith("markdown-clean-bge-v2:")
+
+
+def test_pdf_and_csv_details_share_prepare_and_expose_typed_spans(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "PDF body")
+    (tmp_path / "report.pdf").write_bytes(pdf.tobytes())
+    pdf.close()
+    (tmp_path / "rows.csv").write_text("name,value\nalpha,one\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    service, loader, registry, chunker = _build_service(tmp_path)
+    library = DocumentLibrary(
+        repository=cast(DocumentRepository, _FakeRepository()),
+        ingestion_service=service,
+    )
+
+    pdf_detail = library.detail(DocumentLibrary._document_id("report.pdf"))
+    csv_detail = library.detail(DocumentLibrary._document_id("rows.csv"))
+
+    assert pdf_detail.summary.media_type == "application/pdf"
+    assert pdf_detail.chunks[0]["spans"][0]["page_number"] == 1  # type: ignore[index]
+    assert csv_detail.summary.media_type == "text/csv"
+    assert csv_detail.chunks[0]["spans"][0]["row_number"] == 2  # type: ignore[index]
+    assert loader.load_calls == ["report.pdf", "rows.csv"]
+    assert len(registry.resolve_calls) == 2
+    assert len(chunker.chunk_calls) == 2
 
 
 def test_detail_without_ingestion_service_keeps_legacy_path(tmp_path: Path, monkeypatch) -> None:

@@ -151,6 +151,9 @@ def test_indexing_composition_builds_only_the_unified_prepare_path(
     snapshot = dependencies.ingestion_service.prepare("guide.md")
 
     assert dependencies.chunking_policy_identity.startswith("markdown-clean-bge-v2:")
+    assert [
+        parser.parser_id for parser in dependencies.ingestion_service.registry.parsers
+    ] == ["markdown", "pymupdf", "csv"]
     assert snapshot.prepared_documents[0].document.title == "Guide"
     assert not hasattr(dependencies, "vector_store")
     assert not hasattr(dependencies, "repository")

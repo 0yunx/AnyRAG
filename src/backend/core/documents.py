@@ -26,6 +26,10 @@ BlockKind = Literal[
 ]
 
 TableState = Literal["structured", "text_only"]
+OffsetBasis = Literal["raw_character", "parsed_character"]
+DiagnosticSeverity = Literal["warning"]
+
+PARSE_DIAGNOSTIC_CODES = frozenset({"OCR_SKIPPED_PAGE", "EMPTY_PAGE_SKIPPED"})
 
 
 def _is_safe_relative_locator(value: str) -> bool:
@@ -79,19 +83,30 @@ class PreparedSnapshotError(ValueError):
     """Raised when a prepared source snapshot violates a domain invariant."""
 
 
+class DocumentParseError(ValueError):
+    """A safe format Parser failure with a stable API-facing code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass(frozen=True)
 class SourceSpan:
     """One typed provenance span into a source file.
 
-    Markdown spans always use raw character offsets and no page number; the
-    page number exists for future paged formats. Offsets are half-open.
+    Markdown uses raw-character offsets, PDF adds a one-based page, and CSV
+    adds a one-based physical row. Parsed-format offsets use the parser's
+    canonical character space. Offsets are half-open when present.
     """
 
     source_id: str
     relative_locator: str
     page_number: int | None = None
+    row_number: int | None = None
     start_offset: int | None = None
     end_offset: int | None = None
+    offset_basis: OffsetBasis = "raw_character"
 
     def __post_init__(self) -> None:
         if not self.source_id:
@@ -102,6 +117,12 @@ class SourceSpan:
             )
         if self.page_number is not None and self.page_number < 1:
             raise PreparedSnapshotError("SourceSpan.page_number must be one-based.")
+        if self.row_number is not None and self.row_number < 1:
+            raise PreparedSnapshotError("SourceSpan.row_number must be one-based.")
+        if self.page_number is not None and self.row_number is not None:
+            raise PreparedSnapshotError(
+                "SourceSpan cannot identify both a page and a row."
+            )
         if (self.start_offset is None) != (self.end_offset is None):
             raise PreparedSnapshotError(
                 "SourceSpan offsets must both be present or both be absent."
@@ -166,6 +187,36 @@ class TextBlock:
 
 
 @dataclass(frozen=True)
+class ParseDiagnostic:
+    """One safe, typed warning emitted by a successful Parser."""
+
+    code: str
+    severity: DiagnosticSeverity
+    source_id: str
+    relative_locator: str
+    page_number: int | None = None
+    row_number: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.code not in PARSE_DIAGNOSTIC_CODES:
+            raise PreparedSnapshotError("ParseDiagnostic.code is not allowlisted.")
+        if not self.source_id:
+            raise PreparedSnapshotError("ParseDiagnostic.source_id must be non-empty.")
+        if not _is_safe_relative_locator(self.relative_locator):
+            raise PreparedSnapshotError(
+                "ParseDiagnostic.relative_locator must be a safe relative locator."
+            )
+        if self.page_number is not None and self.page_number < 1:
+            raise PreparedSnapshotError("ParseDiagnostic.page_number must be one-based.")
+        if self.row_number is not None and self.row_number < 1:
+            raise PreparedSnapshotError("ParseDiagnostic.row_number must be one-based.")
+        if self.page_number is not None and self.row_number is not None:
+            raise PreparedSnapshotError(
+                "ParseDiagnostic cannot identify both a page and a row."
+            )
+
+
+@dataclass(frozen=True)
 class ParsedDocument:
     """One logical document produced by a Parser from one source.
 
@@ -189,6 +240,7 @@ class ParsedDocument:
     blocks: tuple[TextBlock, ...]
     source_boundaries: tuple[int, ...]
     title: str | None = None
+    diagnostics: tuple[ParseDiagnostic, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.document_id:
@@ -224,6 +276,10 @@ class ParsedDocument:
                 raise PreparedSnapshotError(
                     "ParsedDocument.source_boundaries must be monotonic non-decreasing."
                 )
+        if any(diagnostic.source_id != self.source_id for diagnostic in self.diagnostics):
+            raise PreparedSnapshotError(
+                "Every ParseDiagnostic must belong to its document source."
+            )
 
 
 @dataclass(frozen=True)
@@ -352,6 +408,7 @@ class PreparedSourceSnapshot:
     parser_version: str
     chunking_policy_identity: str
     prepared_documents: tuple[PreparedDocument, ...]
+    diagnostics: tuple[ParseDiagnostic, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.parser_id:
@@ -381,6 +438,15 @@ class PreparedSourceSnapshot:
         if len(set(chunk_ids)) != len(chunk_ids):
             raise PreparedSnapshotError("Chunk IDs must be unique within a snapshot.")
         source_id = self.source.source_id
+        expected_diagnostics = tuple(
+            diagnostic
+            for prepared in self.prepared_documents
+            for diagnostic in prepared.document.diagnostics
+        )
+        if self.diagnostics != expected_diagnostics:
+            raise PreparedSnapshotError(
+                "PreparedSourceSnapshot diagnostics must match its parsed documents."
+            )
         for prepared in self.prepared_documents:
             if prepared.document.source_id != source_id:
                 raise PreparedSnapshotError(

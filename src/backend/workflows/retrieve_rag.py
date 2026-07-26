@@ -186,6 +186,7 @@ class RetrieveRagWorkflow:
                     },
                     included_in_context=is_included,
                     exclusion_reason=exclusion_reason,  # type: ignore[arg-type]
+                    spans=candidate.chunk.spans,
                 )
             )
         return tuple(reports)

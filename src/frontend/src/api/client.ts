@@ -17,6 +17,12 @@ const errorSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
 })
 
+const uploadMediaTypes: Record<string, string> = {
+  md: "text/markdown",
+  pdf: "application/pdf",
+  csv: "text/csv",
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -135,10 +141,19 @@ export const api = {
   document: (id: string) =>
     request(`/api/documents/${id}`, documentDetailSchema),
   upload(file: File) {
+    const extension = file.name.split(".").pop()?.toLowerCase() ?? ""
+    const mediaType = uploadMediaTypes[extension]
+    if (!mediaType) {
+      throw new ApiError(
+        "仅支持 Markdown、PDF 和 CSV 文档。",
+        "unsupported_document_type",
+        422,
+      )
+    }
     return request("/api/documents", documentSummarySchema, {
       method: "POST",
       headers: {
-        "Content-Type": "text/markdown",
+        "Content-Type": mediaType,
         "X-File-Name": encodeURIComponent(file.name),
       },
       body: file,

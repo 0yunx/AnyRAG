@@ -21,7 +21,11 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend on port 8000. This console can upload and delete Markdown documents and display sensitive local invocation content; do not expose it to a network.
+Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend on port 8000. This console can upload, index, inspect, rebuild, and delete Markdown, text-based PDF, and UTF-8 CSV documents. It also displays sensitive local invocation content; do not expose it to a network.
+
+Document limits are format-specific: Markdown is capped at 2 MiB, PDF at 50 MiB / 500 pages / 20 MiB extracted UTF-8 text, and CSV at 20 MiB / 100,000 data rows / 256 columns / 64 KiB per cell. Scanned PDFs require OCR and are rejected by the local text-only parser; mixed PDFs index extractable text and report skipped pages as diagnostics.
+
+AnyRAG is licensed under AGPL-3.0-only. PDF parsing uses PyMuPDF under its AGPL-3.0 or commercial dual-license terms; see `THIRD_PARTY_NOTICES.md` before closed-source or commercial deployment.
 
 ## Checks
 

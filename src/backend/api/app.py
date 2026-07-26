@@ -33,8 +33,15 @@ from backend.core.contracts import (
     RESERVED_ANSWER_TOKENS,
     SERVER_MAX_INPUT_TOKENS,
 )
+from backend.core.documents import DocumentParseError
 from backend.logging import InvocationContext
 from backend.logging.trace_reader import TraceReader
+from backend.loaders.document_source import (
+    DocumentContentError,
+    DocumentMediaMismatchError,
+    DocumentSizeError,
+    UnsupportedDocumentTypeError,
+)
 from backend.loaders.markdown_source import (
     DocumentEncodingError,
     DocumentNameError,
@@ -63,7 +70,6 @@ from backend.vector_store.contracts import AsyncVectorStoreError
 from backend.workflows.document_library import (
     DocumentConflictError,
     DocumentLibrary,
-    DocumentSizeError,
 )
 from backend.workflows.rag_answer import AnswerRagWorkflow
 from backend.workflows.retrieve_rag import RagRetrievalResult, RetrieveRagWorkflow
@@ -298,6 +304,15 @@ class VectorRecallResponse(BaseModel):
     source_chunk_ids: list[str]
 
 
+class SourceSpanResponse(BaseModel):
+    relative_locator: str
+    page_number: int | None
+    row_number: int | None
+    start_offset: int | None
+    end_offset: int | None
+    offset_basis: Literal["raw_character", "parsed_character"]
+
+
 class RetrievalCandidateResponse(BaseModel):
     document_id: str
     chunk_id: str
@@ -313,6 +328,7 @@ class RetrievalCandidateResponse(BaseModel):
     route_scores: dict[str, float]
     included_in_context: bool
     exclusion_reason: Literal["rerank_not_selected", "context_budget"] | None = None
+    spans: list[SourceSpanResponse] = Field(default_factory=list)
 
 
 class ContextBudgetResponse(BaseModel):
@@ -350,6 +366,8 @@ class DocumentSummaryResponse(BaseModel):
     updated_at: str | None
     content_hash: str | None
     error_code: str | None
+    media_type: str
+    has_warnings: bool
 
 
 class DocumentChunkResponse(BaseModel):
@@ -361,11 +379,21 @@ class DocumentChunkResponse(BaseModel):
     start_offset: int
     end_offset: int
     chunking_policy_version: str
+    spans: list[SourceSpanResponse] = Field(default_factory=list)
+
+
+class ParseDiagnosticResponse(BaseModel):
+    code: str
+    severity: str
+    relative_locator: str
+    page_number: int | None
+    row_number: int | None
 
 
 class DocumentDetailResponse(BaseModel):
     summary: DocumentSummaryResponse
     chunks: list[DocumentChunkResponse]
+    diagnostics: list[ParseDiagnosticResponse]
 
 
 def _required_service[T](service: T | None) -> T:
@@ -497,6 +525,17 @@ def _retrieve_response(
                 route_scores=dict(item.route_scores),
                 included_in_context=item.included_in_context,
                 exclusion_reason=item.exclusion_reason,
+                spans=[
+                    SourceSpanResponse(
+                        relative_locator=span.relative_locator,
+                        page_number=span.page_number,
+                        row_number=span.row_number,
+                        start_offset=span.start_offset,
+                        end_offset=span.end_offset,
+                        offset_basis=span.offset_basis,
+                    )
+                    for span in item.spans
+                ],
             )
             for item in result.candidates
         ],
@@ -685,7 +724,10 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             )
             await recover_generations()
             migration_job = await reindex_service.reconcile_unified_sources(
-                dependencies.indexing.chunking_policy_identity
+                dependencies.indexing.chunking_policy_identity,
+                policy_identity_for=(
+                    dependencies.indexing.ingestion_service.policy_identity_for
+                ),
             )
             await reindex_service.start()
             cutover_complete = migration_job is None
@@ -873,11 +915,33 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             503,
         )
 
+    @app.exception_handler(UnsupportedDocumentTypeError)
+    async def unsupported_document_type(
+        request: Request, error: UnsupportedDocumentTypeError
+    ) -> JSONResponse:
+        return _error("UNSUPPORTED_DOCUMENT_TYPE", str(error), 422)
+
+    @app.exception_handler(DocumentMediaMismatchError)
+    async def document_media_mismatch(
+        request: Request, error: DocumentMediaMismatchError
+    ) -> JSONResponse:
+        return _error("DOCUMENT_MEDIA_MISMATCH", str(error), 422)
+
+    @app.exception_handler(DocumentSizeError)
+    async def document_size_error(request: Request, error: DocumentSizeError) -> JSONResponse:
+        return _error("SOURCE_LIMIT_EXCEEDED", str(error), 422)
+
     @app.exception_handler(DocumentNameError)
     @app.exception_handler(DocumentEncodingError)
-    @app.exception_handler(DocumentSizeError)
+    @app.exception_handler(DocumentContentError)
     async def document_validation_error(request: Request, error: Exception) -> JSONResponse:
         return _error("invalid_document", str(error), 422)
+
+    @app.exception_handler(DocumentParseError)
+    async def document_parse_error(
+        request: Request, error: DocumentParseError
+    ) -> JSONResponse:
+        return _error(error.code, str(error), 422)
 
     @app.exception_handler(DocumentNotFoundError)
     async def document_not_found(request: Request, error: DocumentNotFoundError) -> JSONResponse:
@@ -1197,14 +1261,35 @@ def create_app(services: AppServices | None = None) -> FastAPI:
     ) -> list[dict[str, object]]:
         return [asdict(item) for item in await _required_service(services.documents).list_async()]
 
-    @app.post("/api/documents", response_model=DocumentSummaryResponse, status_code=201)
+    @app.post(
+        "/api/documents",
+        response_model=DocumentSummaryResponse,
+        status_code=201,
+        openapi_extra={
+            "requestBody": {
+                "content": {
+                    "application/pdf": {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
+                    "text/csv": {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
+                }
+            }
+        },
+    )
     def upload_document(
         services: Annotated[AppServices, Depends(get_services)],
         body: Annotated[bytes, Body(media_type="text/markdown")],
         file_name: Annotated[str, Header(alias="X-File-Name")],
+        content_type: Annotated[str, Header(alias="Content-Type")],
     ) -> dict[str, object]:
         return asdict(
-            _required_service(services.documents).upload(file_name=unquote(file_name), content=body)
+            _required_service(services.documents).upload(
+                file_name=unquote(file_name),
+                content=body,
+                media_type=content_type,
+            )
         )
 
     @app.get("/api/documents/{document_id}", response_model=DocumentDetailResponse)

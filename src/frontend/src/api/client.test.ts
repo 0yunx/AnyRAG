@@ -2,6 +2,48 @@ import { describe, expect, it, vi } from "vitest"
 import { api } from "./client"
 
 describe("api client", () => {
+  it.each([
+    ["notes.md", "text/markdown"],
+    ["report.pdf", "application/pdf"],
+    ["rows.csv", "text/csv"],
+  ])("uploads %s with its canonical media type", async (name, mediaType) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            document_id: "doc-1",
+            file_name: name,
+            status: "not_indexed",
+            chunk_count: 0,
+            updated_at: null,
+            content_hash: null,
+            error_code: null,
+            media_type: mediaType,
+            has_warnings: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    await api.upload(new File(["content"], name))
+
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/documents",
+      expect.objectContaining({
+        headers: expect.objectContaining({ "Content-Type": mediaType }),
+      }),
+    )
+  })
+
+  it("rejects unknown file types before issuing a request", () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal("fetch", fetchMock)
+
+    expect(() => api.upload(new File(["content"], "notes.txt"))).toThrow(
+      "仅支持 Markdown、PDF 和 CSV 文档。",
+    )
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it("validates the OpenAPI document used by the docs preflight", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
         new Response(
@@ -89,7 +131,34 @@ describe("api client", () => {
             similarity_top_k: 3,
             candidate_top_k: 10,
             vector_recall: [],
-            candidates: [],
+            candidates: [
+              {
+                document_id: "doc-pdf",
+                chunk_id: "chunk-pdf",
+                source_path: "guide.pdf",
+                start_offset: 0,
+                end_offset: 20,
+                excerpt: "PDF provenance",
+                pre_rerank_rank: 1,
+                post_rerank_rank: 1,
+                rank_change: 0,
+                duplicate_occurrences: 1,
+                retrieval_paths: ["direct"],
+                route_scores: { direct: 0.9 },
+                included_in_context: true,
+                exclusion_reason: null,
+                spans: [
+                  {
+                    relative_locator: "guide.pdf",
+                    page_number: 2,
+                    row_number: null,
+                    start_offset: 0,
+                    end_offset: 20,
+                    offset_basis: "parsed_character",
+                  },
+                ],
+              },
+            ],
             degraded: false,
             retrieval: {
               requested_mode: "mix",
@@ -128,6 +197,7 @@ describe("api client", () => {
     )
 
     expect(result.data.budget.used_input_tokens).toBe(640)
+    expect(result.data.candidates[0]?.spans[0]?.page_number).toBe(2)
     expect(fetch).toHaveBeenCalledWith(
       "/api/rag/retrieve",
       expect.objectContaining({

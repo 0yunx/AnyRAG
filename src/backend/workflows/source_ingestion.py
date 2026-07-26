@@ -100,6 +100,25 @@ class IngestionService:
     def chunker(self) -> ChunkerPort:
         return self._chunker
 
+    def validate_source(self, source: SourceFile) -> None:
+        """Resolve and parse an in-memory source before it is persisted."""
+        parser = self._registry.resolve(source)
+        parser.parse(source)
+
+    def policy_identity_for(self, parser_id: str) -> str:
+        """Return the chunk policy identity used for one resolved Parser."""
+        if not parser_id.strip():
+            raise ValueError("Parser ID must not be blank.")
+        policy_version_for = getattr(self._chunker, "policy_version_for", None)
+        identity = (
+            policy_version_for(parser_id)
+            if callable(policy_version_for)
+            else self._chunker.policy_version
+        )
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("Chunk policy identity must not be blank.")
+        return identity
+
     def prepare(self, source_locator: str) -> PreparedSourceSnapshot:
         source = self._loader.load(source_locator)
         parser = self._registry.resolve(source)
@@ -119,6 +138,11 @@ class IngestionService:
             source=source,
             parser_id=parser.parser_id,
             parser_version=parser.parser_version,
-            chunking_policy_identity=self._chunker.policy_version,
+            chunking_policy_identity=self.policy_identity_for(parser.parser_id),
             prepared_documents=prepared_documents,
+            diagnostics=tuple(
+                diagnostic
+                for prepared in prepared_documents
+                for diagnostic in prepared.document.diagnostics
+            ),
         )

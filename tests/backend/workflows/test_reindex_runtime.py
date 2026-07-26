@@ -407,6 +407,63 @@ def test_unified_reconciliation_queues_only_sources_missing_compatible_generatio
     asyncio.run(scenario())
 
 
+def test_unified_reconciliation_uses_parser_specific_policy_identity(
+    tmp_path: Path,
+) -> None:
+    database_url = f"sqlite:///{tmp_path / 'format-policy-runtime.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        repository = AsyncGraphRepository(database_url)
+        coordinator = ReindexCoordinator(repository=repository, documents=FakeDocuments())
+        now = datetime.now(timezone.utc)
+        expected_policies = {
+            "markdown": "markdown-policy",
+            "pymupdf": "pdf-policy",
+            "csv": "csv-policy",
+        }
+        try:
+            await repository.ensure_workspace()
+            async with repository._sessions.begin() as session:
+                for file_name, media_type, parser_id, policy in (
+                    ("report.pdf", "application/pdf", "pymupdf", "pdf-policy"),
+                    ("rows.csv", "text/csv", "csv", "csv-policy"),
+                ):
+                    session.add(
+                        SourceState(
+                            workspace_id=repository.workspace_id,
+                            source_id=derive_source_id(
+                                workspace_id=repository.workspace_id,
+                                relative_path=file_name,
+                            ),
+                            relative_path=file_name,
+                            file_name=file_name,
+                            media_type=media_type,
+                            active_source_generation_id=None,
+                            current_source_version="version",
+                            current_content_hash="hash",
+                            parser_id=parser_id,
+                            parser_version="v1",
+                            chunking_policy_identity=policy,
+                            collection_identity="chunk:source-vector-v1",
+                            status="indexed",
+                            last_error_code=None,
+                            updated_at=now,
+                        )
+                    )
+
+            job = await coordinator.reconcile_unified_sources(
+                "markdown-policy",
+                policy_identity_for=expected_policies.__getitem__,
+            )
+
+            assert job is None
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
 def test_startup_reconciliation_queues_only_indexed_policy_mismatches(tmp_path: Path) -> None:
     database_url = f"sqlite:///{tmp_path / 'policy-runtime.sqlite3'}"
     _upgrade(database_url)

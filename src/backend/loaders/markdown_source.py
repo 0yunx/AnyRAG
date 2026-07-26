@@ -4,32 +4,34 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from backend.loaders.document_source import (
+    MARKDOWN_POLICY,
+    DocumentEncodingError,
+    DocumentNameError,
+    DocumentNotFoundError,
+    DocumentReadError,
+    DocumentSizeError,
+    UnsupportedDocumentTypeError,
+    resolve_document_path,
+)
+
 MVP_DOCUMENT_DIRECTORY = Path("data/documents")
-MAX_MARKDOWN_BYTES = 2 * 1024 * 1024
+MAX_MARKDOWN_BYTES = MARKDOWN_POLICY.max_bytes
 
-
-class DocumentNameError(ValueError):
-    """Raised for an unsafe source filename."""
-
-
-class UnsupportedDocumentTypeError(DocumentNameError):
-    """Raised when the MVP receives a non-Markdown document."""
-
-
-class DocumentNotFoundError(FileNotFoundError):
-    """Raised for an absent fixed-root source file."""
-
-
-class DocumentEncodingError(UnicodeError):
-    """Raised when raw source text is not UTF-8."""
-
-
-class DocumentReadError(OSError):
-    """Raised for safe non-encoding file-read failures."""
-
-
-class DocumentSizeError(ValueError):
-    """Raised when one Markdown source exceeds the local size limit."""
+__all__ = [
+    "DocumentEncodingError",
+    "DocumentNameError",
+    "DocumentNotFoundError",
+    "DocumentReadError",
+    "DocumentSizeError",
+    "MAX_MARKDOWN_BYTES",
+    "MVP_DOCUMENT_DIRECTORY",
+    "MarkdownDocument",
+    "UnsupportedDocumentTypeError",
+    "read_markdown_document",
+    "resolve_markdown_path",
+    "validate_markdown_name",
+]
 
 
 @dataclass(frozen=True)
@@ -57,16 +59,8 @@ def validate_markdown_name(file_name: str) -> str:
 
 def resolve_markdown_path(*, file_name: str, root: Path | None = None) -> Path:
     """Resolve one existing regular Markdown file under data/documents only."""
-    # Reject separators before joining: this is a filename boundary, never a path API.
     validate_markdown_name(file_name)
-    root = (root or MVP_DOCUMENT_DIRECTORY).resolve()
-    try:
-        resolved = (root / file_name).resolve(strict=True)
-    except FileNotFoundError as error:
-        raise DocumentNotFoundError("The requested document does not exist.") from error
-    if not resolved.is_relative_to(root) or not resolved.is_file():
-        raise DocumentNameError("The requested document is not a safe source file.")
-    return resolved
+    return resolve_document_path(file_name=file_name, root=root or MVP_DOCUMENT_DIRECTORY)
 
 
 def read_markdown_document(

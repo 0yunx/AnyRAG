@@ -8,3 +8,5 @@
 {"case_id":"baseline-regression","no_result":false,"retrieved":[{"source_path":"operations-guide.md","start_offset":291,"end_offset":368}],"citations":[{"source_path":"operations-guide.md","start_offset":291,"end_offset":368}],"response":"The first baseline reports regressions without failing CI."}
 {"case_id":"unanswerable-qdrant","no_result":true,"retrieved":[],"citations":[],"response":""}
 {"case_id":"unanswerable-pdf","no_result":true,"retrieved":[],"citations":[],"response":""}
+{"case_id":"pdf-page-provenance","no_result":false,"retrieved":[{"source_path":"pdf-provenance.pdf","page_number":2}],"citations":[{"source_path":"pdf-provenance.pdf","page_number":2}],"response":"PDF chunks retain one-based page provenance for extracted text."}
+{"case_id":"csv-row-provenance","no_result":false,"retrieved":[{"source_path":"csv-provenance.csv","row_number":2}],"citations":[{"source_path":"csv-provenance.csv","row_number":2}],"response":"CSV rows preserve their physical one-based row number."}

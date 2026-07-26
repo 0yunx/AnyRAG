@@ -255,3 +255,80 @@ if len(raw_bytes) > MAX_MARKDOWN_BYTES:
 # Isolated source collections skip the guaranteed-empty legacy SQL branch.
 await search_active_vectors(store=source_store, pointer_domain="source", ...)
 ```
+
+## Scenario: Local PDF and CSV adapters with active diagnostics
+
+### 1. Scope / Trigger
+
+Use this contract when changing `.pdf` / `.csv` loading, parsing, generic Block
+chunking, page/row provenance, or parse-warning visibility. These formats reuse
+the same `IngestionService` and source Publisher as Markdown.
+
+### 2. Signatures
+
+```python
+DocumentLibrary.upload(*, file_name: str, content: bytes, media_type: str | None)
+PdfParser.parse(source: SourceFile) -> tuple[ParsedDocument, ...]
+CsvParser.parse(source: SourceFile) -> tuple[ParsedDocument, ...]
+AsyncGraphRepository.active_source_diagnostics(source_id) -> tuple[ParseDiagnostic, ...]
+```
+
+SQL stores diagnostics in `source_generation_diagnostics`, keyed by
+`(workspace_id, source_generation_id, diagnostic_index)`.
+
+### 3. Contracts
+
+- One policy table owns extension, canonical media type, byte limit and text
+  encoding: Markdown 2 MiB, PDF 50 MiB, CSV 20 MiB.
+- PDF is local PyMuPDF text extraction only: 500 pages and 20 MiB extracted
+  UTF-8 text. Pure raster input raises `OCR_REQUIRED`; mixed input records
+  `OCR_SKIPPED_PAGE`; blank input raises `EMPTY_DOCUMENT`.
+- CSV is UTF-8/BOM, one document, one table Block per data row, deterministic
+  delimiter selection from comma/semicolon/Tab/pipe, with one-based row spans.
+- Non-Markdown Blocks use `document-block-v1` greedy whole-Block packing;
+  only an oversized Block is token-windowed. Markdown retains its established
+  policy identity and golden projection.
+- Diagnostics are staged with source documents and become visible only through
+  `sources.active_source_generation_id`; no warning blob is copied to sources.
+- Active retrieval reads the persisted ordered Chunk spans and returns them on
+  each diagnostic candidate. Evaluation aggregates all page/row locators for
+  one candidate so multi-Block packing does not change rank semantics.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| extension/media mismatch or invalid PDF signature | 422 before storage |
+| invalid CSV encoding/dialect/header/row width | stable `CSV_*` code |
+| PDF password/damage/raster-only/blank | `PDF_PASSWORD_REQUIRED` / `INVALID_PDF` / `OCR_REQUIRED` / `EMPTY_DOCUMENT` |
+| any format resource limit | `SOURCE_LIMIT_EXCEEDED`; no active generation change |
+| failed or uncommitted diagnostic generation | prior active diagnostics remain visible |
+
+### 5. Good / Base / Bad Cases
+
+- Good: a mixed PDF commits text chunks and ordered skipped-page warnings in
+  the same source-generation visibility switch.
+- Base: a header-only CSV produces one valid zero-Block document.
+- Bad: infer a Parser from client media type alone, duplicate table prose, OCR
+  during default tests, or expose diagnostics from the latest uncommitted row.
+
+### 6. Tests Required
+
+- In-memory PDF fixtures cover page order, title, table de-duplication, images,
+  scan/blank/password/damage and every configured limit.
+- CSV tests cover BOM, all four delimiters, quoted newlines, physical row
+  numbers, headers, width, empty values/lines and row/column/cell limits.
+- Migration-backed tests assert diagnostic ordering, workspace isolation,
+  active-generation visibility, downgrade and re-upgrade.
+- Retrieval/evaluation tests assert PDF page and CSV row gold without exact
+  Chunk IDs; the offline perf result records separate PDF/CSV preparation P95.
+- Full Markdown golden parity, source publication crash matrix, API/Zod/UI and
+  offline full-suite checks remain mandatory.
+
+### 7. Wrong vs Correct
+
+Wrong: route `.pdf` to a PyMuPDF-specific Publisher or read warning state from
+the newest source generation regardless of commit state.
+
+Correct: select one Parser through the Registry, emit project-owned Blocks and
+diagnostics, then read diagnostics by the active source-generation pointer.

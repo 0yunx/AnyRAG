@@ -19,7 +19,7 @@ back to raw source offsets exactly like the legacy ``cleaned.source_span``.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, Sequence
@@ -34,6 +34,7 @@ from backend.preprocess.markdown_cleaner import (
 DEFAULT_MAX_CHUNK_TOKENS = 800
 DEFAULT_CHUNK_OVERLAP_TOKENS = 100
 MARKDOWN_RULE_VERSION = "markdown-structure-v5"
+GENERIC_BLOCK_RULE_VERSION = "ordered-block-v1"
 
 
 class ChunkingError(ValueError):
@@ -416,6 +417,12 @@ class DocumentChunker:
     def policy_version(self) -> str:
         return self.policy.identity(self.tokenizer)
 
+    def policy_version_for(self, parser_id: str) -> str:
+        if parser_id == "markdown":
+            return self.policy_version
+        payload = f"{self.policy_version}\0{GENERIC_BLOCK_RULE_VERSION}\0{parser_id}"
+        return f"document-block-v1:{sha256(payload.encode()).hexdigest()[:20]}"
+
     def chunk(
         self,
         parsed_document: ParsedDocument,
@@ -423,6 +430,12 @@ class DocumentChunker:
         source_path: str,
         source_version: str,
     ) -> tuple[Chunk, ...]:
+        if parsed_document.parser_id != "markdown":
+            return self._chunk_ordered_blocks(
+                parsed_document,
+                source_path=source_path,
+                source_version=source_version,
+            )
         cleaned = _reconstruct_cleaned(parsed_document)
         if not cleaned.text.strip():
             return ()
@@ -464,6 +477,108 @@ class DocumentChunker:
             )
         return tuple(chunks)
 
+    def _chunk_ordered_blocks(
+        self,
+        parsed_document: ParsedDocument,
+        *,
+        source_path: str,
+        source_version: str,
+    ) -> tuple[Chunk, ...]:
+        text = "".join(block.text for block in parsed_document.blocks)
+        if not text.strip():
+            return ()
+        cleaned = CleanedMarkdown(text=text, source_boundaries=parsed_document.source_boundaries)
+        cursors = _block_cursors(parsed_document)
+        spans: list[_ChunkSpan] = []
+        pending: _Section | None = None
+        for block, cursor in zip(parsed_document.blocks, cursors):
+            block_section = _Section(cursor.cleaned_start, cursor.cleaned_end, block.heading_path)
+            block_count = len(_encode(self.tokenizer, block.text).token_ids)
+            if block_count > self.policy.max_tokens:
+                if pending is not None:
+                    pending_text = text[pending.start : pending.end]
+                    spans.append(
+                        _ChunkSpan(
+                            pending.start,
+                            pending.end,
+                            pending.heading_path,
+                            len(_encode(self.tokenizer, pending_text).token_ids),
+                        )
+                    )
+                    pending = None
+                spans.extend(
+                    _window_section(
+                        cleaned=cleaned,
+                        section=block_section,
+                        tokenizer=self.tokenizer,
+                        policy=self.policy,
+                    )
+                )
+                continue
+            if pending is None:
+                pending = block_section
+                continue
+            candidate = text[pending.start : block_section.end]
+            if len(_encode(self.tokenizer, candidate).token_ids) <= self.policy.max_tokens:
+                pending = _Section(pending.start, block_section.end, pending.heading_path)
+            else:
+                pending_text = text[pending.start : pending.end]
+                spans.append(
+                    _ChunkSpan(
+                        pending.start,
+                        pending.end,
+                        pending.heading_path,
+                        len(_encode(self.tokenizer, pending_text).token_ids),
+                    )
+                )
+                pending = block_section
+        if pending is not None:
+            pending_text = text[pending.start : pending.end]
+            spans.append(
+                _ChunkSpan(
+                    pending.start,
+                    pending.end,
+                    pending.heading_path,
+                    len(_encode(self.tokenizer, pending_text).token_ids),
+                )
+            )
+
+        chunks: list[Chunk] = []
+        for index, span in enumerate(spans):
+            chunk_text = text[span.start : span.end]
+            contributing = _contributing_block_ids(cursors, span.start, span.end)
+            source_spans = _source_spans_for_range(
+                parsed_document,
+                cursors,
+                span.start,
+                span.end,
+            )
+            chunks.append(
+                Chunk(
+                    document_id=parsed_document.document_id,
+                    chunk_id=(
+                        f"{parsed_document.document_id}:"
+                        f"{parsed_document.content_hash[:12]}:{index}"
+                    ),
+                    chunk_index=index,
+                    text=chunk_text,
+                    source_path=source_path,
+                    content_hash=parsed_document.content_hash,
+                    chunking_policy_version=self.policy_version_for(
+                        parsed_document.parser_id
+                    ),
+                    token_count=span.token_count,
+                    heading_path=span.heading_path,
+                    start_offset=span.start,
+                    end_offset=span.end,
+                    source_id=parsed_document.source_id,
+                    source_version=source_version,
+                    contributing_block_ids=contributing,
+                    spans=source_spans,
+                )
+            )
+        return tuple(chunks)
+
 
 def _block_cursors(parsed_document: ParsedDocument) -> tuple[_BlockCursor, ...]:
     cursors: list[_BlockCursor] = []
@@ -483,3 +598,29 @@ def _contributing_block_ids(
     return tuple(
         cursor.block_id for cursor in cursors if cursor.cleaned_start < end and cursor.cleaned_end > start
     )
+
+
+def _source_spans_for_range(
+    parsed_document: ParsedDocument,
+    cursors: Sequence[_BlockCursor],
+    start: int,
+    end: int,
+) -> tuple[SourceSpan, ...]:
+    output: list[SourceSpan] = []
+    for block, cursor in zip(parsed_document.blocks, cursors):
+        overlap_start = max(start, cursor.cleaned_start)
+        overlap_end = min(end, cursor.cleaned_end)
+        if overlap_start >= overlap_end:
+            continue
+        for source_span in block.spans:
+            if source_span.offset_basis == "parsed_character":
+                output.append(
+                    replace(
+                        source_span,
+                        start_offset=overlap_start,
+                        end_offset=overlap_end,
+                    )
+                )
+            else:
+                output.append(source_span)
+    return tuple(output)

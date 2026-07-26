@@ -1,5 +1,6 @@
 """Offline-fixture and local-HTTP evaluation execution."""
 
+import csv
 import json
 from pathlib import Path
 from typing import Any
@@ -95,8 +96,57 @@ def load_fixture_observations(
 
 def _span_text(span: EvidenceSpan, corpus_root: Path) -> str:
     path = corpus_root / Path(span.source_path)
-    text = path.read_text(encoding="utf-8")
-    return text[span.start_offset : span.end_offset]
+    if span.start_offset is not None and span.end_offset is not None:
+        text = path.read_text(encoding="utf-8")
+        return text[span.start_offset : span.end_offset]
+    if span.page_numbers:
+        import pymupdf
+
+        with pymupdf.open(path) as document:
+            return "\n".join(
+                document.load_page(page_number - 1).get_text()
+                for page_number in span.page_numbers
+            ).strip()
+    rows: list[str] = []
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.reader(stream)
+        previous_line = 0
+        for row in reader:
+            row_number = previous_line + 1
+            previous_line = reader.line_num
+            if row_number in span.row_numbers:
+                rows.append(", ".join(row))
+    return "\n".join(rows)
+
+
+def _candidate_span(item: dict[str, Any]) -> EvidenceSpan:
+    try:
+        source_path = str(item["source_path"])
+        start_offset = int(item["start_offset"])
+        end_offset = int(item["end_offset"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise EvaluationRunError("Retrieval response has invalid candidates.") from error
+    raw_spans = item.get("spans", [])
+    if not isinstance(raw_spans, list):
+        raise EvaluationRunError("Retrieval response has invalid candidate spans.")
+    pages: list[int] = []
+    rows: list[int] = []
+    for raw_span in raw_spans:
+        if not isinstance(raw_span, dict):
+            raise EvaluationRunError("Retrieval response has invalid candidate spans.")
+        page_number = raw_span.get("page_number")
+        row_number = raw_span.get("row_number")
+        if isinstance(page_number, int) and not isinstance(page_number, bool):
+            pages.append(page_number)
+        if isinstance(row_number, int) and not isinstance(row_number, bool):
+            rows.append(row_number)
+    return EvidenceSpan(
+        source_path,
+        start_offset,
+        end_offset,
+        tuple(dict.fromkeys(pages)),
+        tuple(dict.fromkeys(rows)),
+    )
 
 
 class LocalApiEvaluationClient:
@@ -139,11 +189,7 @@ class LocalApiEvaluationClient:
         contexts: list[str] = []
         for item in candidates:
             try:
-                span = EvidenceSpan(
-                    str(item["source_path"]),
-                    int(item["start_offset"]),
-                    int(item["end_offset"]),
-                )
+                span = _candidate_span(item)
                 chunk_id = str(item["chunk_id"])
                 excerpt = str(item.get("excerpt", ""))
             except (KeyError, TypeError, ValueError) as error:

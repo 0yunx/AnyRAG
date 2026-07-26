@@ -28,6 +28,8 @@ const document = {
   updated_at: null,
   content_hash: "hash",
   error_code: null,
+  media_type: "text/markdown" as const,
+  has_warnings: false,
 }
 
 const nativeShowModal = HTMLDialogElement.prototype.showModal
@@ -104,9 +106,7 @@ describe("document workspace", () => {
     renderPage()
 
     const workspace = screen.getByRole("region", { name: "文档管理" })
-    expect(
-      await within(workspace).findByText("还没有 Markdown 文档"),
-    ).toBeVisible()
+    expect(await within(workspace).findByText("还没有文档")).toBeVisible()
     expect(
       within(workspace).getByRole("button", { name: "全部 0" }),
     ).toHaveAttribute("aria-pressed", "true")
@@ -182,8 +182,10 @@ describe("document workspace", () => {
             start_offset: 0,
             end_offset: 25,
             chunking_policy_version: "markdown-v2",
+            spans: [],
           },
         ],
+        diagnostics: [],
       },
       requestId: "request-2",
     })
@@ -271,7 +273,7 @@ describe("document workspace", () => {
       requestId: "request-1",
     })
     vi.spyOn(api, "document").mockResolvedValue({
-      data: { summary: document, chunks: [] },
+      data: { summary: document, chunks: [], diagnostics: [] },
       requestId: "request-2",
     })
     vi.spyOn(api, "delete")
@@ -299,5 +301,69 @@ describe("document workspace", () => {
       expect(queryClient.getQueryData(["document", "doc-1"])).toBeUndefined(),
     )
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+
+  it("shows file type and active parse warnings before chunks", async () => {
+    const pdfDocument = {
+      ...document,
+      file_name: "report.pdf",
+      media_type: "application/pdf" as const,
+      has_warnings: true,
+    }
+    vi.spyOn(api, "documents").mockResolvedValue({
+      data: [pdfDocument],
+      requestId: "request-1",
+    })
+    vi.spyOn(api, "document").mockResolvedValue({
+      data: {
+        summary: pdfDocument,
+        chunks: [
+          {
+            chunk_id: "pdf-chunk-1",
+            chunk_index: 0,
+            text: "Extracted PDF text.",
+            token_count: 4,
+            heading_path: [],
+            start_offset: 0,
+            end_offset: 19,
+            chunking_policy_version: "document-block-v1:test",
+            spans: [
+              {
+                relative_locator: "report.pdf",
+                page_number: 1,
+                row_number: null,
+                start_offset: 0,
+                end_offset: 19,
+                offset_basis: "parsed_character" as const,
+              },
+            ],
+          },
+        ],
+        diagnostics: [
+          {
+            code: "OCR_SKIPPED_PAGE",
+            severity: "warning" as const,
+            relative_locator: "report.pdf",
+            page_number: 2,
+            row_number: null,
+          },
+        ],
+      },
+      requestId: "request-2",
+    })
+    const user = userEvent.setup()
+    renderPage()
+
+    const detailButton = await screen.findByRole("button", {
+      name: "查看 report.pdf 详情，存在解析警告",
+    })
+    expect(within(detailButton).getByText("PDF")).toBeVisible()
+    expect(detailButton.querySelector(".document-warning")).toBeVisible()
+    await user.click(detailButton)
+
+    const warnings = await screen.findByRole("region", { name: "解析警告" })
+    expect(within(warnings).getByText("OCR_SKIPPED_PAGE")).toBeVisible()
+    expect(within(warnings).getByText("第 2 页")).toBeVisible()
+    expect(screen.getByText("页 1")).toBeVisible()
   })
 })

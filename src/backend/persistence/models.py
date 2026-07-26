@@ -301,6 +301,32 @@ class SourceGenerationVector(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class SourceGenerationDiagnostic(Base):
+    """One allowlisted diagnostic staged with a source generation."""
+
+    __tablename__ = "source_generation_diagnostics"
+    __table_args__ = (
+        Index(
+            "ix_source_diagnostics_active",
+            "workspace_id",
+            "source_generation_id",
+            "severity",
+        ),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    source_generation_id: Mapped[str] = mapped_column(
+        ForeignKey("source_generations.source_generation_id"), primary_key=True
+    )
+    diagnostic_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(128), nullable=False)
+    severity: Mapped[str] = mapped_column(String(32), nullable=False)
+    relative_locator: Mapped[str] = mapped_column(String(1024), nullable=False)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    row_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class ChunkRecord(Base):
     __tablename__ = "chunks"
     __table_args__ = (

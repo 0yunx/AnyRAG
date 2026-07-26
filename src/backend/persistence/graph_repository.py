@@ -22,6 +22,7 @@ from sqlalchemy.sql.selectable import Select
 from backend.core.documents import (
     Chunk,
     ChunkProjection,
+    ParseDiagnostic,
     PreparedDocument,
     SourceSpan,
 )
@@ -52,6 +53,7 @@ from backend.persistence.models import (
     SourceBlockRecord,
     SourceDocumentRecord,
     SourceGeneration,
+    SourceGenerationDiagnostic,
     SourceGenerationVector,
     SourceLease,
     SourceState,
@@ -162,6 +164,7 @@ class AuthoritativeChunk:
     heading_path: tuple[str, ...] = ()
     start_offset: int = 0
     end_offset: int = 0
+    spans: tuple[SourceSpan, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -249,6 +252,7 @@ class SourceSummary:
     source_id: str
     relative_path: str
     file_name: str
+    media_type: str
     content_hash: str | None
     source_version: str | None
     parser_id: str | None
@@ -259,6 +263,7 @@ class SourceSummary:
     status: str
     error_code: str | None
     updated_at: datetime
+    has_warnings: bool = False
 
 
 @dataclass(frozen=True)
@@ -440,8 +445,10 @@ def _serialize_source_spans(spans: Sequence[SourceSpan]) -> str:
                 "source_id": span.source_id,
                 "relative_locator": span.relative_locator,
                 "page_number": span.page_number,
+                "row_number": span.row_number,
                 "start_offset": span.start_offset,
                 "end_offset": span.end_offset,
+                "offset_basis": span.offset_basis,
             }
             for span in spans
         ],
@@ -457,8 +464,10 @@ def _deserialize_source_spans(payload: str) -> tuple[SourceSpan, ...]:
             source_id=str(value["source_id"]),
             relative_locator=str(value["relative_locator"]),
             page_number=cast(int | None, value.get("page_number")),
+            row_number=cast(int | None, value.get("row_number")),
             start_offset=cast(int | None, value.get("start_offset")),
             end_offset=cast(int | None, value.get("end_offset")),
+            offset_basis=cast(Any, value.get("offset_basis", "raw_character")),
         )
         for value in values
     )
@@ -613,8 +622,23 @@ class AsyncGraphRepository:
         """Return source-owned publication state for document-library projections."""
         try:
             async with self._sessions() as session:
+                warning_count = (
+                    select(func.count(SourceGenerationDiagnostic.diagnostic_index))
+                    .where(
+                        SourceGenerationDiagnostic.workspace_id == SourceState.workspace_id,
+                        SourceGenerationDiagnostic.source_generation_id
+                        == SourceState.active_source_generation_id,
+                        SourceGenerationDiagnostic.severity == "warning",
+                    )
+                    .correlate(SourceState)
+                    .scalar_subquery()
+                )
                 rows = await session.execute(
-                    select(SourceState, SourceGeneration.expected_chunk_count)
+                    select(
+                        SourceState,
+                        SourceGeneration.expected_chunk_count,
+                        warning_count,
+                    )
                     .outerjoin(
                         SourceGeneration,
                         (SourceGeneration.workspace_id == SourceState.workspace_id)
@@ -627,7 +651,8 @@ class AsyncGraphRepository:
                     .order_by(SourceState.updated_at.desc())
                 )
                 return tuple(
-                    self._source_summary(source, chunk_count) for source, chunk_count in rows
+                    self._source_summary(source, chunk_count, bool(warnings))
+                    for source, chunk_count, warnings in rows
                 )
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not list source state.") from error
@@ -635,9 +660,24 @@ class AsyncGraphRepository:
     async def get_source_summary(self, source_id: str) -> SourceSummary | None:
         try:
             async with self._sessions() as session:
+                warning_count = (
+                    select(func.count(SourceGenerationDiagnostic.diagnostic_index))
+                    .where(
+                        SourceGenerationDiagnostic.workspace_id == SourceState.workspace_id,
+                        SourceGenerationDiagnostic.source_generation_id
+                        == SourceState.active_source_generation_id,
+                        SourceGenerationDiagnostic.severity == "warning",
+                    )
+                    .correlate(SourceState)
+                    .scalar_subquery()
+                )
                 row = (
                     await session.execute(
-                        select(SourceState, SourceGeneration.expected_chunk_count)
+                        select(
+                            SourceState,
+                            SourceGeneration.expected_chunk_count,
+                            warning_count,
+                        )
                         .outerjoin(
                             SourceGeneration,
                             (SourceGeneration.workspace_id == SourceState.workspace_id)
@@ -655,6 +695,45 @@ class AsyncGraphRepository:
                 return self._source_summary(*row) if row is not None else None
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read source metadata.") from error
+
+    async def active_source_diagnostics(
+        self, source_id: str
+    ) -> tuple[ParseDiagnostic, ...]:
+        """Read ordered diagnostics belonging to the active source generation."""
+        try:
+            async with self._sessions() as session:
+                source = await session.scalar(
+                    select(SourceState).where(
+                        SourceState.workspace_id == self.workspace_id,
+                        SourceState.source_id == source_id,
+                    )
+                )
+                if source is None or source.active_source_generation_id is None:
+                    return ()
+                rows = tuple(
+                    await session.scalars(
+                        select(SourceGenerationDiagnostic)
+                        .where(
+                            SourceGenerationDiagnostic.workspace_id == self.workspace_id,
+                            SourceGenerationDiagnostic.source_generation_id
+                            == source.active_source_generation_id,
+                        )
+                        .order_by(SourceGenerationDiagnostic.diagnostic_index)
+                    )
+                )
+                return tuple(
+                    ParseDiagnostic(
+                        code=row.code,
+                        severity=cast(Any, row.severity),
+                        source_id=source_id,
+                        relative_locator=row.relative_locator,
+                        page_number=row.page_number,
+                        row_number=row.row_number,
+                    )
+                    for row in rows
+                )
+        except (SQLAlchemyError, TypeError, ValueError) as error:
+            raise GraphMetadataStoreError("SQL could not read source diagnostics.") from error
 
     async def active_source_documents(self, source_id: str) -> tuple[StoredSourceDocument, ...]:
         """Read logical documents and typed block provenance from the active source."""
@@ -742,21 +821,27 @@ class AsyncGraphRepository:
             raise GraphMetadataStoreError("SQL could not read active source documents.") from error
 
     @staticmethod
-    def _source_summary(source: SourceState, chunk_count: int | None) -> SourceSummary:
+    def _source_summary(
+        source: SourceState,
+        chunk_count: int | None,
+        has_warnings: bool = False,
+    ) -> SourceSummary:
         return SourceSummary(
-            source.source_id,
-            source.relative_path,
-            source.file_name,
-            source.current_content_hash,
-            source.current_source_version,
-            source.parser_id,
-            source.parser_version,
-            source.chunking_policy_identity,
-            source.collection_identity,
-            chunk_count or 0,
-            source.status,
-            source.last_error_code,
-            source.updated_at,
+            source_id=source.source_id,
+            relative_path=source.relative_path,
+            file_name=source.file_name,
+            media_type=source.media_type,
+            content_hash=source.current_content_hash,
+            source_version=source.current_source_version,
+            parser_id=source.parser_id,
+            parser_version=source.parser_version,
+            chunking_policy_identity=source.chunking_policy_identity,
+            collection_identity=source.collection_identity,
+            chunk_count=chunk_count or 0,
+            status=source.status,
+            error_code=source.last_error_code,
+            updated_at=source.updated_at,
+            has_warnings=has_warnings,
         )
 
     @staticmethod
@@ -1835,6 +1920,13 @@ class AsyncGraphRepository:
                         "Source document staging requires a PREPARING source generation."
                     )
                 await session.execute(
+                    delete(SourceGenerationDiagnostic).where(
+                        SourceGenerationDiagnostic.workspace_id == self.workspace_id,
+                        SourceGenerationDiagnostic.source_generation_id
+                        == generation.source_generation_id,
+                    )
+                )
+                await session.execute(
                     delete(SourceBlockRecord).where(
                         SourceBlockRecord.workspace_id == self.workspace_id,
                         SourceBlockRecord.source_generation_id == generation.source_generation_id,
@@ -1847,6 +1939,7 @@ class AsyncGraphRepository:
                         == generation.source_generation_id,
                     )
                 )
+                diagnostic_index = 0
                 for document_index, prepared in enumerate(documents):
                     document = prepared.document
                     if document.source_id != generation.source_id:
@@ -1924,6 +2017,25 @@ class AsyncGraphRepository:
                                 created_at=now,
                             )
                         )
+                    for diagnostic in document.diagnostics:
+                        if diagnostic.source_id != generation.source_id:
+                            raise GraphMetadataStoreError(
+                                "A staged diagnostic belongs to another source."
+                            )
+                        session.add(
+                            SourceGenerationDiagnostic(
+                                workspace_id=self.workspace_id,
+                                source_generation_id=generation.source_generation_id,
+                                diagnostic_index=diagnostic_index,
+                                code=diagnostic.code,
+                                severity=diagnostic.severity,
+                                relative_locator=diagnostic.relative_locator,
+                                page_number=diagnostic.page_number,
+                                row_number=diagnostic.row_number,
+                                created_at=now,
+                            )
+                        )
+                        diagnostic_index += 1
                 generation_row.expected_document_count = len(documents)
                 generation_row.updated_at = now
         except (
@@ -3535,6 +3647,11 @@ class AsyncGraphRepository:
                         tuple(cast(list[str], json.loads(row.heading_path))),
                         row.start_offset,
                         row.end_offset,
+                        (
+                            _deserialize_source_spans(row.source_spans)
+                            if row.source_spans is not None
+                            else ()
+                        ),
                     )
                     for row in rows
                 )

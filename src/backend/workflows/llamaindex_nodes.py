@@ -64,8 +64,10 @@ def _serialize_spans(spans: tuple[SourceSpan, ...]) -> str:
             "source_id": span.source_id,
             "relative_locator": span.relative_locator,
             "page_number": span.page_number,
+            "row_number": span.row_number,
             "start_offset": span.start_offset,
             "end_offset": span.end_offset,
+            "offset_basis": span.offset_basis,
         }
         for span in spans
     ]

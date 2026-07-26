@@ -1,11 +1,9 @@
 """Safe source-file loading producing immutable ``SourceFile`` snapshots.
 
 This module splits safe path resolution and bounded byte reading away from
-Markdown decoding. It reuses the existing path-safety machinery from
-``markdown_source`` so unsafe-name, missing-file, invalid-UTF-8 and read
-error mappings stay byte-for-byte identical to the MVP loader. The loader
-does not decode Markdown into text and does not assign a logical document
-identity; those are the Parser's responsibilities.
+format parsing. It uses one explicit policy table for Markdown, PDF, and CSV.
+The loader does not assign a logical document identity; that is the Parser's
+responsibility.
 
 The 2 MiB cap is enforced both at upload and here because maintenance reindex
 may encounter files placed in the document root outside the upload API.
@@ -20,16 +18,16 @@ from pathlib import Path, PurePosixPath
 
 from backend.core.documents import SourceFile
 from backend.core.graph import DEFAULT_WORKSPACE_ID
-from backend.loaders.markdown_source import (
-    DocumentEncodingError,
+from backend.loaders import markdown_source
+from backend.loaders.document_source import (
+    MARKDOWN_POLICY,
     DocumentReadError,
-    DocumentSizeError,
-    MAX_MARKDOWN_BYTES,
-    resolve_markdown_path,
-    validate_markdown_name,
+    policy_for_file_name,
+    resolve_document_path,
+    validate_source_content,
 )
 
-MARKDOWN_MEDIA_TYPE = "text/markdown"
+MARKDOWN_MEDIA_TYPE = MARKDOWN_POLICY.media_type
 
 
 def _normalize_relative_path(file_name: str) -> str:
@@ -54,6 +52,37 @@ def derive_document_id(*, workspace_id: str, file_name: str) -> str:
     return sha256(seed.encode("utf-8")).hexdigest()
 
 
+def source_file_from_content(
+    *,
+    file_name: str,
+    content: bytes,
+    workspace_id: str = DEFAULT_WORKSPACE_ID,
+) -> SourceFile:
+    """Validate source bytes and build the canonical immutable snapshot."""
+    policy = policy_for_file_name(file_name)
+    validate_source_content(policy=policy, content=content)
+
+    normalized_content = content
+    if policy is MARKDOWN_POLICY:
+        text = content.decode("utf-8")
+        normalized_content = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+
+    relative_path = _normalize_relative_path(file_name)
+    content_hash = sha256(normalized_content).hexdigest()
+    return SourceFile(
+        workspace_id=workspace_id,
+        source_id=derive_source_id(
+            workspace_id=workspace_id, relative_path=relative_path
+        ),
+        file_name=file_name,
+        relative_path=relative_path,
+        media_type=policy.media_type,
+        content=normalized_content,
+        content_hash=content_hash,
+        source_version=content_hash,
+    )
+
+
 def load_source_file(
     *,
     file_name: str,
@@ -61,15 +90,16 @@ def load_source_file(
     root: Path | None = None,
 ) -> SourceFile:
     """Read bounded source bytes once and return an immutable ``SourceFile``."""
-    validate_markdown_name(file_name)
-    path = resolve_markdown_path(file_name=file_name, root=root)
+    policy = policy_for_file_name(file_name)
+    path = resolve_document_path(
+        file_name=file_name,
+        root=root or markdown_source.MVP_DOCUMENT_DIRECTORY,
+    )
     try:
         with path.open("rb") as source:
-            raw_bytes = source.read(MAX_MARKDOWN_BYTES + 1)
+            raw_bytes = source.read(policy.max_bytes + 1)
     except OSError as error:
         raise DocumentReadError("The document could not be read.") from error
-    if len(raw_bytes) > MAX_MARKDOWN_BYTES:
-        raise DocumentSizeError("The Markdown document exceeds the 2 MiB limit.")
 
     # The loader does not parse Markdown, but it must (1) preserve the existing
     # invalid-UTF-8 error mapping at load time and (2) keep content_hash and
@@ -79,31 +109,15 @@ def load_source_file(
     # hash differently from the stored legacy content_hash and break the
     # "same raw hash -> unchanged" identity check, and offsets would drift from
     # the golden baseline. Future binary formats opt out via media-type policy.
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise DocumentEncodingError("The document must be valid UTF-8.") from error
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    content = normalized.encode("utf-8")
-
-    relative_path = _normalize_relative_path(file_name)
-    content_hash = sha256(content).hexdigest()
-    return SourceFile(
-        workspace_id=workspace_id,
-        source_id=derive_source_id(
-            workspace_id=workspace_id, relative_path=relative_path
-        ),
+    return source_file_from_content(
         file_name=file_name,
-        relative_path=relative_path,
-        media_type=MARKDOWN_MEDIA_TYPE,
-        content=content,
-        content_hash=content_hash,
-        source_version=content_hash,
+        content=raw_bytes,
+        workspace_id=workspace_id,
     )
 
 
 class SourceFileLoader:
-    """Read one Markdown source file as an immutable ``SourceFile``.
+    """Read one supported source file as an immutable ``SourceFile``.
 
     Production composition injects this loader into ``IngestionService`` so
     the service can resolve a source by name without coupling to the filesystem

@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, Mapping, Sequence
 
+from backend.core.documents import SourceSpan
+
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_DIMENSION = 1024
 CHUNKING_POLICY_VERSION = "markdown-clean-bge-v2"
@@ -104,6 +106,7 @@ class RetrievalCandidateReport:
     route_scores: Mapping[str, float]
     included_in_context: bool
     exclusion_reason: Literal["rerank_not_selected", "context_budget"] | None = None
+    spans: tuple[SourceSpan, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -189,8 +189,9 @@ uv run --extra evaluation python -m backend.evaluation run --base-url http://127
 
 ### 3. Contracts
 
-- Gold labels use repository-relative source spans, not exact chunk IDs; a hit
-  uses half-open interval overlap.
+- Gold labels use repository-relative source spans, not exact chunk IDs.
+  Markdown uses half-open interval overlap; PDF and CSV use one-based page or
+  physical-row intersection. A multi-span retrieval candidate stays one rank.
 - Deterministic output always includes Recall@1/3/5, MRR, no-result rate and
   accuracy, citation correctness, numerator/denominator, dataset hash, and
   metric schema version.
@@ -199,6 +200,9 @@ uv run --extra evaluation python -m backend.evaluation run --base-url http://127
   let it replace deterministic metrics.
 - Baseline comparison reports improved/regressed/unchanged (no-result rate is
   labeled increased/decreased) and does not fail version-one CI.
+- The historical Markdown `ingest_p95_ms` remains the comparison metric.
+  Representative PDF/CSV parse plus shared-Chunker P95 values are recorded
+  separately under `format_ingest_p95_ms`.
 
 ### 4. Validation & Error Matrix
 
@@ -219,8 +223,9 @@ uv run --extra evaluation python -m backend.evaluation run --base-url http://127
 
 ### 6. Tests Required
 
-- Validate fixed JSONL ordering, source offsets, interval overlap, metric formulas,
-  empty denominators, baseline comparison, and Ragas import compatibility.
+- Validate fixed JSONL ordering, source offsets, page/row provenance overlap,
+  metric formulas, empty denominators, baseline comparison, PDF/CSV format P95,
+  and Ragas import compatibility.
 - Run full `ruff`, mypy, offline pytest, and fixture evaluation before commit.
 
 ### 7. Wrong vs Correct

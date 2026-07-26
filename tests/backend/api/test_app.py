@@ -4,6 +4,8 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
+from typing import cast
 
 from fastapi.testclient import TestClient
 import pytest
@@ -27,7 +29,13 @@ from backend.core.contracts import (
     RerankerServiceError,
     VectorRecallItem,
 )
+from backend.core.documents import SourceSpan
 from backend.logging import InvocationContext
+from backend.loaders import markdown_source
+from backend.parsers.csv_parser import CsvParser
+from backend.parsers.markdown_parser import MarkdownParser
+from backend.parsers.pdf_parser import PdfParser
+from backend.parsers.registry import ParserRegistry
 from backend.health import DependencyProbe, HealthProbeError, HealthService
 from backend.persistence.graph_repository import (
     ReindexJobItemSnapshot,
@@ -38,6 +46,7 @@ from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.workflows.gc_runtime import GcRunResult
 from backend.workflows.retrieve_rag import RagRetrievalResult
+from backend.workflows.source_ingestion import ChunkerPort, IngestionService, SourceLoader
 from backend.rerankers.local_installer import (
     ALLOWED_MODEL_REPOSITORY,
     PINNED_MODEL_REVISION,
@@ -103,6 +112,15 @@ class FakeDocumentLibrary(DocumentLibrary):
 
     def index_document(self, document_id: str) -> None:
         raise GraphIndexingError(f"private indexing failure for {document_id}")
+
+
+def _validating_document_library() -> DocumentLibrary:
+    ingestion = IngestionService(
+        loader=cast(SourceLoader, object()),
+        registry=ParserRegistry((MarkdownParser(), PdfParser(), CsvParser())),
+        chunker=cast(ChunkerPort, object()),
+    )
+    return DocumentLibrary(ingestion_service=ingestion)
 
 
 class FakeLocalReranker:
@@ -174,6 +192,21 @@ def _answer() -> RagAnswer:
     )
 
 
+def test_document_openapi_declares_raw_uploads_and_typed_spans() -> None:
+    schema = create_app().openapi()
+
+    upload_content = schema["paths"]["/api/documents"]["post"]["requestBody"]["content"]
+    assert set(upload_content) == {
+        "text/markdown",
+        "application/pdf",
+        "text/csv",
+    }
+    span_items = schema["components"]["schemas"]["DocumentChunkResponse"][
+        "properties"
+    ]["spans"]["items"]
+    assert span_items == {"$ref": "#/components/schemas/SourceSpanResponse"}
+
+
 def _retrieval() -> RagRetrievalResult:
     return RagRetrievalResult(
         status="matched",
@@ -182,7 +215,7 @@ def _retrieval() -> RagRetrievalResult:
             RetrievalCandidateReport(
                 document_id="doc",
                 chunk_id="chunk",
-                source_path="guide.md",
+                source_path="guide.pdf",
                 start_offset=10,
                 end_offset=20,
                 excerpt="x" * 500,
@@ -193,6 +226,16 @@ def _retrieval() -> RagRetrievalResult:
                 retrieval_paths=("direct", "entity"),
                 route_scores={"direct": 0.8, "entity": 0.9},
                 included_in_context=True,
+                spans=(
+                    SourceSpan(
+                        source_id="source",
+                        relative_locator="guide.pdf",
+                        page_number=2,
+                        start_offset=10,
+                        end_offset=20,
+                        offset_basis="parsed_character",
+                    ),
+                ),
             ),
         ),
         prompt="private prompt",
@@ -360,6 +403,7 @@ def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> N
         assert payload["vector_recall"][0]["score"] == 0.8
         assert payload["candidates"][0]["rank_change"] == 1
         assert payload["candidates"][0]["duplicate_occurrences"] == 2
+        assert payload["candidates"][0]["spans"][0]["page_number"] == 2
         assert len(payload["candidates"][0]["excerpt"]) == 500
         assert payload["budget"]["requested_max_input_tokens"] == 5_000
         assert payload["configuration"] == {
@@ -518,11 +562,96 @@ def test_backend_does_not_serve_frontend_routes_or_assets() -> None:
         assert response.json() == {"detail": "Not Found"}
 
 
+def test_api_module_does_not_import_format_parser_implementations() -> None:
+    source = Path("src/backend/api/app.py").read_text(encoding="utf-8")
+
+    assert "backend.parsers" not in source
+    assert "pymupdf" not in source
+
+
 def test_document_collection_api_remains_available() -> None:
     response = _client(_answer(), documents=FakeDocumentLibrary()).get("/api/documents")
 
     assert response.status_code == 200
     assert response.json()[0]["file_name"] == "guide.md"
+    assert response.json()[0]["media_type"] == "text/markdown"
+    assert response.json()[0]["has_warnings"] is False
+
+
+def test_document_upload_accepts_csv_and_rejects_media_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    documents = _validating_document_library()
+    client = _client(_answer(), documents=documents)
+
+    accepted = client.post(
+        "/api/documents",
+        content=b"name,value\nalpha,one\n",
+        headers={"X-File-Name": "rows.csv", "Content-Type": "text/csv"},
+    )
+    mismatch = client.post(
+        "/api/documents",
+        content=b"name,value\nalpha,one\n",
+        headers={"X-File-Name": "wrong.csv", "Content-Type": "application/pdf"},
+    )
+
+    assert accepted.status_code == 201
+    assert accepted.json()["media_type"] == "text/csv"
+    assert (tmp_path / "rows.csv").read_bytes() == b"name,value\nalpha,one\n"
+    assert mismatch.status_code == 422
+    assert mismatch.json()["error"]["code"] == "DOCUMENT_MEDIA_MISMATCH"
+    assert not (tmp_path / "wrong.csv").exists()
+
+
+def test_document_upload_rejects_parser_failures_before_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    client = _client(_answer(), documents=_validating_document_library())
+
+    invalid_pdf = client.post(
+        "/api/documents",
+        content=b"%PDF-not-valid",
+        headers={"X-File-Name": "broken.pdf", "Content-Type": "application/pdf"},
+    )
+    invalid_csv = client.post(
+        "/api/documents",
+        content=b"name,value\nmissing\n",
+        headers={"X-File-Name": "broken.csv", "Content-Type": "text/csv"},
+    )
+
+    assert invalid_pdf.status_code == 422
+    assert invalid_pdf.json()["error"]["code"] == "INVALID_PDF"
+    assert invalid_csv.status_code == 422
+    assert invalid_csv.json()["error"]["code"] == "CSV_ROW_WIDTH_INVALID"
+    assert not (tmp_path / "broken.pdf").exists()
+    assert not (tmp_path / "broken.csv").exists()
+
+
+def test_document_upload_exposes_stable_type_and_limit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    client = _client(_answer(), documents=DocumentLibrary())
+
+    unsupported = client.post(
+        "/api/documents",
+        content=b"plain text",
+        headers={"X-File-Name": "notes.txt", "Content-Type": "text/plain"},
+    )
+    oversized = client.post(
+        "/api/documents",
+        content=b"x" * (2 * 1024 * 1024 + 1),
+        headers={"X-File-Name": "large.md", "Content-Type": "text/markdown"},
+    )
+
+    assert unsupported.status_code == 422
+    assert unsupported.json()["error"]["code"] == "UNSUPPORTED_DOCUMENT_TYPE"
+    assert oversized.status_code == 422
+    assert oversized.json()["error"]["code"] == "SOURCE_LIMIT_EXCEEDED"
+    assert not (tmp_path / "notes.txt").exists()
+    assert not (tmp_path / "large.md").exists()
 
 
 def test_document_delete_returns_no_content_and_delegates_once() -> None:

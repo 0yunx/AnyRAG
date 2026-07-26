@@ -193,7 +193,7 @@ raise RerankerServiceError() from error
 
 ### 1. Scope / Trigger
 
-Use for the single-user local React console that manages Markdown sources and reads invocation traces.
+Use for the single-user local React console that manages Markdown, local text PDF, and UTF-8 CSV sources and reads invocation traces.
 
 ### 2. Signatures
 
@@ -201,13 +201,17 @@ Use for the single-user local React console that manages Markdown sources and re
 
 ### 3. Contracts
 
-Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at most 2 MiB. Document DTOs expose relative names, safe state, counts, hashes, timestamps, and chunks. Trace DTOs expose question, answer, source excerpts, model, safe error category, and measured stage durations. The console is local-only. FastAPI is API-only: it never mounts `src/frontend/dist`, serves browser assets, or returns the SPA for an unmatched path. Vite serves the development frontend on port 5173 and proxies `/api` to FastAPI on port 8000.
+Upload uses `X-File-Name`, a raw body, and the extension's canonical `Content-Type`: `.md` -> `text/markdown`, `.pdf` -> `application/pdf`, `.csv` -> `text/csv`. Limits are 2 MiB Markdown; 50 MiB / 500 pages / 20 MiB extracted PDF text; and 20 MiB / 100,000 rows / 256 columns / 64 KiB cells for CSV. Summary DTOs expose `media_type` and `has_warnings`; details expose ordered active-generation diagnostics plus page/row provenance. Retrieval candidates expose the persisted ordered `spans` so evaluation can compare page/row provenance without chunk IDs. Trace DTOs expose question, answer, source excerpts, model, safe error category, and measured stage durations. The console is local-only. FastAPI is API-only: it never mounts `src/frontend/dist`, serves browser assets, or returns the SPA for an unmatched path. Vite serves the development frontend on port 5173 and proxies `/api` to FastAPI on port 8000.
 
 ### 4. Validation & Error Matrix
 
 | Condition | HTTP / code |
 | --- | --- |
-| unsafe/non-Markdown/invalid UTF-8/oversized upload | 422 / `invalid_document` |
+| unsafe filename, invalid UTF-8, or invalid content | 422 / `invalid_document` |
+| unsupported extension | 422 / `UNSUPPORTED_DOCUMENT_TYPE` |
+| extension/media mismatch | 422 / `DOCUMENT_MEDIA_MISMATCH` |
+| upload or Parser resource limit | 422 / `SOURCE_LIMIT_EXCEEDED` |
+| known PDF/CSV parse failure | 422 / stable Parser code |
 | missing document or trace | 404 / stable not-found code |
 | unmatched backend path, including frontend routes/assets | 404 / FastAPI JSON `Not Found` |
 | duplicate file or busy document | 409 / `document_conflict` |
@@ -215,18 +219,19 @@ Upload uses `Content-Type: text/markdown`, `X-File-Name`, and a raw body of at m
 
 ### 5. Good / Base / Bad Cases
 
-- Good: route validates HTTP values and invokes an injected document/trace service.
+- Good: route validates extension plus canonical media type and invokes an injected document/trace service.
 - Base: empty document/trace lists return `[]`; `/`, `/documents`, and `/assets/*` return JSON 404 responses.
-- Bad: route opens paths, parses raw log files, calls Chroma, accepts a directory/list delete, or adds a catch-all route that returns frontend HTML.
+- Bad: route opens paths, imports PyMuPDF/CSV parsing, calls Chroma, accepts a directory/list delete, or adds a catch-all route that returns frontend HTML.
 
 ### 6. Tests Required
 
-Test legacy query compatibility, `/api` aliases, upload validation, single-document delete, corrupt trace isolation, safe trace projection, standard error envelopes, and the API-only boundary. A successful delete test must assert HTTP 204 with an empty body and exactly one workflow delegation for the requested document ID; workflow coverage must prove one explicit Markdown file plus its vector and SQLite records are removed. The boundary test must assert that `/`, a frontend route, and an asset path return 404 JSON while `GET /api/documents` still reaches its handler.
+Test legacy query compatibility, `/api` aliases, three canonical upload types, unsupported/media-mismatched/oversized errors, Parser error mapping, diagnostics/provenance DTOs, retrieval candidate spans, single-document delete, corrupt trace isolation, safe trace projection, standard error envelopes, and the API-only boundary. A successful delete test must assert HTTP 204 with an empty body and exactly one workflow delegation for the requested document ID; workflow coverage must prove one explicit supported source plus its vector and SQLite records are removed. The boundary test must assert that `/`, a frontend route, and an asset path return 404 JSON while `GET /api/documents` still reaches its handler.
 
 ### 7. Wrong vs Correct
 
 ```python
-# Wrong: backend catch-all turns misspelled API URLs into successful HTML responses.
+# Wrong: backend catch-all turns misspelled API URLs into successful HTML responses,
+# or the router calls pymupdf.open(request.body()).
 @app.get("/{full_path:path}")
 async def frontend_fallback(full_path: str) -> Response:
     return FileResponse(frontend_dist / "index.html")

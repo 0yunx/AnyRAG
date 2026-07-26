@@ -16,12 +16,23 @@ class EvaluationDataError(ValueError):
 @dataclass(frozen=True)
 class EvidenceSpan:
     source_path: str
-    start_offset: int
-    end_offset: int
+    start_offset: int | None = None
+    end_offset: int | None = None
+    page_numbers: tuple[int, ...] = ()
+    row_numbers: tuple[int, ...] = ()
 
     def overlaps(self, other: "EvidenceSpan") -> bool:
+        if self.source_path != other.source_path:
+            return False
+        if self.page_numbers and other.page_numbers:
+            return bool(set(self.page_numbers) & set(other.page_numbers))
+        if self.row_numbers and other.row_numbers:
+            return bool(set(self.row_numbers) & set(other.row_numbers))
         return (
-            self.source_path == other.source_path
+            self.start_offset is not None
+            and self.end_offset is not None
+            and other.start_offset is not None
+            and other.end_offset is not None
             and self.start_offset < other.end_offset
             and other.start_offset < self.end_offset
         )
@@ -64,18 +75,51 @@ def parse_span(
     source_path = _safe_source_path(value.get("source_path"))
     start = value.get("start_offset")
     end = value.get("end_offset")
-    if not isinstance(start, int) or isinstance(start, bool):
-        raise EvaluationDataError("Evidence start_offset must be an integer.")
-    if not isinstance(end, int) or isinstance(end, bool) or not 0 <= start < end:
+    page_number = value.get("page_number")
+    row_number = value.get("row_number")
+    has_offsets = start is not None or end is not None
+    if has_offsets and (
+        not isinstance(start, int)
+        or isinstance(start, bool)
+        or not isinstance(end, int)
+        or isinstance(end, bool)
+        or not 0 <= start < end
+    ):
         raise EvaluationDataError("Evidence offsets must form a non-empty interval.")
+    if page_number is not None and (
+        not isinstance(page_number, int) or isinstance(page_number, bool) or page_number < 1
+    ):
+        raise EvaluationDataError("Evidence page_number must be a positive integer.")
+    if row_number is not None and (
+        not isinstance(row_number, int) or isinstance(row_number, bool) or row_number < 1
+    ):
+        raise EvaluationDataError("Evidence row_number must be a positive integer.")
+    if not has_offsets and page_number is None and row_number is None:
+        raise EvaluationDataError("Evidence requires offsets, page_number, or row_number.")
+    if page_number is not None and row_number is not None:
+        raise EvaluationDataError("Evidence cannot select both a page and a row.")
     source_file = (corpus_root or workspace_root) / Path(*PurePosixPath(source_path).parts)
-    try:
-        text = source_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise EvaluationDataError(f"Evidence source is unavailable: {source_path}") from error
-    if end > len(text):
-        raise EvaluationDataError(f"Evidence interval exceeds source: {source_path}")
-    return EvidenceSpan(source_path, start, end)
+    if has_offsets:
+        assert isinstance(start, int) and isinstance(end, int)
+        try:
+            text = source_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise EvaluationDataError(f"Evidence source is unavailable: {source_path}") from error
+        if end > len(text):
+            raise EvaluationDataError(f"Evidence interval exceeds source: {source_path}")
+    elif not source_file.is_file():
+        raise EvaluationDataError(f"Evidence source is unavailable: {source_path}")
+    if page_number is not None and source_file.suffix.casefold() != ".pdf":
+        raise EvaluationDataError("Page evidence requires a PDF source.")
+    if row_number is not None and source_file.suffix.casefold() != ".csv":
+        raise EvaluationDataError("Row evidence requires a CSV source.")
+    return EvidenceSpan(
+        source_path,
+        start if has_offsets else None,
+        end if has_offsets else None,
+        (page_number,) if page_number is not None else (),
+        (row_number,) if row_number is not None else (),
+    )
 
 
 def load_dataset(path: Path, *, workspace_root: Path) -> EvaluationDataset:

@@ -13,6 +13,7 @@ provenance (``source_id``, ``source_version``, ``contributing_block_ids``,
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from backend.chunkers.document_chunker import (
 )
 from backend.core.documents import Chunk, PreparedSnapshotError, SourceFile
 from backend.core.graph import DEFAULT_WORKSPACE_ID
+from backend.parsers.csv_parser import CsvParser
 from backend.parsers.markdown_parser import MarkdownParser
 from backend.workflows.llamaindex_nodes import NodePublicationContext, chunk_to_text_node
 
@@ -177,3 +179,55 @@ def test_document_chunker_rejects_unsafe_source_path() -> None:
             source_path="/etc/passwd",
             source_version=source.content_hash,
         )
+
+
+def test_ordered_block_chunking_packs_csv_rows_and_preserves_row_spans() -> None:
+    source = _source("rows.csv", content=b"name,value\nalpha,one\nbeta,two\n")
+    source = replace(source, media_type="text/csv")
+    parsed = CsvParser().parse(source)[0]
+    chunker = DocumentChunker(OffsetTokenizer(), ChunkPolicy(100, 5))
+
+    chunks = chunker.chunk(
+        parsed,
+        source_path=source.relative_path,
+        source_version=source.source_version,
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].contributing_block_ids == tuple(block.block_id for block in parsed.blocks)
+    assert [span.row_number for span in chunks[0].spans] == [2, 3]
+    assert all(span.offset_basis == "parsed_character" for span in chunks[0].spans)
+    assert chunks[0].chunking_policy_version.startswith("document-block-v1:")
+
+
+def test_ordered_block_chunking_windows_only_an_oversized_csv_row() -> None:
+    source = _source("rows.csv", content=b"name,value\nalpha,12345678901234567890\n")
+    source = replace(source, media_type="text/csv")
+    parsed = CsvParser().parse(source)[0]
+    chunker = DocumentChunker(OffsetTokenizer(), ChunkPolicy(10, 2))
+
+    chunks = chunker.chunk(
+        parsed,
+        source_path=source.relative_path,
+        source_version=source.source_version,
+    )
+
+    assert len(chunks) > 1
+    assert all(chunk.token_count <= 10 for chunk in chunks)
+    assert all(chunk.spans[0].row_number == 2 for chunk in chunks)
+
+
+def test_text_node_serializes_row_and_offset_basis() -> None:
+    source = _source("rows.csv", content=b"name,value\nalpha,one\n")
+    source = replace(source, media_type="text/csv")
+    parsed = CsvParser().parse(source)[0]
+    chunk = DocumentChunker(OffsetTokenizer(), ChunkPolicy(100, 5)).chunk(
+        parsed,
+        source_path=source.relative_path,
+        source_version=source.source_version,
+    )[0]
+
+    payload = json.loads(chunk_to_text_node(chunk).metadata["spans"])
+
+    assert payload[0]["row_number"] == 2
+    assert payload[0]["offset_basis"] == "parsed_character"

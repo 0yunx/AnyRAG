@@ -5,7 +5,7 @@ from typing import Any, Sequence
 
 from backend.evaluation.dataset import EvaluationDataset, EvidenceSpan
 
-METRIC_SCHEMA_VERSION = "rag-retrieval-v1"
+METRIC_SCHEMA_VERSION = "rag-retrieval-v2"
 
 
 @dataclass(frozen=True)

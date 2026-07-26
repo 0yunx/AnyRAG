@@ -9,7 +9,11 @@ This directory contains the fixed `rag-v1` evaluation corpus, gold source spans,
 - `no_result_rate`: fraction of all cases with no budgeted context. This is descriptive; use `no_result_accuracy` to judge expected answerable/unanswerable behavior.
 - `citation_correctness`: macro average fraction of returned citations overlapping gold spans. An answerable case with no citation scores zero.
 
-Intervals are half-open: a candidate hits gold when paths match and `candidate.start < gold.end` and `gold.start < candidate.end`. Exact chunk IDs are diagnostics, not gold labels, so a chunking-policy change does not invalidate the dataset.
+Markdown intervals are half-open: a candidate hits gold when paths match and `candidate.start < gold.end` and `gold.start < candidate.end`. PDF and CSV evidence instead matches one-based `page_number` or physical `row_number`. Exact chunk IDs are diagnostics, not gold labels, so a chunking-policy change does not invalidate the dataset.
+
+`pdf-provenance.pdf` and `csv-provenance.csv` are synthetic, non-sensitive fixtures generated for this repository. They contain only the short English statements used by the two provenance cases and carry no third-party source license.
+
+Page/row provenance is metric schema `rag-retrieval-v2` and result schema `anyrag-evaluation-result-v2`; older baselines must not be compared as if they used the same overlap semantics.
 
 ## Offline harness
 
@@ -22,7 +26,7 @@ uv run python -m backend.evaluation run --fixture --dataset evals/datasets/rag-v
 
 ## Actual retrieval baseline
 
-Upload and index `evals/corpus/retrieval-guide.md` and `operations-guide.md` under those exact file names, start the local API, then run:
+Upload and index the four answerable corpus files under their exact names (`retrieval-guide.md`, `operations-guide.md`, `pdf-provenance.pdf`, and `csv-provenance.csv`), start the local API, then run:
 
 ```powershell
 $env:PYTHONPATH="src"
@@ -34,6 +38,15 @@ uv run --extra evaluation python -m backend.evaluation run `
 ```
 
 Use `--save-baseline <path>` only when deliberately accepting a new baseline. Version one reports regression direction but does not fail CI.
+
+The offline perf command keeps Markdown comparable to its archived baseline and records representative PDF/CSV preparation separately:
+
+```powershell
+$env:PYTHONPATH="src"
+uv run python -m backend.evaluation perf `
+  --baseline .trellis/tasks/archive/2026-07/07-24-unified-parser-core/perf-baseline.json `
+  --output .trellis/tasks/07-26-text-pdf-parser/perf-results.json
+```
 
 ## Ragas
 

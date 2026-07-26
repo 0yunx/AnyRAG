@@ -9,11 +9,22 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Protocol
 
-from backend.core.documents import ChunkProjection, PreparedSourceSnapshot
+from backend.core.documents import ChunkProjection, ParseDiagnostic, PreparedSourceSnapshot
 from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders import markdown_source
-from backend.loaders.markdown_source import DocumentSizeError, MAX_MARKDOWN_BYTES
-from backend.loaders.source_file import derive_document_id, derive_source_id
+from backend.loaders.document_source import (
+    DOCUMENT_FORMAT_POLICIES,
+    MARKDOWN_POLICY,
+    policy_for_file_name,
+    resolve_document_path,
+    validate_document_name,
+    validate_media_type,
+)
+from backend.loaders.source_file import (
+    derive_document_id,
+    derive_source_id,
+    source_file_from_content,
+)
 from backend.persistence.graph_repository import (
     AsyncDocumentRecord,
     AsyncGraphRepository,
@@ -57,12 +68,15 @@ class DocumentSummary:
     updated_at: str | None
     content_hash: str | None
     error_code: str | None
+    media_type: str = "text/markdown"
+    has_warnings: bool = False
 
 
 @dataclass(frozen=True)
 class DocumentDetail:
     summary: DocumentSummary
     chunks: tuple[dict[str, object], ...]
+    diagnostics: tuple[dict[str, object], ...] = ()
 
 
 class DocumentLibrary:
@@ -115,6 +129,12 @@ class DocumentLibrary:
             updated_at=record.updated_at.isoformat() if record else None,
             content_hash=(record.content_hash if record is not None else None),
             error_code=record.error_code if record else None,
+            media_type=(
+                record.media_type
+                if isinstance(record, SourceSummary)
+                else policy_for_file_name(file_name).media_type
+            ),
+            has_warnings=(record.has_warnings if isinstance(record, SourceSummary) else False),
         )
 
     def _document_root(self) -> Path:
@@ -130,8 +150,11 @@ class DocumentLibrary:
         root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
         records = {record.source_path: record for record in repository.list_documents()}
+        supported_extensions = {policy.extension for policy in DOCUMENT_FORMAT_POLICIES}
         names = sorted(
-            path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md"
+            path.name
+            for path in root.iterdir()
+            if path.is_file() and path.suffix.casefold() in supported_extensions
         )
         if self._workspace_id != DEFAULT_WORKSPACE_ID:
             names = [name for name in names if name in records]
@@ -151,8 +174,11 @@ class DocumentLibrary:
             records = {
                 record.source_path: record for record in await async_repository.list_documents()
             }
+        supported_extensions = {policy.extension for policy in DOCUMENT_FORMAT_POLICIES}
         names = sorted(
-            path.name for path in root.iterdir() if path.is_file() and path.suffix.lower() == ".md"
+            path.name
+            for path in root.iterdir()
+            if path.is_file() and path.suffix.casefold() in supported_extensions
         )
         return [
             self._summary(
@@ -162,24 +188,40 @@ class DocumentLibrary:
             for name in names
         ]
 
-    def upload(self, *, file_name: str, content: bytes) -> DocumentSummary:
-        markdown_source.validate_markdown_name(file_name)
-        if len(content) > MAX_MARKDOWN_BYTES:
-            raise DocumentSizeError("The Markdown document exceeds the 2 MiB limit.")
-        try:
-            text = content.decode("utf-8")
-        except UnicodeDecodeError as error:
-            raise markdown_source.DocumentEncodingError(
-                "The document must be valid UTF-8."
-            ) from error
+    def upload(
+        self,
+        *,
+        file_name: str,
+        content: bytes,
+        media_type: str | None = None,
+    ) -> DocumentSummary:
+        validate_document_name(file_name)
+        policy = (
+            validate_media_type(file_name, media_type)
+            if media_type is not None
+            else policy_for_file_name(file_name)
+        )
+        source = source_file_from_content(
+            file_name=file_name,
+            content=content,
+            workspace_id=self._workspace_id,
+        )
+        if policy is not MARKDOWN_POLICY:
+            ingestion = self._ingestion_service
+            if ingestion is None:
+                raise RuntimeError("The unified ingestion service is unavailable.")
+            ingestion.validate_source(source)
         root = self._document_root()
         root.mkdir(parents=True, exist_ok=True)
         target = root / file_name
         if target.exists():
             raise DocumentConflictError("A document with this filename already exists.")
         temporary = root / f".{file_name}.upload"
-        temporary.write_text(text, encoding="utf-8")
-        temporary.replace(target)
+        try:
+            temporary.write_bytes(content)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
         return self._summary(file_name, None)
 
     def _file_name(self, document_id: str) -> str:
@@ -196,10 +238,13 @@ class DocumentLibrary:
         record = repository.get_record(document_id)
         ingestion = self._ingestion_service
         if ingestion is not None:
-            chunks = self._chunks_from_snapshot(
-                ingestion.prepare(file_name), document_id=document_id
+            snapshot = ingestion.prepare(file_name)
+            chunks = self._chunks_from_snapshot(snapshot, document_id=document_id)
+            return DocumentDetail(
+                self._summary(file_name, record),
+                chunks,
+                tuple(self._diagnostic_detail(item) for item in snapshot.diagnostics),
             )
-            return DocumentDetail(self._summary(file_name, record), chunks)
         chunker = self._chunker
         if chunker is None:
             raise RuntimeError("The legacy Markdown chunker is unavailable.")
@@ -270,7 +315,7 @@ class DocumentLibrary:
         if self._repository is None or self._vector_store is None:
             raise RuntimeError("The legacy deletion dependencies are unavailable.")
         file_name = self._file_name(document_id)
-        path: Path = markdown_source.resolve_markdown_path(
+        path: Path = resolve_document_path(
             file_name=file_name, root=self._document_root()
         )
         self._vector_store.delete_document(document_id=document_id)
@@ -290,14 +335,26 @@ class DocumentLibrary:
                 snapshot,
                 document_id=document_id,
             )
-            return DocumentDetail(self._summary(file_name, record), chunks)
+            diagnostics_reader = getattr(async_repository, "active_source_diagnostics", None)
+            diagnostics = (
+                await diagnostics_reader(snapshot.source.source_id)
+                if callable(diagnostics_reader)
+                else snapshot.diagnostics
+            )
+            return DocumentDetail(
+                self._summary(file_name, record),
+                chunks,
+                tuple(self._diagnostic_detail(item) for item in diagnostics),
+            )
         record = await async_repository.get_document_record(document_id)
         if ingestion is not None:
-            chunks = self._chunks_from_snapshot(
-                await asyncio.to_thread(ingestion.prepare, file_name),
-                document_id=document_id,
+            snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
+            chunks = self._chunks_from_snapshot(snapshot, document_id=document_id)
+            return DocumentDetail(
+                self._summary(file_name, record),
+                chunks,
+                tuple(self._diagnostic_detail(item) for item in snapshot.diagnostics),
             )
-            return DocumentDetail(self._summary(file_name, record), chunks)
         chunker = self._chunker
         if chunker is None:
             raise RuntimeError("The legacy Markdown chunker is unavailable.")
@@ -354,7 +411,7 @@ class DocumentLibrary:
             file_name = await self._file_name_async(document_id)
             snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
             await source_indexer(snapshot, True)
-            source_path = markdown_source.resolve_markdown_path(
+            source_path = resolve_document_path(
                 file_name=file_name, root=self._document_root()
             )
             source_path.unlink()
@@ -379,7 +436,7 @@ class DocumentLibrary:
 
     @staticmethod
     def _chunk_detail(chunk: ChunkProjection) -> dict[str, object]:
-        return {
+        detail: dict[str, object] = {
             "chunk_id": chunk.chunk_id,
             "chunk_index": chunk.chunk_index,
             "text": chunk.text,
@@ -388,4 +445,27 @@ class DocumentLibrary:
             "start_offset": chunk.start_offset,
             "end_offset": chunk.end_offset,
             "chunking_policy_version": chunk.chunking_policy_version,
+        }
+        spans = getattr(chunk, "spans", ())
+        detail["spans"] = [
+            {
+                "relative_locator": span.relative_locator,
+                "page_number": span.page_number,
+                "row_number": span.row_number,
+                "start_offset": span.start_offset,
+                "end_offset": span.end_offset,
+                "offset_basis": span.offset_basis,
+            }
+            for span in spans
+        ]
+        return detail
+
+    @staticmethod
+    def _diagnostic_detail(diagnostic: ParseDiagnostic) -> dict[str, object]:
+        return {
+            "code": diagnostic.code,
+            "severity": diagnostic.severity,
+            "relative_locator": diagnostic.relative_locator,
+            "page_number": diagnostic.page_number,
+            "row_number": diagnostic.row_number,
         }

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import cast
 
 from llama_index.core import VectorStoreIndex
+import pytest
 
 from backend.loaders import markdown_source
 from backend.chunkers.markdown_chunker import MarkdownChunker, TokenizedText
@@ -78,6 +79,26 @@ def test_non_default_workspace_uses_an_isolated_source_directory(
 
     assert not (tmp_path / "guide.md").exists()
     assert (library._document_root() / "guide.md").read_text(encoding="utf-8") == "# Tenant"
+
+
+def test_upload_removes_temporary_file_when_atomic_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    original_replace = Path.replace
+
+    def fail_upload_replace(source: Path, target: Path) -> Path:
+        if source.name == ".guide.md.upload":
+            raise OSError("injected replace failure")
+        return original_replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_upload_replace)
+
+    with pytest.raises(OSError, match="injected replace failure"):
+        DocumentLibrary().upload(file_name="guide.md", content=b"# Guide")
+
+    assert not (tmp_path / ".guide.md.upload").exists()
+    assert not (tmp_path / "guide.md").exists()
 
 
 def test_delete_removes_vector_metadata_and_one_markdown_file(

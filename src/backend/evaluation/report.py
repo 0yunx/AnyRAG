@@ -9,7 +9,7 @@ from typing import Any
 from backend.evaluation.dataset import EvaluationDataset
 from backend.evaluation.metrics import CaseObservation, EvaluationSummary
 
-RESULT_SCHEMA_VERSION = "anyrag-evaluation-result-v1"
+RESULT_SCHEMA_VERSION = "anyrag-evaluation-result-v2"
 
 
 def _git_metadata(workspace_root: Path) -> dict[str, object]:

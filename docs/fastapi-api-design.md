@@ -12,7 +12,7 @@
 | `POST` | `/rag/ask` | produce a non-streaming RAG answer with safe sources | `200` |
 | `POST` | `/agent/chat` | run the stateless LangChain Agent with the single typed RAG tool | `200` |
 
-No upload, arbitrary path, streaming/SSE, authentication, background-job, polling, pagination, multi-agent orchestration, arbitrary Agent tools, or CORS-policy endpoint is part of the MVP. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
+The local console adds explicit document-library and maintenance routes under `/api`. Arbitrary paths, streaming/SSE, general authentication, pagination, multi-agent orchestration, arbitrary Agent tools, and CORS-policy endpoints remain out of scope. The API never exposes embeddings, vector/database clients, LlamaIndex objects, `.env` values, or absolute paths.
 
 ## 1. Application construction and injection
 
@@ -108,6 +108,35 @@ async def index_document_route(
 
 `file_name` is required. The loader rejects separators, absolute/traversal forms, directory/symlink escape, non-Markdown extension, missing files, and invalid UTF-8. `indexed` returns after successful delete-then-write; `unchanged` makes no embedding/vector write. An empty or heading-only changed document is valid with `chunk_count: 0`. The handler accepts no bytes or raw filesystem path and returns no chunk text.
 
+## 4.1 Local document library
+
+`GET/POST /api/documents`, `GET/DELETE /api/documents/{document_id}`, and
+`POST /api/documents/{document_id}/index` expose the local single-file library.
+Upload keeps the raw-body contract with `X-File-Name` and requires the canonical
+media type for the allowlisted extension:
+
+| Extension | Content-Type | Limit |
+| --- | --- | --- |
+| `.md` | `text/markdown` | 2 MiB |
+| `.pdf` | `application/pdf` | 50 MiB, 500 pages, 20 MiB extracted text |
+| `.csv` | `text/csv` | 20 MiB, 100,000 rows, 256 columns, 64 KiB per cell |
+
+Unsupported extensions, extension/media mismatches, and resource limits return
+`UNSUPPORTED_DOCUMENT_TYPE`, `DOCUMENT_MEDIA_MISMATCH`, and
+`SOURCE_LIMIT_EXCEEDED` before storage. Known CSV/PDF parse failures use stable
+422 codes such as `CSV_HEADER_INVALID`, `INVALID_PDF`,
+`PDF_PASSWORD_REQUIRED`, `OCR_REQUIRED`, `EMPTY_DOCUMENT`, and
+`SOURCE_LIMIT_EXCEEDED`. Parser errors never expose paths, source text, cells,
+or third-party metadata.
+
+Document summaries add `media_type` and `has_warnings`. Details add ordered
+active-generation `diagnostics` plus typed page/row provenance on chunks.
+Retrieval diagnostics also return each candidate's ordered persisted `spans`.
+Diagnostics become visible only when their source generation commits; an
+unpublished or failed generation cannot replace the prior active warnings.
+DELETE remains HTTP 204 with an empty body and removes exactly one explicit
+source after its tombstone publication succeeds.
+
 ## 5. RAG answer route
 
 ```python
@@ -170,6 +199,9 @@ Framework validation is converted to the standard error envelope; field-level de
 | Domain failure | HTTP | Code |
 | --- | ---: | --- |
 | body validation, unsafe filename, bad extension, invalid UTF-8 | 422 | `validation_error`, `invalid_document_name`, `unsupported_document_type`, `invalid_document_encoding` |
+| local document extension unsupported | 422 | `UNSUPPORTED_DOCUMENT_TYPE` |
+| local document media type mismatch | 422 | `DOCUMENT_MEDIA_MISMATCH` |
+| local document resource limit | 422 | `SOURCE_LIMIT_EXCEEDED` |
 | fixed-directory document absent | 404 | `document_not_found` |
 | duplicate document indexing lease | 409 | `document_indexing_in_progress` |
 | embedding, Chroma, or SQLite unavailable | 503 | `embedding_unavailable`, `vector_store_unavailable`, `metadata_store_unavailable` |

@@ -26,9 +26,11 @@ def test_fixture_observations_cover_dataset_and_produce_baseline() -> None:
 
     summary = evaluate_cases(dataset, observations)
 
-    assert len(observations) == 10
+    assert len(observations) == 12
     assert summary.recall_at_k[5].value == 1.0
-    assert summary.no_result_rate.value == 0.2
+    assert summary.no_result_rate.value == 1 / 6
+    assert observations[-2].retrieved[0].page_numbers == (2,)
+    assert observations[-1].retrieved[0].row_numbers == (2,)
 
 
 def test_local_api_runner_maps_rerank_order_and_answer_citations(monkeypatch) -> None:
@@ -59,9 +61,19 @@ def test_local_api_runner_maps_rerank_order_and_answer_citations(monkeypatch) ->
                     },
                     {
                         "chunk_id": "chunk-1",
-                        "source_path": "guide.md",
+                        "source_path": "guide.pdf",
                         "start_offset": 0,
                         "end_offset": 10,
+                        "spans": [
+                            {
+                                "relative_locator": "guide.pdf",
+                                "page_number": 2,
+                                "row_number": None,
+                                "start_offset": 0,
+                                "end_offset": 10,
+                                "offset_basis": "parsed_character",
+                            }
+                        ],
                         "post_rerank_rank": 1,
                         "excerpt": "first",
                         "included_in_context": True,
@@ -70,7 +82,7 @@ def test_local_api_runner_maps_rerank_order_and_answer_citations(monkeypatch) ->
             },
             {
                 "answer": "answer",
-                "sources": [{"chunk_id": "chunk-1", "source_path": "guide.md"}],
+                "sources": [{"chunk_id": "chunk-1", "source_path": "guide.pdf"}],
             },
         )
     )
@@ -103,7 +115,7 @@ def test_local_api_runner_maps_rerank_order_and_answer_citations(monkeypatch) ->
                 "direct",
                 False,
                 "answer",
-                (EvidenceSpan("guide.md", 0, 10),),
+                (EvidenceSpan("guide.pdf", page_numbers=(2,)),),
             ),
         ),
     )
@@ -112,9 +124,11 @@ def test_local_api_runner_maps_rerank_order_and_answer_citations(monkeypatch) ->
     observation = client.run(dataset)[0]
 
     assert observation.retrieved == (
-        EvidenceSpan("guide.md", 0, 10),
+        EvidenceSpan("guide.pdf", 0, 10, page_numbers=(2,)),
         EvidenceSpan("guide.md", 20, 30),
     )
-    assert observation.citations == (EvidenceSpan("guide.md", 0, 10),)
+    assert observation.citations == (
+        EvidenceSpan("guide.pdf", 0, 10, page_numbers=(2,)),
+    )
     assert observation.retrieved_contexts == ("first",)
     assert client.configuration["reranker_model"] == "reranker-v1"

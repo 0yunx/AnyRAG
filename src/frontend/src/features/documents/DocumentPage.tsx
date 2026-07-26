@@ -1,5 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { FileText, RefreshCw, Trash2, Upload, X } from "lucide-react"
+import {
+  FileSpreadsheet,
+  FileText,
+  FileType2,
+  RefreshCw,
+  Trash2,
+  TriangleAlert,
+  Upload,
+  X,
+} from "lucide-react"
 import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react"
 import { api } from "../../api/client"
 import type { DocumentDetail, DocumentSummary } from "../../api/schemas"
@@ -11,6 +20,34 @@ const filterLabels: Record<DocumentFilter, string> = {
   indexed: "已索引",
   unindexed: "未索引",
   failed: "失败",
+}
+
+const mediaTypeLabels: Record<DocumentSummary["media_type"], string> = {
+  "text/markdown": "MD",
+  "application/pdf": "PDF",
+  "text/csv": "CSV",
+}
+
+function DocumentTypeIcon({
+  mediaType,
+}: {
+  mediaType: DocumentSummary["media_type"]
+}) {
+  if (mediaType === "text/csv") return <FileSpreadsheet aria-hidden="true" />
+  if (mediaType === "application/pdf") return <FileType2 aria-hidden="true" />
+  return <FileText aria-hidden="true" />
+}
+
+function chunkLocation(chunk: DocumentDetail["chunks"][number]) {
+  const pages = chunk.spans.flatMap((span) =>
+    span.page_number === null ? [] : [span.page_number],
+  )
+  const rows = chunk.spans.flatMap((span) =>
+    span.row_number === null ? [] : [span.row_number],
+  )
+  if (pages.length) return `页 ${[...new Set(pages)].join(", ")}`
+  if (rows.length) return `行 ${[...new Set(rows)].join(", ")}`
+  return null
 }
 
 function documentCategory(
@@ -104,11 +141,33 @@ function DocumentDetailDialog({
         ) : detail ? (
           <>
             <div className="document-detail-meta">
-              <span>{detail.summary.chunk_count} 个切片</span>
+              <span>
+                {mediaTypeLabels[detail.summary.media_type]} ·{" "}
+                {detail.summary.chunk_count} 个切片
+              </span>
               <code>
                 {detail.summary.content_hash?.slice(0, 12) ?? "not indexed"}
               </code>
             </div>
+            {detail.diagnostics.length ? (
+              <section aria-label="解析警告" className="document-diagnostics">
+                {detail.diagnostics.map((diagnostic, index) => (
+                  <div
+                    key={`${diagnostic.code}-${diagnostic.page_number ?? diagnostic.row_number ?? index}`}
+                  >
+                    <TriangleAlert aria-hidden="true" />
+                    <strong>{diagnostic.code}</strong>
+                    <span>
+                      {diagnostic.page_number
+                        ? `第 ${diagnostic.page_number} 页`
+                        : diagnostic.row_number
+                          ? `第 ${diagnostic.row_number} 行`
+                          : diagnostic.relative_locator}
+                    </span>
+                  </div>
+                ))}
+              </section>
+            ) : null}
             {detail.chunks.length ? (
               <div className="document-chunk-list">
                 {detail.chunks.map((chunk) => (
@@ -117,6 +176,11 @@ function DocumentDetailDialog({
                       <strong>Chunk {chunk.chunk_index + 1}</strong>
                       <code>{chunk.chunk_id.slice(-14)}</code>
                     </div>
+                    {chunkLocation(chunk) ? (
+                      <span className="document-chunk-location">
+                        {chunkLocation(chunk)}
+                      </span>
+                    ) : null}
                     <pre>{chunk.text}</pre>
                   </article>
                 ))}
@@ -200,7 +264,7 @@ export function DocumentPage() {
           <FileText aria-hidden="true" />
           <div>
             <h1>文档管理</h1>
-            <span>Markdown 文档与索引状态</span>
+            <span>Markdown、PDF、CSV 与索引状态</span>
           </div>
         </div>
         <div className="document-toolbar-actions">
@@ -219,12 +283,12 @@ export function DocumentPage() {
           </button>
           <label className="primary compact-action file-button">
             <Upload aria-hidden="true" />
-            上传 Markdown
+            上传文档
             <input
-              id="markdown-upload"
+              id="document-upload"
               name="document"
               type="file"
-              accept=".md,text/markdown"
+              accept=".md,.pdf,.csv,text/markdown,application/pdf,text/csv"
               onChange={chooseFile}
             />
           </label>
@@ -282,7 +346,7 @@ export function DocumentPage() {
           ) : !allDocuments.length ? (
             <div className="document-state">
               <FileText aria-hidden="true" />
-              <strong>还没有 Markdown 文档</strong>
+              <strong>还没有文档</strong>
               <span>上传一个文件开始建立索引。</span>
             </div>
           ) : !visibleDocuments.length ? (
@@ -317,13 +381,24 @@ export function DocumentPage() {
                     <tr key={document.document_id}>
                       <td>
                         <button
-                          aria-label={`查看 ${document.file_name} 详情`}
+                          aria-label={`查看 ${document.file_name} 详情${
+                            document.has_warnings ? "，存在解析警告" : ""
+                          }`}
                           className="text-button document-name"
                           type="button"
                           onClick={() => setSelected(document.document_id)}
                         >
-                          <FileText aria-hidden="true" />
+                          <DocumentTypeIcon mediaType={document.media_type} />
                           <span>{document.file_name}</span>
+                          <small className="document-type">
+                            {mediaTypeLabels[document.media_type]}
+                          </small>
+                          {document.has_warnings ? (
+                            <TriangleAlert
+                              aria-hidden="true"
+                              className="document-warning"
+                            />
+                          ) : null}
                         </button>
                       </td>
                       <td>

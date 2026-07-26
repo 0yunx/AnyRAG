@@ -427,7 +427,9 @@ def build_indexing_dependencies() -> IndexingDependencies:
     )
     from backend.loaders import markdown_source
     from backend.loaders.source_file import SourceFileLoader
+    from backend.parsers.csv_parser import CsvParser
     from backend.parsers.markdown_parser import MarkdownParser
+    from backend.parsers.pdf_parser import PdfParser
     from backend.parsers.registry import ParserRegistry
     from backend.workflows.source_ingestion import IngestionService
 
@@ -448,7 +450,7 @@ def build_indexing_dependencies() -> IndexingDependencies:
             workspace_id=settings.graph.workspace_id,
             root=document_root,
         ),
-        registry=ParserRegistry((MarkdownParser(),)),
+        registry=ParserRegistry((MarkdownParser(), PdfParser(), CsvParser())),
         chunker=document_chunker,
     )
     return IndexingDependencies(

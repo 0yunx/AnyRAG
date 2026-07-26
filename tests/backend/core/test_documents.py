@@ -15,6 +15,7 @@ import pytest
 
 from backend.core.documents import (
     Chunk,
+    ParseDiagnostic,
     ParsedDocument,
     PreparedDocument,
     PreparedSnapshotError,
@@ -106,6 +107,49 @@ def test_source_span_rejects_end_before_start() -> None:
 def test_source_span_rejects_zero_page_number() -> None:
     with pytest.raises(PreparedSnapshotError):
         SourceSpan(source_id="src-1", relative_locator="doc.md", page_number=0)
+
+
+def test_source_span_supports_typed_row_and_offset_basis() -> None:
+    span = SourceSpan(
+        source_id="src-1",
+        relative_locator="rows.csv",
+        row_number=3,
+        start_offset=4,
+        end_offset=9,
+        offset_basis="parsed_character",
+    )
+
+    assert span.row_number == 3
+    assert span.offset_basis == "parsed_character"
+
+
+def test_source_span_rejects_page_and_row_together() -> None:
+    with pytest.raises(PreparedSnapshotError, match="both a page and a row"):
+        SourceSpan(
+            source_id="src-1",
+            relative_locator="doc.pdf",
+            page_number=1,
+            row_number=1,
+        )
+
+
+def test_parse_diagnostic_is_allowlisted_and_one_based() -> None:
+    diagnostic = ParseDiagnostic(
+        code="OCR_SKIPPED_PAGE",
+        severity="warning",
+        source_id="src-1",
+        relative_locator="doc.pdf",
+        page_number=2,
+    )
+
+    assert diagnostic.page_number == 2
+    with pytest.raises(PreparedSnapshotError, match="allowlisted"):
+        ParseDiagnostic(
+            code="RAW_PROVIDER_WARNING",
+            severity="warning",
+            source_id="src-1",
+            relative_locator="doc.pdf",
+        )
 
 
 def test_source_span_offsets_must_be_both_present_or_both_absent() -> None:

@@ -49,6 +49,15 @@ export const vectorRecallSchema = z.object({
   source_chunk_ids: z.array(z.string()),
 })
 
+export const sourceSpanSchema = z.object({
+  relative_locator: z.string(),
+  page_number: z.number().int().positive().nullable(),
+  row_number: z.number().int().positive().nullable(),
+  start_offset: z.number().int().nonnegative().nullable(),
+  end_offset: z.number().int().nonnegative().nullable(),
+  offset_basis: z.enum(["raw_character", "parsed_character"]),
+})
+
 export const retrievalCandidateSchema = z.object({
   document_id: z.string(),
   chunk_id: z.string(),
@@ -66,6 +75,7 @@ export const retrievalCandidateSchema = z.object({
   exclusion_reason: z
     .enum(["rerank_not_selected", "context_budget"])
     .nullable(),
+  spans: z.array(sourceSpanSchema).default([]),
 })
 
 export const ragRetrieveResponseSchema = z.object({
@@ -107,6 +117,18 @@ export const documentSummarySchema = z.object({
   updated_at: z.string().nullable(),
   content_hash: z.string().nullable(),
   error_code: z.string().nullable(),
+  media_type: z
+    .enum(["text/markdown", "application/pdf", "text/csv"])
+    .default("text/markdown"),
+  has_warnings: z.boolean().default(false),
+})
+
+export const parseDiagnosticSchema = z.object({
+  code: z.string(),
+  severity: z.enum(["warning"]),
+  relative_locator: z.string(),
+  page_number: z.number().int().positive().nullable(),
+  row_number: z.number().int().positive().nullable(),
 })
 
 export const documentDetailSchema = z.object({
@@ -121,8 +143,10 @@ export const documentDetailSchema = z.object({
       start_offset: z.number(),
       end_offset: z.number(),
       chunking_policy_version: z.string(),
+      spans: z.array(sourceSpanSchema).default([]),
     }),
   ),
+  diagnostics: z.array(parseDiagnosticSchema).default([]),
 })
 
 export const traceSummarySchema = z.object({

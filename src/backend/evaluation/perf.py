@@ -30,10 +30,15 @@ from typing import Any
 
 from alembic import command
 from alembic.config import Config
+from backend.chunkers.document_chunker import DocumentChunker
 from backend.chunkers.markdown_chunker import TokenizedText, chunk_markdown
 from backend.core.contracts import EMBEDDING_DIMENSION, MVP_EMBEDDING_MODEL
+from backend.core.documents import SourceFile
 from backend.core.graph import stable_hash
 from backend.loaders.markdown_source import MarkdownDocument
+from backend.loaders.source_file import derive_source_id
+from backend.parsers.csv_parser import CsvParser
+from backend.parsers.pdf_parser import PdfParser
 from backend.persistence.graph_repository import AsyncGraphRepository
 from backend.persistence.models import (
     ChunkRecord,
@@ -104,6 +109,46 @@ def _prep_once(file_name: str, text: str) -> None:
         max_tokens=DEFAULT_MAX_TOKENS,
         overlap_tokens=DEFAULT_OVERLAP_TOKENS,
     )
+
+
+def _format_prep_once(file_name: str, media_type: str, content: bytes) -> None:
+    content_hash = sha256(content).hexdigest()
+    source = SourceFile(
+        workspace_id="default",
+        source_id=derive_source_id(workspace_id="default", relative_path=file_name),
+        file_name=file_name,
+        relative_path=file_name,
+        media_type=media_type,
+        content=content,
+        content_hash=content_hash,
+        source_version=content_hash,
+    )
+    parser = PdfParser() if media_type == "application/pdf" else CsvParser()
+    chunker = DocumentChunker(tokenizer=_OffsetTokenizer())
+    for document in parser.parse(source):
+        chunker.chunk(
+            document,
+            source_path=source.relative_path,
+            source_version=source.source_version,
+        )
+
+
+def _measure_format_preparation(iterations: int) -> dict[str, float]:
+    corpus_root = Path(__file__).resolve().parents[3] / "evals" / "corpus"
+    fixtures = (
+        ("pdf", "pdf-provenance.pdf", "application/pdf"),
+        ("csv", "csv-provenance.csv", "text/csv"),
+    )
+    output: dict[str, float] = {}
+    for format_name, file_name, media_type in fixtures:
+        content = (corpus_root / file_name).read_bytes()
+        samples: list[float] = []
+        for _ in range(iterations):
+            start = time.perf_counter()
+            _format_prep_once(file_name, media_type, content)
+            samples.append((time.perf_counter() - start) * 1000.0)
+        output[format_name] = round(_percentile(samples, 95), 4)
+    return output
 
 
 async def _measure_retrieval_pair(
@@ -424,6 +469,7 @@ def measure_preparation(iterations: int = DEFAULT_ITERATIONS) -> dict[str, Any]:
         per_document[file_name] = round(_percentile(samples, 95), 4)
         all_samples.extend(samples)
     retrieval_reference_p95, retrieval_p95 = _measure_retrieval(iterations)
+    format_ingest_p95 = _measure_format_preparation(iterations)
     return {
         "perf_schema_version": PERF_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -433,12 +479,16 @@ def measure_preparation(iterations: int = DEFAULT_ITERATIONS) -> dict[str, Any]:
             "SQLite active-pointer validation"
         ),
         "tokenizer": "offset-v1 (char-level, deterministic)",
-        "corpus": "tests/backend/fixtures/markdown/*.md",
+        "corpus": (
+            "markdown=tests/backend/fixtures/markdown/*.md; "
+            "pdf/csv=evals/corpus/*-provenance.*"
+        ),
         "iterations": iterations,
         "ingest_p50_ms": round(_percentile(all_samples, 50), 4),
         "ingest_p95_ms": round(_percentile(all_samples, 95), 4),
         "ingest_mean_ms": round(statistics.mean(all_samples), 4) if all_samples else 0.0,
         "per_document_p95_ms": per_document,
+        "format_ingest_p95_ms": format_ingest_p95,
         "retrieval_reference_p95_ms": round(retrieval_reference_p95, 4),
         "retrieval_p95_ms": round(retrieval_p95, 4),
         "retrieval_note": (

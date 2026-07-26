@@ -13,6 +13,7 @@ from sqlalchemy import create_engine, inspect, select, text, update
 from backend.core.contracts import MarkdownChunk
 from backend.core.documents import (
     Chunk,
+    ParseDiagnostic,
     ParsedDocument,
     PreparedDocument,
     SourceSpan,
@@ -633,6 +634,7 @@ def test_source_document_title_page_table_and_provenance_round_trip(
                 page_number=2,
                 start_offset=10,
                 end_offset=10 + len(table_text),
+                offset_basis="parsed_character",
             )
             block = TextBlock(
                 block_id="block-table",
@@ -674,6 +676,15 @@ def test_source_document_title_page_table_and_provenance_round_trip(
                     blocks=(block,),
                     source_boundaries=tuple(range(len(table_text) + 1)),
                     title="Quarterly",
+                    diagnostics=(
+                        ParseDiagnostic(
+                            code="EMPTY_PAGE_SKIPPED",
+                            severity="warning",
+                            source_id="src-table",
+                            relative_locator="reports/table.md",
+                            page_number=3,
+                        ),
+                    ),
                 ),
                 chunks=(chunk,),
             )
@@ -697,12 +708,46 @@ def test_source_document_title_page_table_and_provenance_round_trip(
             assert documents[0].document_id == "doc-table"
             assert documents[0].title == "Quarterly"
             assert documents[0].blocks[0].spans[0].page_number == 2
+            assert documents[0].blocks[0].spans[0].offset_basis == "parsed_character"
             assert documents[0].blocks[0].table_state == "structured"
             assert documents[0].blocks[0].table_headers == ("Name", "Value")
             assert documents[0].blocks[0].table_rows == (("A", "1"),)
             assert documents[0].blocks[0].table_text == table_text
             active_chunks = await repository.get_active_chunks((chunk.chunk_id,))
             assert active_chunks[0].document_id == "doc-table"
+            assert active_chunks[0].spans[0].page_number == 2
+            summary = await repository.get_source_summary("src-table")
+            assert summary is not None
+            assert summary.media_type == "text/markdown"
+            assert summary.has_warnings
+            diagnostics = await repository.active_source_diagnostics("src-table")
+            assert [(item.code, item.page_number) for item in diagnostics] == [
+                ("EMPTY_PAGE_SKIPPED", 3)
+            ]
+
+            pending = await repository.begin_source_generation(
+                **_begin(grant, source_generation_id="sgen-table-pending")
+            )
+            pending_document = replace(
+                prepared.document,
+                diagnostics=(
+                    ParseDiagnostic(
+                        code="OCR_SKIPPED_PAGE",
+                        severity="warning",
+                        source_id="src-table",
+                        relative_locator="reports/table.md",
+                        page_number=9,
+                    ),
+                ),
+            )
+            await repository.stage_source_documents(
+                generation=pending,
+                documents=(replace(prepared, document=pending_document),),
+            )
+            assert [
+                item.page_number
+                for item in await repository.active_source_diagnostics("src-table")
+            ] == [3]
 
             async with repository._sessions() as session:
                 stored_chunk = await session.scalar(
@@ -712,6 +757,9 @@ def test_source_document_title_page_table_and_provenance_round_trip(
                 assert stored_chunk.logical_document_id == "doc-table"
                 assert stored_chunk.contributing_block_ids == '["block-table"]'
                 assert '"page_number":2' in (stored_chunk.source_spans or "")
+                assert '"offset_basis":"parsed_character"' in (
+                    stored_chunk.source_spans or ""
+                )
         finally:
             await repository.close()
 
@@ -1829,6 +1877,7 @@ def test_reindex_source_ownership_migration_is_additive_and_reversible(
             )
 
         command.upgrade(config, "head")
+        assert "source_generation_diagnostics" in inspect(engine).get_table_names()
         columns = {column["name"] for column in inspect(engine).get_columns("reindex_job_items")}
         assert "source_id" in columns
         with engine.begin() as connection:
@@ -1843,6 +1892,7 @@ def test_reindex_source_ownership_migration_is_additive_and_reversible(
         assert tuple(row) == ("doc-1", "source-1")
 
         command.downgrade(config, "20260725_chunk_source_constraints")
+        assert "source_generation_diagnostics" not in inspect(engine).get_table_names()
         assert "source_id" not in {
             column["name"] for column in inspect(engine).get_columns("reindex_job_items")
         }
@@ -1855,6 +1905,7 @@ def test_reindex_source_ownership_migration_is_additive_and_reversible(
             )
 
         command.upgrade(config, "head")
+        assert "source_generation_diagnostics" in inspect(engine).get_table_names()
         assert "source_id" in {
             column["name"] for column in inspect(engine).get_columns("reindex_job_items")
         }

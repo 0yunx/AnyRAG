@@ -3,6 +3,7 @@ name = "anyrag"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
+license = "AGPL-3.0-only"
 requires-python = ">=3.13"
 dependencies = [
     "aiosqlite>=0.22.1",
@@ -21,6 +22,7 @@ dependencies = [
     "sqlalchemy>=2.0.51",
     "tokenizers>=0.22.2",
     "uvicorn>=0.51.0",
+    "pymupdf>=1.28,<1.29",
 ]
 
 [dependency-groups]

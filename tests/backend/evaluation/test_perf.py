@@ -22,6 +22,8 @@ def test_measure_preparation_returns_schema_with_corpus_samples() -> None:
     assert result["per_document_p95_ms"], "golden corpus should not be empty"
     assert all(value >= 0.0 for value in result["per_document_p95_ms"].values())
     assert result["ingest_p95_ms"] >= 0.0
+    assert set(result["format_ingest_p95_ms"]) == {"pdf", "csv"}
+    assert all(value >= 0.0 for value in result["format_ingest_p95_ms"].values())
 
 
 def test_compare_perf_uses_same_run_retrieval_reference_when_baseline_lacks_it() -> None:

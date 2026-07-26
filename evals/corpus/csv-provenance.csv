@@ -1,0 +1,3 @@
+topic,detail
+provenance,CSV rows preserve their physical one-based row number.
+limits,CSV ingestion rejects rows and cells above configured limits.

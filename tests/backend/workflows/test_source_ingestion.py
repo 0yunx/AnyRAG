@@ -132,6 +132,12 @@ class _FakeChunker:
 
 
 @dataclass
+class _FormatAwareChunker(_FakeChunker):
+    def policy_version_for(self, parser_id: str) -> str:
+        return f"{self.policy_version}:{parser_id}"
+
+
+@dataclass
 class _FakeParser:
     documents: tuple = ()
     calls: list = field(default_factory=list)
@@ -193,6 +199,17 @@ def test_prepare_returns_immutable_snapshot_bounded_to_the_source() -> None:
     assert isinstance(snapshot.source, SourceFile)
     with pytest.raises(Exception):
         snapshot.source = _source_file(b"different")  # type: ignore[misc]
+
+
+def test_policy_identity_resolver_matches_the_prepared_snapshot() -> None:
+    parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
+    chunker = _FormatAwareChunker()
+    service, _loader, _registry = _ingestion_service(parser, chunker)
+
+    snapshot = service.prepare("src-1")
+
+    assert service.policy_identity_for("fake") == "fake-policy-v1:fake"
+    assert snapshot.chunking_policy_identity == "fake-policy-v1:fake"
 
 
 def test_prepare_two_logical_documents_preserve_parser_output_order() -> None:

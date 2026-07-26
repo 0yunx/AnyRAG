@@ -1,0 +1,88 @@
+{
+  "baseline": {
+    "corpus": "tests/backend/fixtures/markdown/*.md",
+    "generated_at": "2026-07-24T17:56:59.343810+00:00",
+    "ingest_mean_ms": 0.1952,
+    "ingest_p50_ms": 0.174,
+    "ingest_p95_ms": 0.3682,
+    "iterations": 20,
+    "mode": "offline-prep",
+    "per_document_p95_ms": {
+      "cleaning_fold.md": 0.3913,
+      "cleaning_invisible.md": 0.174,
+      "double_h1.md": 0.3123,
+      "empty.md": 0.0196,
+      "fenced_code.md": 0.489,
+      "front_matter.md": 0.1869,
+      "heading_only.md": 0.0386,
+      "headings.md": 0.3913,
+      "html_blocks.md": 0.3467,
+      "lists_continuation.md": 0.17,
+      "preamble.md": 0.1355,
+      "tables_edge.md": 0.307,
+      "tables_no_edge.md": 0.42,
+      "token_overlap.md": 0.3767,
+      "unicode.md": 0.2437
+    },
+    "perf_schema_version": "anyrag-unified-parser-perf-v1",
+    "retrieval_note": "Retrieval P95 is not measurable offline; populate from a live index run.",
+    "retrieval_p95_ms": null,
+    "scope": "scan -> clean -> chunk (excludes embedding/vector write)",
+    "tokenizer": "offset-v1 (char-level, deterministic)"
+  },
+  "comparison": {
+    "ingest_p95_ms": {
+      "baseline": 0.3682,
+      "current": 0.2679,
+      "relative_pct": -27.2406,
+      "threshold_pct": 20,
+      "verdict": "improved"
+    },
+    "retrieval_p95_ms": {
+      "baseline": 3.3618,
+      "current": 3.2851,
+      "reference": "same-run legacy document-pointer retrieval",
+      "relative_pct": -2.2815,
+      "threshold_pct": 10,
+      "verdict": "unchanged"
+    }
+  },
+  "current": {
+    "corpus": "markdown=tests/backend/fixtures/markdown/*.md; pdf/csv=evals/corpus/*-provenance.*",
+    "format_ingest_p95_ms": {
+      "csv": 0.2733,
+      "pdf": 3.0963
+    },
+    "generated_at": "2026-07-26T08:02:22.491983+00:00",
+    "ingest_mean_ms": 0.1397,
+    "ingest_p50_ms": 0.1261,
+    "ingest_p95_ms": 0.2679,
+    "iterations": 20,
+    "mode": "offline-prep",
+    "per_document_p95_ms": {
+      "cleaning_fold.md": 0.1468,
+      "cleaning_invisible.md": 0.0951,
+      "double_h1.md": 0.2373,
+      "empty.md": 0.0126,
+      "fenced_code.md": 0.2962,
+      "front_matter.md": 0.1439,
+      "heading_only.md": 0.026,
+      "headings.md": 0.2257,
+      "html_blocks.md": 0.2679,
+      "lists_continuation.md": 0.1455,
+      "preamble.md": 0.1261,
+      "tables_edge.md": 0.2402,
+      "tables_no_edge.md": 0.1943,
+      "token_overlap.md": 0.3153,
+      "unicode.md": 0.1479
+    },
+    "perf_schema_version": "anyrag-unified-parser-perf-v1",
+    "retrieval_note": "Same-run offline Chroma + SQLite comparison: legacy document pointers versus source-generation pointers.",
+    "retrieval_p95_ms": 3.2851,
+    "retrieval_reference_p95_ms": 3.3618,
+    "scope": "ingest=scan -> clean -> chunk; retrieval=ephemeral Chroma -> SQLite active-pointer validation",
+    "tokenizer": "offset-v1 (char-level, deterministic)"
+  },
+  "perf_schema_version": "anyrag-unified-parser-perf-v1",
+  "regressed": false
+}
