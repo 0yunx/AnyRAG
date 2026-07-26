@@ -11,7 +11,8 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
     ├── preprocess/    Pure text cleanup
     ├── chunkers/      Document-to-chunk transforms
     ├── embeddings/    Provider-neutral interface and adapters
-    ├── vector_store/  ChromaDB adapter and collections
+    ├── vector_store/  Vector-store ports, Chroma/Qdrant adapters, migrations
+    ├── cache/         Disposable cache ports, codecs, and Redis adapters
     ├── persistence/   SQLite metadata repositories and migrations
     ├── retrievers/    Retrieval strategies
     ├── rerankers/     Optional reranking adapters
@@ -29,7 +30,9 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
   completed `MarkdownChunk` contract.
 - embeddings owns the OpenAI-compatible provider protocol and the BGE-M3
   adapter; do not add a vendor-specific SiliconFlow module.
-- Only vector_store imports ChromaDB. Retrievers depend on its interface, not client objects.
+- Only `vector_store/` imports ChromaDB or Qdrant. Retrievers depend on the
+  project port, not client objects. Only `cache/` imports Redis; parsers and
+  retrievers consume project cache wrappers.
 - persistence owns SQLite document/ingestion-attempt metadata; it never imports
   ChromaDB or an embedding provider.
 - LlamaIndex belongs in workflows. LangChain imports belong in agents except

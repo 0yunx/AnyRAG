@@ -10,7 +10,7 @@
 MarkdownChunk[]
   → embeddings/  (OpenAI-compatible API protocol only)
   → workflows/  (LlamaIndex TextNode / VectorStoreIndex orchestration)
-  → vector_store/ (persistent local Chroma collection)
+  → vector_store/ (project port with Chroma default and optional Qdrant adapter)
   ↘ persistence/ (SQLite document + ingestion-attempt metadata)
 ```
 
@@ -18,12 +18,13 @@ MarkdownChunk[]
 | --- | --- | --- |
 | composition module | `.env` read, validated settings, concrete-object construction | routes, ingestion ordering |
 | `embeddings/` | OpenAI-compatible request/response adapter and dimension validation | Chroma, SQLite, HTTP response |
-| `vector_store/` | Chroma client, collection compatibility, document-filter deletion, LlamaIndex Chroma adapter | API keys, SQL, prompts |
+| `vector_store/` | vector-store ports, Chroma/Qdrant adapters, collection compatibility, migration tooling | API keys, SQL, prompts |
 | `persistence/` | SQLite schema and document/attempt repository | Chroma client, embedding HTTP calls |
 | `workflows/` | unchanged check and ordered cross-store ingestion coordination | environment reads, raw provider/database clients |
 | `api/` | DTO validation and typed-error → HTTP mapping | embedding, Chroma, SQLite construction |
 
-Chroma is the vector/retrieval-metadata store. SQLite is the source of truth
+Chroma is the default vector/retrieval-metadata store; Qdrant is an explicit
+operator-selected alternative. SQLite is the source of truth
 for document state and ingestion attempts. Neither store is transactionally
 atomic with the other; the workflow records failure explicitly and makes every
 retry clean up Chroma state first.
@@ -298,9 +299,10 @@ retry. These are accepted MVP trade-offs, not hidden atomicity claims.
 | boundary | no route/workflow direct `chromadb` or `openai` import; no global LlamaIndex `Settings`; no production network from unit tests |
 
 Forbidden in this MVP: provider-specific SiliconFlow code, a second embedding
-model, automatic model fallback, remote Chroma server settings, raw Chroma
-access from routes, embedding/vector storage in SQLite, implicit collection
-metadata migration, MySQL/Qdrant, reranking, Redis, and LangExtract.
+model, automatic model fallback, remote Chroma server settings, raw concrete
+vector-client access from routes/workflows, embedding/vector storage in SQLite,
+implicit collection metadata migration, MySQL, and LangExtract. Qdrant and
+Redis are optional adapters; neither is required by the default runtime.
 
 ## 7. Future boundaries
 
@@ -308,6 +310,6 @@ metadata migration, MySQL/Qdrant, reranking, Redis, and LangExtract.
 | --- | --- |
 | another OpenAI-compatible model | collection naming/rollout, dimension validation, re-index migration |
 | Jina/BGE local adapter | explicit provider adapter and collection compatibility decision |
-| Chroma server or Qdrant | replacement `ChromaDocumentStore` implementation and deployment migration |
+| Qdrant deployment | run compatible-copy validation/migration, verify counts, then explicitly select the adapter |
 | MySQL | repository/migration dialect review; preserve repository protocol |
 | atomic replacement | versioned collections or write-then-switch pointer protocol |

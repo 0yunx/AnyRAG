@@ -1,8 +1,8 @@
 """Async direct/entity/relation retrieval with SQL-authoritative source resolution."""
 
 import asyncio
-from dataclasses import dataclass, field
-from typing import Literal, Protocol, Sequence
+from dataclasses import asdict, dataclass, field
+from typing import Literal, Mapping, Protocol, Sequence
 
 from backend.embeddings.openai_compatible import AsyncEmbeddingClient
 from backend.persistence.graph_repository import (
@@ -28,6 +28,33 @@ RetrievalMode = Literal["direct", "entity", "relation", "mix"]
 
 class KeywordModel(Protocol):
     async def extract_keywords(self, question: str) -> str: ...
+
+
+class RetrievalCache(Protocol):
+    async def get(
+        self,
+        *,
+        workspace_id: str,
+        question: str,
+        mode: RetrievalMode,
+        parameters: Mapping[str, object],
+        embedding_model: str,
+        keyword_model: str,
+        index_version: int,
+    ) -> "MixedRetrievalResult | None": ...
+
+    async def put(
+        self,
+        result: "MixedRetrievalResult",
+        *,
+        workspace_id: str,
+        question: str,
+        mode: RetrievalMode,
+        parameters: Mapping[str, object],
+        embedding_model: str,
+        keyword_model: str,
+        index_version: int,
+    ) -> None: ...
 
 
 class RetrievalRouteUnavailableError(RuntimeError):
@@ -141,6 +168,9 @@ class MixedRetriever:
         embedding: AsyncEmbeddingClient,
         keyword_model: KeywordModel,
         settings: RetrievalSettings = RetrievalSettings(),
+        cache: RetrievalCache | None = None,
+        embedding_model: str = "unknown",
+        keyword_model_name: str = "unknown",
     ) -> None:
         self._repository = repository
         self._stores = {
@@ -151,6 +181,9 @@ class MixedRetriever:
         self._embedding = embedding
         self._keyword_model = keyword_model
         self._settings = settings
+        self._cache = cache
+        self._embedding_model = embedding_model
+        self._keyword_model_name = keyword_model_name
 
     async def retrieve(
         self,
@@ -164,6 +197,25 @@ class MixedRetriever:
         effective_candidate_top_k = candidate_top_k or self._settings.candidate_top_k
         if not 1 <= effective_candidate_top_k <= self._settings.candidate_top_k:
             raise ValueError("candidate_top_k exceeds the configured retrieval limit.")
+        cache_index_version: int | None = None
+        cache_parameters: dict[str, object] | None = None
+        if self._cache is not None:
+            cache_index_version = await self._repository.retrieval_cache_version()
+            cache_parameters = {
+                **asdict(self._settings),
+                "effective_candidate_top_k": effective_candidate_top_k,
+            }
+            cached = await self._cache.get(
+                workspace_id=self._repository.workspace_id,
+                question=question,
+                mode=mode,
+                parameters=cache_parameters,
+                embedding_model=self._embedding_model,
+                keyword_model=self._keyword_model_name,
+                index_version=cache_index_version,
+            )
+            if cached is not None:
+                return cached
         keywords = KeywordGroups()
         reasons: list[str] = []
         requested_routes: list[RetrievalRoute] = []
@@ -221,9 +273,7 @@ class MixedRetriever:
                 query_embedding=vectors[route_text_indexes[route]],
                 workspace_id=self._repository.workspace_id,
                 top_k=effective_candidate_top_k,
-                initial_candidates=(
-                    effective_candidate_top_k * self._settings.oversample_factor
-                ),
+                initial_candidates=(effective_candidate_top_k * self._settings.oversample_factor),
                 candidate_cap=self._settings.candidate_cap,
             )
             threshold = {
@@ -330,7 +380,7 @@ class MixedRetriever:
             raise RetrievalRouteUnavailableError(
                 f"The requested {mode} retrieval route has no active source chunks."
             )
-        return MixedRetrievalResult(
+        retrieval_result = MixedRetrievalResult(
             contexts=contexts,
             diagnostics=RetrievalDiagnostics(
                 requested_mode=mode,
@@ -348,6 +398,23 @@ class MixedRetriever:
             entities=self._merge_entities(route_entities),
             relations=self._merge_relations(route_relations),
         )
+        if (
+            self._cache is not None
+            and cache_parameters is not None
+            and cache_index_version is not None
+            and not retrieval_result.diagnostics.degraded
+        ):
+            await self._cache.put(
+                retrieval_result,
+                workspace_id=self._repository.workspace_id,
+                question=question,
+                mode=mode,
+                parameters=cache_parameters,
+                embedding_model=self._embedding_model,
+                keyword_model=self._keyword_model_name,
+                index_version=cache_index_version,
+            )
+        return retrieval_result
 
     async def _graph_route(
         self,
@@ -489,9 +556,7 @@ class MixedRetriever:
                     query_embedding=question_embedding,
                     workspace_id=self._repository.workspace_id,
                     top_k=candidate_top_k,
-                    initial_candidates=(
-                        candidate_top_k * self._settings.oversample_factor
-                    ),
+                    initial_candidates=(candidate_top_k * self._settings.oversample_factor),
                     candidate_cap=self._settings.candidate_cap,
                     record_ids=ordered_chunk_ids,
                 )
@@ -499,13 +564,9 @@ class MixedRetriever:
                 selection_scores = {result.record_id: result.score for result in selected}
             except Exception as error:
                 reasons.append(f"{route}:chunk_selection:{type(error).__name__}")
-                selected_ids = self._weighted_chunk_ids(
-                    buckets, occurrences, limit=candidate_top_k
-                )
+                selected_ids = self._weighted_chunk_ids(buckets, occurrences, limit=candidate_top_k)
         else:
-            selected_ids = self._weighted_chunk_ids(
-                buckets, occurrences, limit=candidate_top_k
-            )
+            selected_ids = self._weighted_chunk_ids(buckets, occurrences, limit=candidate_top_k)
 
         candidates = tuple(
             self._graph_candidate(
@@ -660,9 +721,7 @@ class MixedRetriever:
                 continue
             expanded_from = tuple(dict.fromkeys((*current.expanded_from, *value.expanded_from)))
             scores = [
-                score
-                for score in (current.vector_score, value.vector_score)
-                if score is not None
+                score for score in (current.vector_score, value.vector_score) if score is not None
             ]
             merged[value.entity_id] = RetrievedGraphEntity(
                 value.entity_id,
@@ -689,9 +748,7 @@ class MixedRetriever:
                 continue
             expanded_from = tuple(dict.fromkeys((*current.expanded_from, *value.expanded_from)))
             scores = [
-                score
-                for score in (current.vector_score, value.vector_score)
-                if score is not None
+                score for score in (current.vector_score, value.vector_score) if score is not None
             ]
             merged[value.relation_id] = RetrievedGraphRelation(
                 value.relation_id,

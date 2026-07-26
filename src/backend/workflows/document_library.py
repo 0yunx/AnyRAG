@@ -36,8 +36,9 @@ from backend.workflows.source_ingestion import IngestionService
 if TYPE_CHECKING:
     from llama_index.core import VectorStoreIndex
 
+    from backend.core.contracts import CollectionIdentity
     from backend.persistence.repository import DocumentRecord, DocumentRepository
-    from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+    from backend.vector_store.contracts import DocumentVectorStore
     from backend.workflows.document_indexing import IndexDocumentResult
 
 
@@ -84,7 +85,7 @@ class DocumentLibrary:
         self,
         *,
         repository: DocumentRepository | None = None,
-        vector_store: "ChromaDocumentStore | None" = None,
+        vector_store: "DocumentVectorStore | None" = None,
         identity: "CollectionIdentity | None" = None,
         index: "VectorStoreIndex | None" = None,
         chunker: _LegacyChunker | None = None,
@@ -315,9 +316,7 @@ class DocumentLibrary:
         if self._repository is None or self._vector_store is None:
             raise RuntimeError("The legacy deletion dependencies are unavailable.")
         file_name = self._file_name(document_id)
-        path: Path = resolve_document_path(
-            file_name=file_name, root=self._document_root()
-        )
+        path: Path = resolve_document_path(file_name=file_name, root=self._document_root())
         self._vector_store.delete_document(document_id=document_id)
         self._repository.delete_document(document_id)
         path.unlink()
@@ -411,9 +410,7 @@ class DocumentLibrary:
             file_name = await self._file_name_async(document_id)
             snapshot = await asyncio.to_thread(ingestion.prepare, file_name)
             await source_indexer(snapshot, True)
-            source_path = resolve_document_path(
-                file_name=file_name, root=self._document_root()
-            )
+            source_path = resolve_document_path(file_name=file_name, root=self._document_root())
             source_path.unlink()
             return
         graph_indexer = getattr(self, "_graph_indexer", None)

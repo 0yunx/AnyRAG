@@ -12,7 +12,7 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 | --- | --- |
 | [Directory structure](./directory-structure.md) | RAG module ownership |
 | [Database](./database-guidelines.md) | SQLite metadata and migrations |
-| [Embedding and storage](./embedding-storage-guidelines.md) | OpenAI-compatible BGE-M3, persistent Chroma, and SQLite coordination |
+| [Embedding and storage](./embedding-storage-guidelines.md) | OpenAI-compatible BGE-M3, Chroma/Qdrant adapters, Redis caches, and SQLite coordination |
 | [Graph-aware retrieval](./graph-retrieval-guidelines.md) | SQL-authoritative one-hop expansion, subset selection, provenance, and prompt budgets |
 | [FastAPI API](./api-guidelines.md) | MVP routes, DTOs, lifespan, and HTTP error mapping |
 | [Application configuration](../../../docs/application-configuration-design.md) | `.env` keys and composition boundary |

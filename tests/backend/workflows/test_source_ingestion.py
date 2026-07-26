@@ -14,10 +14,9 @@ tables; the chunker signature matches ``DocumentChunker.chunk`` (source-level
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
-
 
 
 def _types():
@@ -59,9 +58,7 @@ def _span() -> object:
     return SourceSpan(source_id="src-1", relative_locator="doc.md", start_offset=0, end_offset=1)
 
 
-def _text_block(
-    block_index: int = 0, text: str = "body", block_id: str = "b0"
-) -> object:
+def _text_block(block_index: int = 0, text: str = "body", block_id: str = "b0") -> object:
     _Ing, _Snap, _SourceFile, _Parsed, TextBlock, _Span = _types()
     return TextBlock(
         block_id=block_id,
@@ -119,14 +116,8 @@ class _FakeChunker:
                 end_offset=len(text),
                 source_id=parsed_document.source_id,
                 source_version=source_version,
-                contributing_block_ids=tuple(
-                    block.block_id for block in parsed_document.blocks
-                ),
-                spans=tuple(
-                    span
-                    for block in parsed_document.blocks
-                    for span in block.spans
-                ),
+                contributing_block_ids=tuple(block.block_id for block in parsed_document.blocks),
+                spans=tuple(span for block in parsed_document.blocks for span in block.spans),
             ),
         )
 
@@ -170,11 +161,20 @@ class _SingleParserRegistry:
         return self.parser
 
 
-def _ingestion_service(parser, chunker):
+def _ingestion_service(parser, chunker, parser_cache=None):
     IngestionService, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     loader = _RecordingLoader()
     registry = _SingleParserRegistry(parser)
-    return IngestionService(loader=loader, registry=registry, chunker=chunker), loader, registry
+    return (
+        IngestionService(
+            loader=loader,
+            registry=registry,
+            chunker=chunker,
+            parser_cache=parser_cache,
+        ),
+        loader,
+        registry,
+    )
 
 
 def test_prepare_invokes_load_resolve_parse_chunk_exactly_once() -> None:
@@ -215,9 +215,7 @@ def test_policy_identity_resolver_matches_the_prepared_snapshot() -> None:
 def test_prepare_two_logical_documents_preserve_parser_output_order() -> None:
     _Ing, _Snap, _SourceFile, _Parsed, _Block, _Span = _types()
     first = _parsed_document("d1", "k1", blocks=(_text_block(0, "a"),))
-    second = _parsed_document(
-        "d2", "k2", blocks=(_text_block(0, "b", "b1"),)
-    )
+    second = _parsed_document("d2", "k2", blocks=(_text_block(0, "b", "b1"),))
     parser = _FakeParser(documents=(first, second))
     chunker = _FakeChunker()
     service, _loader, _registry = _ingestion_service(parser, chunker)
@@ -247,3 +245,79 @@ def test_prepare_rejects_duplicate_logical_keys() -> None:
     service, _loader, _registry = _ingestion_service(parser, chunker)
     with pytest.raises(Exception):
         service.prepare("src-1")
+
+
+@dataclass
+class _ByteCache:
+    values: dict[str, bytes] = field(default_factory=dict)
+    puts: list[tuple[str, int]] = field(default_factory=list)
+
+    def get(self, key: str) -> bytes | None:
+        return self.values.get(key)
+
+    def put(self, key: str, value: bytes, *, ttl_seconds: int) -> None:
+        self.values[key] = value
+        self.puts.append((key, ttl_seconds))
+
+    def close(self) -> None:
+        return None
+
+
+def test_parser_cache_reuses_parse_output_but_runs_current_chunker() -> None:
+    from backend.cache.parser_cache import ParserResultCache
+
+    parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
+    chunker = _FakeChunker()
+    backend = _ByteCache()
+    cache = ParserResultCache(backend, "parser-cache-v1", 600, 1024 * 1024)
+    service, _loader, _registry = _ingestion_service(parser, chunker, cache)
+
+    first = service.prepare("src-1")
+    second = service.prepare("src-1")
+
+    assert first == second
+    assert len(parser.calls) == 1
+    assert len(chunker.calls) == 2
+    assert len(backend.puts) == 1 and backend.puts[0][1] == 600
+
+
+def test_parser_cache_isolates_identical_content_from_different_sources() -> None:
+    from backend.cache.parser_cache import ParserResultCache
+
+    source = _source_file()
+    parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
+    backend = _ByteCache()
+    cache = ParserResultCache(backend, "parser-cache-v1", 600, 1024 * 1024)
+    cache.put(source, parser, parser.documents)  # type: ignore[arg-type]
+
+    renamed_source = replace(
+        source,
+        source_id="src-2",
+        file_name="copy.md",
+        relative_path="copy.md",
+    )
+
+    assert cache.get(renamed_source, parser) is None  # type: ignore[arg-type]
+
+
+def test_parser_cache_version_corruption_and_size_are_safe_misses() -> None:
+    from backend.cache.parser_cache import ParserResultCache
+
+    source = _source_file()
+    parser = _FakeParser(documents=(_parsed_document("d1", "k1", blocks=(_text_block(),)),))
+    backend = _ByteCache()
+    cache = ParserResultCache(backend, "parser-cache-v1", 600, 1024 * 1024)
+    cache.put(source, parser, parser.documents)  # type: ignore[arg-type]
+    key = next(iter(backend.values))
+    backend.values[key] = b"not-json"
+    assert cache.get(source, parser) is None  # type: ignore[arg-type]
+
+    backend.values[key] = b"x" * (1024 * 1024 + 1)
+    assert cache.get(source, parser) is None  # type: ignore[arg-type]
+
+    parser.parser_version = "2"
+    assert cache.get(source, parser) is None  # type: ignore[arg-type]
+
+    parser.parser_version = "1"
+    assert cache.get(replace(source, workspace_id="other"), parser) is None  # type: ignore[arg-type]
+    assert cache.get(replace(source, content_hash="d" * 64), parser) is None  # type: ignore[arg-type]

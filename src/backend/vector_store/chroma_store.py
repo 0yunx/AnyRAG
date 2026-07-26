@@ -1,10 +1,13 @@
 """Create the single local Chroma collection used by the MVP."""
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
 
 from backend.composition import EmbeddingSettings, StorageSettings
 from backend.core.contracts import CollectionIdentity
+from backend.vector_store.contracts import DocumentVectorStore, VectorStoreError
+
+ChromaDocumentStore = DocumentVectorStore
 
 COLLECTION_NAME = CollectionIdentity().name
 EMBEDDING_PROTOCOL = CollectionIdentity().embedding_protocol
@@ -12,18 +15,6 @@ EMBEDDING_PROTOCOL = CollectionIdentity().embedding_protocol
 
 class CollectionCompatibilityError(ValueError):
     """Raised when existing vectors cannot safely share the MVP collection."""
-
-
-class VectorStoreError(RuntimeError):
-    """Base failure for persistent Chroma operations."""
-
-
-class ChromaDocumentStore(Protocol):
-    """Workflow port; raw Chroma collection access stays inside this module."""
-
-    def delete_document(self, *, document_id: str) -> None: ...
-
-    def as_llamaindex_store(self) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -50,10 +41,12 @@ class ChromaStore:
 
 def build_chroma_store(
     *, embedding: EmbeddingSettings, storage: StorageSettings, identity: CollectionIdentity
-) -> ChromaDocumentStore:
+) -> DocumentVectorStore:
     """Open configured persistence and validate model/dimension collection metadata."""
     if embedding.model != identity.embedding_model:
-        raise CollectionCompatibilityError("Configured embedding model differs from the collection identity.")
+        raise CollectionCompatibilityError(
+            "Configured embedding model differs from the collection identity."
+        )
     metadata = identity.metadata()
     try:
         import chromadb

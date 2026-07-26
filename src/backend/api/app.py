@@ -681,6 +681,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
         graph_repository = None
         local_reranker_service = None
         reindex_service = None
+        close_ingestion: Callable[[], None] | None = None
+        close_infrastructure: Callable[[], Awaitable[None]] | None = None
         recovery_task: asyncio.Task[None] | None = None
         if services is None:
             from backend.composition import build_chat_dependencies
@@ -688,6 +690,8 @@ def create_app(services: AppServices | None = None) -> FastAPI:
             dependencies = build_chat_dependencies()
             graph_repository = dependencies.graph.repository
             local_reranker_service = dependencies.graph.local_reranker
+            close_ingestion = dependencies.indexing.ingestion_service.close
+            close_infrastructure = dependencies.graph.close_infrastructure
 
             async def graph_sql_health() -> None:
                 await dependencies.graph.repository.ping()
@@ -770,12 +774,20 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                     [
                         DependencyProbe("sqlite", True, graph_sql_health),
                         DependencyProbe("unified_cutover", True, unified_cutover_health),
-                        DependencyProbe("chroma_chunk", True, dependencies.graph.chunk_store.ping),
                         DependencyProbe(
-                            "chroma_entity", True, dependencies.graph.entity_store.ping
+                            f"{dependencies.indexing.settings.storage.vector_backend}_chunk",
+                            True,
+                            dependencies.graph.chunk_store.ping,
                         ),
                         DependencyProbe(
-                            "chroma_relation", True, dependencies.graph.relation_store.ping
+                            f"{dependencies.indexing.settings.storage.vector_backend}_entity",
+                            True,
+                            dependencies.graph.entity_store.ping,
+                        ),
+                        DependencyProbe(
+                            f"{dependencies.indexing.settings.storage.vector_backend}_relation",
+                            True,
+                            dependencies.graph.relation_store.ping,
                         ),
                         DependencyProbe(
                             "embedding_provider", True, dependencies.graph.embedding_health
@@ -819,10 +831,14 @@ def create_app(services: AppServices | None = None) -> FastAPI:
                 await asyncio.gather(recovery_task, return_exceptions=True)
             if reindex_service is not None:
                 await reindex_service.aclose()
+            if close_infrastructure is not None:
+                await close_infrastructure()
             if graph_repository is not None:
                 await graph_repository.close()
             if local_reranker_service is not None:
                 await local_reranker_service.aclose()
+            if close_ingestion is not None:
+                close_ingestion()
 
     app = FastAPI(lifespan=lifespan)
     if services is not None:

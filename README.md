@@ -25,6 +25,30 @@ Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend on port 8
 
 Document limits are format-specific: Markdown is capped at 2 MiB, PDF at 50 MiB / 500 pages / 20 MiB extracted UTF-8 text, and CSV at 20 MiB / 100,000 data rows / 256 columns / 64 KiB per cell. Scanned PDFs require OCR and are rejected by the local text-only parser; mixed PDFs index extractable text and report skipped pages as diagnostics.
 
+## Optional storage backends
+
+Chroma remains the default vector backend. Qdrant is available as an explicit
+alternative and requires Qdrant server 1.16 or newer. Configure `QDRANT_URL`,
+then validate compatible Chroma collections without writing Qdrant:
+
+```powershell
+$env:PYTHONPATH = "src"
+uv run python -m backend.vector_store.migration --dry-run
+```
+
+Run the same command without `--dry-run` to copy compatible vectors in bounded,
+restart-safe batches. The tool refuses collections whose embedding model,
+dimension, metric, vector kind, or schema version differs. Rebuild those old
+indexes through the existing `/api/admin/rebuild` source reindex flow. Only set
+`VECTOR_STORE_BACKEND=qdrant` after migration verification; changing it back to
+`chroma` is the rollback.
+
+Redis parser and retrieval-candidate caches are optional and disabled by
+default. When enabled, Redis failures are cache misses and do not fail parsing
+or retrieval. Set a bounded Redis `maxmemory` and an eviction policy for the
+deployment; AnyRAG enforces TTL and per-entry byte limits but does not mutate
+shared Redis server configuration. Final LLM answers are never cached.
+
 AnyRAG is licensed under AGPL-3.0-only. PDF parsing uses PyMuPDF under its AGPL-3.0 or commercial dual-license terms; see `THIRD_PARTY_NOTICES.md` before closed-source or commercial deployment.
 
 ## Checks

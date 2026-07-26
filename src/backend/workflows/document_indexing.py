@@ -1,13 +1,14 @@
-"""Synchronous, retryable coordination across Markdown, Chroma, and SQLite."""
+"""Synchronous, retryable coordination across Markdown, vectors, and SQLite."""
 
 from dataclasses import dataclass
 from typing import Literal, Protocol, Sequence
 
 from llama_index.core import VectorStoreIndex
 
+from backend.core.contracts import CollectionIdentity
 from backend.core.documents import ChunkProjection
 from backend.persistence.repository import IngestionRepository, IndexState
-from backend.vector_store.chroma_store import ChromaDocumentStore, CollectionIdentity
+from backend.vector_store.contracts import DocumentVectorStore
 from backend.workflows.llamaindex_nodes import markdown_chunk_to_text_node
 
 
@@ -47,7 +48,7 @@ def index_document(
     chunks: Sequence[ChunkProjection],
     identity: CollectionIdentity,
     repository: IngestionRepository,
-    vector_store: ChromaDocumentStore,
+    vector_store: DocumentVectorStore,
     index: VectorStoreIndex,
 ) -> IndexDocumentResult:
     """Index one document, recording partial failures so the next retry starts cleanly."""

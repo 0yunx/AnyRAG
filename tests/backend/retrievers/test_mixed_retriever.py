@@ -26,6 +26,12 @@ from backend.vector_store.contracts import (
 class FakeRepository:
     workspace_id = "default"
 
+    def __init__(self) -> None:
+        self.index_version = 0
+
+    async def retrieval_cache_version(self) -> int:
+        return self.index_version
+
     async def active_physical_ids(self, **kwargs: Any) -> set[str]:
         return set(kwargs["physical_ids"])
 
@@ -116,9 +122,62 @@ class FakeKeywordModel:
 
 
 class FailingKeywordModel:
+    def __init__(self) -> None:
+        self.calls = 0
+
     async def extract_keywords(self, question: str) -> str:
         del question
+        self.calls += 1
         raise RuntimeError("provider unavailable")
+
+
+class FakeRetrievalCache:
+    def __init__(self) -> None:
+        self.value = None
+        self.keys: list[dict[str, object]] = []
+
+    async def get(self, **key: object):
+        self.keys.append(dict(key))
+        return self.value
+
+    async def put(self, result, **key: object) -> None:  # type: ignore[no-untyped-def]
+        self.keys.append(dict(key))
+        self.value = result
+
+
+def test_retrieval_cache_hit_bypasses_models_and_index_version_invalidates() -> None:
+    async def scenario() -> None:
+        repository = FakeRepository()
+        embedding = FakeEmbedding()
+        keyword_model = FakeKeywordModel()
+        cache = FakeRetrievalCache()
+        retriever = MixedRetriever(
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=FakeStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "ent-1"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
+            embedding=embedding,
+            keyword_model=keyword_model,
+            settings=RetrievalSettings(candidate_top_k=3, oversample_factor=1, candidate_cap=3),
+            cache=cache,  # type: ignore[arg-type]
+            embedding_model="embedding-v1",
+            keyword_model_name="keyword-v1",
+        )
+
+        first = await retriever.retrieve(question="How does Azure authentication work?", mode="mix")
+        second = await retriever.retrieve(
+            question="How does Azure authentication work?", mode="mix"
+        )
+        assert second == first
+        assert keyword_model.calls == 1 and len(embedding.calls) == 1
+
+        repository.index_version = 1
+        cache.value = None
+        await retriever.retrieve(question="How does Azure authentication work?", mode="mix")
+        assert keyword_model.calls == 2 and len(embedding.calls) == 2
+        assert cache.keys[-1]["index_version"] == 1
+
+    asyncio.run(scenario())
 
 
 def test_mix_uses_one_keyword_call_one_ordered_embedding_batch_and_all_routes() -> None:
@@ -153,20 +212,28 @@ def test_mix_uses_one_keyword_call_one_ordered_embedding_batch_and_all_routes() 
 def test_mix_keyword_failure_degrades_to_direct_with_diagnostics() -> None:
     async def scenario() -> None:
         embedding = FakeEmbedding()
+        keyword_model = FailingKeywordModel()
+        cache = FakeRetrievalCache()
         retriever = MixedRetriever(
             repository=FakeRepository(),  # type: ignore[arg-type]
             chunk_store=FakeStore("chunk", "chunk-direct"),  # type: ignore[arg-type]
             entity_store=FakeStore("entity", "ent-1"),  # type: ignore[arg-type]
             relation_store=FakeStore("relation", "rel-1"),  # type: ignore[arg-type]
             embedding=embedding,
-            keyword_model=FailingKeywordModel(),
+            keyword_model=keyword_model,
             settings=RetrievalSettings(candidate_top_k=1, oversample_factor=1, candidate_cap=1),
+            cache=cache,  # type: ignore[arg-type]
         )
         result = await retriever.retrieve(question="question", mode="mix")
         assert result.diagnostics.degraded
         assert result.diagnostics.effective_routes == ("direct",)
         assert result.diagnostics.reasons == ("keyword_model:RuntimeError",)
         assert embedding.calls == [("question",)]
+        assert cache.value is None
+
+        await retriever.retrieve(question="question", mode="mix")
+        assert keyword_model.calls == 2
+        assert embedding.calls == [("question",), ("question",)]
 
     asyncio.run(scenario())
 
@@ -230,9 +297,7 @@ def test_graph_aware_expansion_merges_overlap_and_preserves_provenance() -> None
         ) -> GraphNeighborhood:
             ent_a = ActiveGraphEntity("ent-a", "a", "A", "service", "A entity", 2)
             ent_b = ActiveGraphEntity("ent-b", "b", "B", "service", "B entity", 1)
-            neighbor = ActiveGraphRelation(
-                "rel-neighbor", "a", "c", ("uses",), "A uses C", 3, 3
-            )
+            neighbor = ActiveGraphRelation("rel-neighbor", "a", "c", ("uses",), "A uses C", 3, 3)
             seed = ActiveGraphRelation("rel-seed", "a", "b", ("owns",), "A owns B", 2, 3)
             return GraphNeighborhood(
                 seed_entities=(ent_a,) if entity_ids else (),
@@ -292,7 +357,9 @@ def test_graph_aware_expansion_merges_overlap_and_preserves_provenance() -> None
             ("relation", "relation", "rel-seed", "vector", None),
             ("relation", "entity", "ent-a", "expanded", "rel-seed"),
         }
-        assert [(entity.entity_id, entity.origin, entity.expanded_from) for entity in result.entities] == [
+        assert [
+            (entity.entity_id, entity.origin, entity.expanded_from) for entity in result.entities
+        ] == [
             ("ent-a", "vector", ("rel-seed",)),
             ("ent-b", "expanded", ("rel-seed",)),
         ]

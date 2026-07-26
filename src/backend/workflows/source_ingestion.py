@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
+from backend.cache.parser_cache import ParserResultCache
 from backend.core.documents import (
     Chunk,
     ParsedDocument,
@@ -75,7 +76,7 @@ class IngestionService:
     fails before any Publisher mutation.
     """
 
-    __slots__ = ("_loader", "_registry", "_chunker")
+    __slots__ = ("_loader", "_registry", "_chunker", "_parser_cache")
 
     def __init__(
         self,
@@ -83,10 +84,12 @@ class IngestionService:
         loader: SourceLoader,
         registry: ParserResolver,
         chunker: ChunkerPort,
+        parser_cache: ParserResultCache | None = None,
     ) -> None:
         self._loader = loader
         self._registry = registry
         self._chunker = chunker
+        self._parser_cache = parser_cache
 
     @property
     def loader(self) -> SourceLoader:
@@ -119,10 +122,18 @@ class IngestionService:
             raise ValueError("Chunk policy identity must not be blank.")
         return identity
 
+    def close(self) -> None:
+        if self._parser_cache is not None:
+            self._parser_cache.close()
+
     def prepare(self, source_locator: str) -> PreparedSourceSnapshot:
         source = self._loader.load(source_locator)
         parser = self._registry.resolve(source)
-        documents = parser.parse(source)
+        documents = self._parser_cache.get(source, parser) if self._parser_cache else None
+        if documents is None:
+            documents = parser.parse(source)
+            if self._parser_cache:
+                self._parser_cache.put(source, parser, documents)
         prepared_documents = tuple(
             PreparedDocument(
                 document=document,

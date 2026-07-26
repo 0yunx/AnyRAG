@@ -2,17 +2,31 @@
 
 from dataclasses import dataclass, field
 from hashlib import sha256
+import json
 import math
-from typing import Literal, Mapping, Protocol, Sequence, TypeAlias
+from typing import Any, Literal, Mapping, Protocol, Sequence, TypeAlias
 
 from backend.core.contracts import EMBEDDING_DIMENSION, MVP_EMBEDDING_MODEL
 
 VectorKind = Literal["chunk", "entity", "relation"]
 MetadataValue: TypeAlias = str | int | float | bool
+SourceMetadataPolicy = Literal["KEEP", "FIFO"]
+RESERVED_VECTOR_METADATA = {
+    "content",
+    "logical_id",
+    "physical_id",
+    "workspace_id",
+    "source_count",
+    "sources_truncated",
+}
 
 
 class AsyncVectorStoreError(RuntimeError):
     """Base error for project-owned asynchronous vector stores."""
+
+
+class VectorStoreError(RuntimeError):
+    """Base error for the legacy synchronous vector-store port."""
 
 
 class VectorDimensionError(AsyncVectorStoreError):
@@ -81,17 +95,49 @@ class VectorSearchResult:
     metadata: Mapping[str, MetadataValue]
 
 
-def validate_vector(vector: Sequence[float]) -> None:
-    if len(vector) != EMBEDDING_DIMENSION:
+def validate_vector(
+    vector: Sequence[float], *, expected_dimension: int = EMBEDDING_DIMENSION
+) -> None:
+    if len(vector) != expected_dimension:
         raise VectorDimensionError(
-            f"Expected {EMBEDDING_DIMENSION} embedding dimensions, received {len(vector)}."
+            f"Expected {expected_dimension} embedding dimensions, received {len(vector)}."
         )
     if any(not math.isfinite(value) for value in vector):
         raise VectorDimensionError("Embedding vectors must contain only finite values.")
 
 
+def physical_record_id(*, workspace_id: str, record_id: str, revision: str | int) -> str:
+    return f"{workspace_id}:{record_id}:{revision}"
+
+
+def safe_vector_metadata(
+    metadata: Mapping[str, object], *, source_limit: int, source_policy: SourceMetadataPolicy
+) -> dict[str, MetadataValue]:
+    """Normalize the shared payload subset supported by both vector backends."""
+    safe: dict[str, MetadataValue] = {}
+    source_ids_value = metadata.get("source_ids", ())
+    source_ids = (
+        [str(value) for value in source_ids_value]
+        if isinstance(source_ids_value, (list, tuple))
+        else []
+    )
+    selected = source_ids[:source_limit] if source_policy == "KEEP" else source_ids[-source_limit:]
+    if source_ids:
+        safe["source_ids"] = json.dumps(selected, ensure_ascii=True, separators=(",", ":"))
+        safe["source_count"] = len(source_ids)
+        safe["sources_truncated"] = len(selected) < len(source_ids)
+    for key, value in metadata.items():
+        if key == "source_ids" or key in RESERVED_VECTOR_METADATA:
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            safe[key] = value
+    return safe
+
+
 class AsyncVectorStore(Protocol):
     identity: VectorCollectionIdentity
+
+    async def ping(self) -> None: ...
 
     async def upsert(self, records: Sequence[VectorRecord]) -> None: ...
 
@@ -126,3 +172,10 @@ class AsyncVectorStore(Protocol):
 
     async def flush(self) -> None: ...
 
+
+class DocumentVectorStore(Protocol):
+    """Legacy synchronous indexing port retained for rollback compatibility."""
+
+    def delete_document(self, *, document_id: str) -> None: ...
+
+    def as_llamaindex_store(self) -> Any: ...

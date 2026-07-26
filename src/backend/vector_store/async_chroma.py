@@ -2,45 +2,20 @@
 
 import asyncio
 from dataclasses import dataclass
-import json
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence, cast
+from typing import Any, Mapping, Sequence, cast
 
 from backend.vector_store.contracts import (
     AsyncVectorStoreError,
     MetadataValue,
+    SourceMetadataPolicy,
     VectorCollectionCompatibilityError,
     VectorCollectionIdentity,
     VectorRecord,
     VectorSearchResult,
+    safe_vector_metadata,
     validate_vector,
 )
-
-SourceMetadataPolicy = Literal["KEEP", "FIFO"]
-_RESERVED_METADATA = {"logical_id", "workspace_id", "source_count", "sources_truncated"}
-
-
-def _safe_metadata(
-    metadata: Mapping[str, object], *, source_limit: int, source_policy: SourceMetadataPolicy
-) -> dict[str, MetadataValue]:
-    safe: dict[str, MetadataValue] = {}
-    source_ids_value = metadata.get("source_ids", ())
-    source_ids = [str(value) for value in source_ids_value] if isinstance(source_ids_value, (list, tuple)) else []
-    selected = source_ids[:source_limit] if source_policy == "KEEP" else source_ids[-source_limit:]
-    if source_ids:
-        safe["source_ids"] = json.dumps(selected, ensure_ascii=True, separators=(",", ":"))
-        safe["source_count"] = len(source_ids)
-        safe["sources_truncated"] = len(selected) < len(source_ids)
-    for key, value in metadata.items():
-        if key == "source_ids" or key in _RESERVED_METADATA:
-            continue
-        if isinstance(value, (str, int, float, bool)):
-            safe[key] = value
-    return safe
-
-
-def physical_record_id(*, workspace_id: str, record_id: str, revision: str | int) -> str:
-    return f"{workspace_id}:{record_id}:{revision}"
 
 
 @dataclass
@@ -58,17 +33,18 @@ class AsyncChromaVectorStore:
         documents: list[str] = []
         metadatas: list[dict[str, MetadataValue]] = []
         for record in records:
-            validate_vector(record.embedding)
+            validate_vector(
+                record.embedding,
+                expected_dimension=self.identity.embedding_dimension,
+            )
             if not record.record_id or not record.physical_id or not record.workspace_id:
                 raise AsyncVectorStoreError("Vector identity fields must not be blank.")
-            metadata = _safe_metadata(
+            metadata = safe_vector_metadata(
                 record.metadata,
                 source_limit=self.source_metadata_limit,
                 source_policy=self.source_metadata_policy,
             )
-            metadata.update(
-                {"logical_id": record.record_id, "workspace_id": record.workspace_id}
-            )
+            metadata.update({"logical_id": record.record_id, "workspace_id": record.workspace_id})
             ids.append(record.physical_id)
             embeddings.append(list(record.embedding))
             documents.append(record.content)
@@ -116,7 +92,10 @@ class AsyncChromaVectorStore:
         workspace_id: str,
         top_k: int,
     ) -> Sequence[VectorSearchResult]:
-        validate_vector(query_embedding)
+        validate_vector(
+            query_embedding,
+            expected_dimension=self.identity.embedding_dimension,
+        )
         if top_k < 1:
             raise AsyncVectorStoreError("Vector search top_k must be positive.")
         try:
@@ -149,7 +128,10 @@ class AsyncChromaVectorStore:
     ) -> Sequence[VectorSearchResult]:
         if not record_ids:
             return ()
-        validate_vector(query_embedding)
+        validate_vector(
+            query_embedding,
+            expected_dimension=self.identity.embedding_dimension,
+        )
         if top_k < 1:
             raise AsyncVectorStoreError("Vector search top_k must be positive.")
         logical_ids = list(dict.fromkeys(record_ids))
@@ -178,7 +160,9 @@ class AsyncChromaVectorStore:
         except Exception as error:
             raise AsyncVectorStoreError("Chroma vector subset search failed.") from error
 
-    async def _get(self, *, record_ids: Sequence[str], workspace_id: str) -> Sequence[VectorSearchResult]:
+    async def _get(
+        self, *, record_ids: Sequence[str], workspace_id: str
+    ) -> Sequence[VectorSearchResult]:
         if not record_ids:
             return ()
         where: dict[str, object] = {
@@ -188,9 +172,7 @@ class AsyncChromaVectorStore:
             ]
         }
         try:
-            raw = await asyncio.to_thread(
-                self.collection.get, where=where, include=["metadatas"]
-            )
+            raw = await asyncio.to_thread(self.collection.get, where=where, include=["metadatas"])
             return tuple(
                 self._result(physical_id, metadata, 0.0)
                 for physical_id, metadata in zip(
@@ -202,9 +184,7 @@ class AsyncChromaVectorStore:
         except Exception as error:
             raise AsyncVectorStoreError("Chroma vector lookup failed.") from error
 
-    async def get_by_id(
-        self, *, record_id: str, workspace_id: str
-    ) -> VectorSearchResult | None:
+    async def get_by_id(self, *, record_id: str, workspace_id: str) -> VectorSearchResult | None:
         records = await self._get(record_ids=[record_id], workspace_id=workspace_id)
         return records[0] if records else None
 
@@ -227,7 +207,9 @@ class AsyncChromaVectorStore:
                 },
             )
         except Exception as error:
-            raise AsyncVectorStoreError("Chroma could not delete logical vector records.") from error
+            raise AsyncVectorStoreError(
+                "Chroma could not delete logical vector records."
+            ) from error
 
     async def delete_physical_ids(self, physical_ids: Sequence[str]) -> None:
         if not physical_ids:
@@ -235,7 +217,9 @@ class AsyncChromaVectorStore:
         try:
             await asyncio.to_thread(self.collection.delete, ids=list(physical_ids))
         except Exception as error:
-            raise AsyncVectorStoreError("Chroma could not delete physical vector records.") from error
+            raise AsyncVectorStoreError(
+                "Chroma could not delete physical vector records."
+            ) from error
 
     async def flush(self) -> None:
         # Persistent Chroma commits each mutation; the method preserves a portable protocol.

@@ -81,6 +81,149 @@ vector_store.delete_document(document_id=document.document_id)
 index.insert_nodes(nodes)
 ```
 
+## Scenario: Optional Qdrant vectors and fail-open Redis caches
+
+### 1. Scope / Trigger
+
+Use this contract when changing the async vector-store port, Qdrant/Chroma
+selection or migration, parser-result caching, retrieval-result caching, or the
+SQLite transaction that publishes an active generation. Chroma remains the
+default until an operator measures a reason to migrate.
+
+### 2. Signatures
+
+```python
+class AsyncVectorStore(Protocol):
+    identity: VectorCollectionIdentity
+    async def upsert(records: Sequence[VectorRecord]) -> None: ...
+    async def search(*, query_embedding, workspace_id, top_k): ...
+    async def search_subset(*, query_embedding, workspace_id, record_ids, top_k): ...
+    async def get_by_ids(*, record_ids, workspace_id): ...
+    async def delete(*, record_ids, workspace_id) -> None: ...
+    async def delete_physical_ids(physical_ids) -> None: ...
+
+python -m backend.vector_store.migration [--kind all|chunk|entity|relation]
+                                         [--batch-size N] [--dry-run]
+
+workspaces.index_version INTEGER NOT NULL DEFAULT 0
+AsyncGraphRepository.retrieval_cache_version() -> int
+```
+
+`ParserResultCache` wraps a synchronous byte-cache port because preparation is
+synchronous. `RetrievalResultCache` wraps an async byte-cache port. Both use
+versioned JSON codecs; pickle is forbidden.
+
+### 3. Contracts
+
+- `VECTOR_STORE_BACKEND` is `chroma` by default or explicit `qdrant`.
+  `QDRANT_URL` is optional while Chroma runs, required for migration/Qdrant,
+  and Qdrant server 1.16+ is required for collection metadata.
+- Keep one Qdrant collection per `chunk`/`entity`/`relation` vector kind and
+  share it across workspaces. Collection metadata stores schema, vector kind,
+  embedding protocol/model/dimension, and metric.
+- Every point payload contains `workspace_id`, `logical_id`, `physical_id`, and
+  `content`. The first two fields have keyword payload indexes. Every logical
+  search/lookup/delete filter includes `workspace_id`.
+- Qdrant point IDs cannot be arbitrary strings. Map the opaque project
+  `physical_id` deterministically to UUIDv5 and keep the original physical ID
+  in payload. Lookup must paginate and return every matching physical version;
+  do not collapse results by logical ID.
+- Compatible Chroma vectors may be copied in idempotent batches. Missing or
+  mismatched model, dimension, metric, kind, or schema requires the source
+  reindex/re-embedding path. `--dry-run` must not create collections/indexes or
+  write points.
+- Parser-cache keys contain workspace, stable source ID, content hash, parser
+  ID/version, and cache schema. Parsed documents contain source-bound IDs and
+  spans, so identical bytes at different locators must never share a value.
+  Hits reuse parsed documents but always run the current chunker.
+- Retrieval-cache keys contain workspace, normalized question, mode and
+  effective settings, embedding/keyword model identities, cache schema, and
+  authoritative `workspaces.index_version`. Final LLM answers are not cached.
+- Retrieval results with `diagnostics.degraded=True` are not cached. The next
+  request must retry transient keyword-model, vector-route, graph-expansion, or
+  active-pointer failures instead of replaying degradation until TTL expiry.
+- Successful generation/source-generation publication increments
+  `index_version` in the same fenced SQL transaction that changes active
+  visibility. Never rely on Redis key deletion for correctness; old keys age
+  out by TTL.
+- `REDIS_CACHE_ENABLED=false` is the default. Redis connection, timeout, and
+  malformed-value failures are misses/no-ops. Enforce TTL and per-entry byte
+  limits in code; bound total capacity with deployment `maxmemory` and an
+  eviction policy, never application `CONFIG SET`.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| Qdrant collection vector config/metadata/index differs | startup `VectorCollectionCompatibilityError`; serve no traffic |
+| blank identity, non-finite/wrong-dimension vector | reject before adapter call |
+| Qdrant transport/write/query failure | safe `AsyncVectorStoreError` with chained cause |
+| incompatible or metadata-less Chroma source | migration refuses before target point writes; instruct source rebuild |
+| Redis unavailable, timeout, corrupt JSON, wrong cache schema | cache miss/no-op; execute authoritative path |
+| serialized cache entry exceeds configured cap | skip read/write; execute authoritative path |
+| retrieval diagnostics are degraded | return the current result but skip cache write |
+| failed/unpublished generation | do not advance workspace index version |
+| committed update or tombstone | advance workspace index version exactly once in the publish transaction |
+
+### 5. Good / Base / Bad Cases
+
+- Good: validate/copy compatible Chroma vectors, verify counts, then explicitly
+  change the runtime backend; rollback only changes configuration back.
+- Base: Chroma + disabled Redis behaves exactly as the historical runtime and
+  creates no Redis/Qdrant connections.
+- Good: Redis is offline during deletion; SQLite still advances the workspace
+  version, so recovered Redis cannot serve the old cached candidate key.
+- Good: two source paths contain identical bytes; their stable source IDs select
+  separate parser-cache entries and preserve document/span provenance.
+- Bad: automatically switch backends, use a sentinel Qdrant metadata point,
+  cache chunks/final answers, delete cache keys by scan, or dedupe Qdrant
+  readback by logical ID. Also bad: cache a degraded mixed-retrieval result and
+  extend a transient route outage for the retrieval TTL.
+
+### 6. Tests Required
+
+- Qdrant local-client tests: batch upsert/update, workspace and subset filters,
+  multiple physical versions per logical ID, lookup, logical/physical delete,
+  dimension checks, metadata compatibility, and builder index calls.
+- Real local Chroma-to-Qdrant test: export embeddings/documents/payloads in
+  multiple batches and verify physical IDs at the target.
+- Migration tests: dry-run does not mutate, identity mismatch fails before
+  reads/writes, empty batches stop safely, and repeat upsert is restart-safe.
+- Cache tests: workspace/source/parser/model/parameter/version key isolation,
+  identical-content source isolation, nested domain JSON round-trip, degraded
+  result bypass, TTL/size bounds, corruption, and Redis fail-open.
+- Migration-backed repository tests: failed publish leaves `index_version`
+  unchanged; update and tombstone each increment once.
+- Full Ruff, mypy, pytest, and Alembic `head -> previous -> head` round trip.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: Redis was down during delete, so this stale key may revive later.
+await redis.delete(f"workspace:{workspace_id}:queries:*")
+
+# Correct: visibility and invalidation share the authoritative SQL transaction.
+source.active_source_generation_id = generation.source_generation_id
+workspace.index_version += 1
+
+# Wrong: a transient route failure remains readable until the cache TTL.
+await retrieval_cache.put(result, **key_parts)  # result.diagnostics.degraded
+
+# Correct: return degraded diagnostics, but let the next request retry.
+if not result.diagnostics.degraded:
+    await retrieval_cache.put(result, **key_parts)
+
+# Wrong: arbitrary strings are not valid Qdrant point IDs.
+PointStruct(id=record.physical_id, ...)
+
+# Correct: stable UUID point ID plus lossless project identity in payload.
+PointStruct(
+    id=qdrant_point_id(record.physical_id),
+    payload={"physical_id": record.physical_id, "workspace_id": record.workspace_id},
+    ...,
+)
+```
+
 ## 8. Scenario: Explicit persistent-indexing implementation
 
 ### 1. Scope / Trigger

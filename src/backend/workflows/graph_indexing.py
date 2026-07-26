@@ -25,8 +25,12 @@ from backend.persistence.graph_repository import (
     VectorManifestEntry,
     VectorTombstone,
 )
-from backend.vector_store.async_chroma import physical_record_id
-from backend.vector_store.contracts import AsyncVectorStore, VectorKind, VectorRecord
+from backend.vector_store.contracts import (
+    AsyncVectorStore,
+    VectorKind,
+    VectorRecord,
+    physical_record_id,
+)
 from backend.workflows.graph_aggregation import (
     SummaryFunction,
     SummaryPolicy,

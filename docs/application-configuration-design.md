@@ -55,6 +55,17 @@ class AppSettings:
 | `CHUNK_OVERLAP_TOKENS` | token overlap for oversized block windows | integer `0..CHUNK_MAX_TOKENS-1`; default `100` |
 | `CHROMA_PERSIST_DIRECTORY` | local persistent Chroma location | non-empty relative/absolute writable path; never request input |
 | `SQLITE_DATABASE_URL` | SQLite metadata database location | `sqlite:///...` URL only |
+| `VECTOR_STORE_BACKEND` | runtime vector adapter | `chroma` or `qdrant`; default `chroma` |
+| `QDRANT_URL` | optional migration/runtime endpoint | absolute HTTP(S) URL; required only for migration or Qdrant runtime |
+| `QDRANT_API_KEY` | optional Qdrant secret | never log/return |
+| `QDRANT_TIMEOUT_SECONDS` | Qdrant operation timeout | integer `1..300`; default `10` |
+| `REDIS_CACHE_ENABLED` | enable parser and retrieval caches | boolean; default `false` |
+| `REDIS_URL` | optional Redis endpoint | absolute `redis://` or `rediss://`; required when cache is enabled |
+| `REDIS_SOCKET_TIMEOUT_SECONDS` | fail-open Redis timeout | integer `1..30`; default `2` |
+| `REDIS_PARSER_TTL_SECONDS` | parser-result TTL | integer `60..2592000`; default `604800` |
+| `REDIS_RETRIEVAL_TTL_SECONDS` | retrieval-candidate TTL | integer `1..86400`; default `300` |
+| `REDIS_PARSER_MAX_ENTRY_BYTES` | parser-result entry cap | integer `1024..67108864`; default `8388608` |
+| `REDIS_RETRIEVAL_MAX_ENTRY_BYTES` | retrieval-result entry cap | integer `1024..16777216`; default `2097152` |
 | `INVOCATION_LOG_DIRECTORY` | local sensitive invocation JSON root | optional non-blank path; default `data/logs`; never request input |
 | `LOCAL_RERANKER_ENABLED` | allow the local BAAI reranker in query fallback | boolean; default `false` |
 | `LOCAL_RERANKER_MODEL_PATH` | local publication root containing `current.json` and immutable versions | local path; never request input |
@@ -72,6 +83,12 @@ The two graph context caps must sum to less than `10,800`, leaving room in the
 12,000-token server input limit after the 1,200-token answer reservation.
 Unused graph allowance flows to source chunks; clients cannot raise these
 server-owned limits.
+
+Qdrant and Redis settings are validated without connecting at settings-load
+time. Chroma remains required as the default and as the source for migration.
+Redis is a disposable fail-open cache; total capacity is controlled by the
+deployment's bounded `maxmemory` and eviction policy, not by application-side
+`CONFIG SET` calls.
 
 `data/documents/` is intentionally absent: the Markdown source root is a fixed project contract, not deployment configuration. Chroma and SQLite paths are `.env` settings so different local/deployment volumes can be selected without source edits.
 

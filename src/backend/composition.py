@@ -3,9 +3,10 @@ The sole runtime boundary that reads `.env` and constructs infrastructure settin
 这个模块负责读取 `.env` 文件并构建基础设施设置。
 """
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from backend.agents.rag_agent import AgentChatWorkflow
     from backend.extractors.openai_compatible import OpenAICompatibleDescriptionSummarizer
     from backend.persistence.graph_repository import AsyncGraphRepository
-    from backend.vector_store.async_chroma import AsyncChromaVectorStore
+    from backend.vector_store.contracts import AsyncVectorStore
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
     from backend.rerankers.local_installer import LocalRerankerManager
@@ -63,6 +64,25 @@ class StorageSettings:
 
     chroma_persist_directory: Path
     sqlite_database_url: str
+    vector_backend: Literal["chroma", "qdrant"]
+    qdrant_url: str | None
+    qdrant_api_key: str | None = field(repr=False)
+    qdrant_timeout_seconds: int
+
+
+@dataclass(frozen=True)
+class CacheSettings:
+    """Optional disposable Redis cache settings."""
+
+    enabled: bool
+    redis_url: str | None = field(repr=False)
+    socket_timeout_seconds: int
+    parser_ttl_seconds: int
+    retrieval_ttl_seconds: int
+    parser_max_entry_bytes: int
+    retrieval_max_entry_bytes: int
+    parser_schema_version: str = "parser-cache-v1"
+    retrieval_schema_version: str = "retrieval-cache-v1"
 
 
 @dataclass(frozen=True)
@@ -98,7 +118,7 @@ class GraphSettings:
     relation_collection: str
     extraction_concurrency: int
     source_metadata_limit: int
-    source_metadata_policy: str
+    source_metadata_policy: Literal["KEEP", "FIFO"]
     candidate_top_k: int
     candidate_cap: int
     chunk_score_threshold: float | None
@@ -135,6 +155,7 @@ class AppSettings:
     embedding: EmbeddingSettings
     chunking: ChunkingSettings
     storage: StorageSettings
+    cache: CacheSettings
     llm: LlmSettings
     rerank: RerankSettings
     invocation_log: InvocationLogSettings
@@ -165,9 +186,9 @@ class ChatDependencies:
 @dataclass(frozen=True)
 class GraphDependencies:
     repository: "AsyncGraphRepository"
-    chunk_store: "AsyncChromaVectorStore"
-    entity_store: "AsyncChromaVectorStore"
-    relation_store: "AsyncChromaVectorStore"
+    chunk_store: "AsyncVectorStore"
+    entity_store: "AsyncVectorStore"
+    relation_store: "AsyncVectorStore"
     retrieve_rag: "RetrieveRagWorkflow"
     answer_rag: "MixedAnswerWorkflow"
     extractor: "RetryingCachedGraphExtractor"
@@ -178,6 +199,7 @@ class GraphDependencies:
     embedding_health: Callable[[], Awaitable[None]]
     llm_health: Callable[[], Awaitable[None]]
     reranker_health: Callable[[], Awaitable[None]]
+    close_infrastructure: Callable[[], Awaitable[None]]
 
 
 def _required(environment: Mapping[str, str], name: str) -> str:
@@ -191,6 +213,19 @@ def _validate_base_url(value: str, *, name: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme != "https" or not parsed.netloc:
         raise RagConfigurationError(f"{name} must be an absolute HTTPS URL.")
+    return value
+
+
+def _validate_service_url(
+    value: str,
+    *,
+    name: str,
+    schemes: set[str],
+) -> str:
+    parsed = urlparse(value)
+    if parsed.scheme not in schemes or not parsed.netloc:
+        expected = " or ".join(f"{scheme}://" for scheme in sorted(schemes))
+        raise RagConfigurationError(f"{name} must be an absolute {expected} URL.")
     return value
 
 
@@ -285,6 +320,91 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     sqlite_database_url = _required(environment, "SQLITE_DATABASE_URL")
     if not sqlite_database_url.startswith("sqlite:///"):
         raise RagConfigurationError("SQLITE_DATABASE_URL must use the sqlite:/// scheme.")
+    raw_vector_backend = environment.get("VECTOR_STORE_BACKEND", "chroma").strip().casefold()
+    if raw_vector_backend not in {"chroma", "qdrant"}:
+        raise RagConfigurationError("VECTOR_STORE_BACKEND must be chroma or qdrant.")
+    vector_backend: Literal["chroma", "qdrant"] = (
+        "qdrant" if raw_vector_backend == "qdrant" else "chroma"
+    )
+    raw_qdrant_url = environment.get("QDRANT_URL", "").strip()
+    qdrant_url = (
+        _validate_service_url(
+            raw_qdrant_url,
+            name="QDRANT_URL",
+            schemes={"http", "https"},
+        )
+        if raw_qdrant_url
+        else None
+    )
+    if vector_backend == "qdrant" and qdrant_url is None:
+        raise RagConfigurationError("QDRANT_URL is required when Qdrant is selected.")
+    raw_qdrant_api_key = environment.get("QDRANT_API_KEY", "").strip()
+    storage = StorageSettings(
+        chroma_persist_directory=chroma_path,
+        sqlite_database_url=sqlite_database_url,
+        vector_backend=vector_backend,
+        qdrant_url=qdrant_url,
+        qdrant_api_key=raw_qdrant_api_key or None,
+        qdrant_timeout_seconds=_defaulted_int(
+            environment,
+            name="QDRANT_TIMEOUT_SECONDS",
+            default=10,
+            minimum=1,
+            maximum=300,
+        ),
+    )
+    cache_enabled = _boolean(environment, "REDIS_CACHE_ENABLED")
+    raw_redis_url = environment.get("REDIS_URL", "").strip()
+    redis_url = (
+        _validate_service_url(
+            raw_redis_url,
+            name="REDIS_URL",
+            schemes={"redis", "rediss"},
+        )
+        if raw_redis_url
+        else None
+    )
+    if cache_enabled and redis_url is None:
+        raise RagConfigurationError("REDIS_URL is required when Redis caching is enabled.")
+    cache = CacheSettings(
+        enabled=cache_enabled,
+        redis_url=redis_url,
+        socket_timeout_seconds=_defaulted_int(
+            environment,
+            name="REDIS_SOCKET_TIMEOUT_SECONDS",
+            default=2,
+            minimum=1,
+            maximum=30,
+        ),
+        parser_ttl_seconds=_defaulted_int(
+            environment,
+            name="REDIS_PARSER_TTL_SECONDS",
+            default=604800,
+            minimum=60,
+            maximum=2592000,
+        ),
+        retrieval_ttl_seconds=_defaulted_int(
+            environment,
+            name="REDIS_RETRIEVAL_TTL_SECONDS",
+            default=300,
+            minimum=1,
+            maximum=86400,
+        ),
+        parser_max_entry_bytes=_defaulted_int(
+            environment,
+            name="REDIS_PARSER_MAX_ENTRY_BYTES",
+            default=8388608,
+            minimum=1024,
+            maximum=67108864,
+        ),
+        retrieval_max_entry_bytes=_defaulted_int(
+            environment,
+            name="REDIS_RETRIEVAL_MAX_ENTRY_BYTES",
+            default=2097152,
+            minimum=1024,
+            maximum=16777216,
+        ),
+    )
     llm = LlmSettings(
         api_key=_required(environment, "LLM_API_KEY"),
         base_url=_validate_base_url(_required(environment, "LLM_BASE_URL"), name="LLM_BASE_URL"),
@@ -303,9 +423,14 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     workspace_id = environment.get("WORKSPACE_ID", "default").strip()
     if not workspace_id:
         raise RagConfigurationError("WORKSPACE_ID must not be empty.")
-    source_metadata_policy = environment.get("GRAPH_SOURCE_METADATA_POLICY", "KEEP").upper()
-    if source_metadata_policy not in {"KEEP", "FIFO"}:
+    raw_source_metadata_policy = environment.get(
+        "GRAPH_SOURCE_METADATA_POLICY", "KEEP"
+    ).upper()
+    if raw_source_metadata_policy not in {"KEEP", "FIFO"}:
         raise RagConfigurationError("GRAPH_SOURCE_METADATA_POLICY must be KEEP or FIFO.")
+    source_metadata_policy: Literal["KEEP", "FIFO"] = (
+        "FIFO" if raw_source_metadata_policy == "FIFO" else "KEEP"
+    )
     raw_related_chunk_selection = (
         environment.get("GRAPH_RELATED_CHUNK_SELECTION", "VECTOR").strip().upper()
     )
@@ -398,7 +523,8 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     return AppSettings(
         embedding=embedding,
         chunking=chunking,
-        storage=StorageSettings(chroma_path, sqlite_database_url),
+        storage=storage,
+        cache=cache,
         llm=llm,
         rerank=rerank,
         invocation_log=InvocationLogSettings(Path(invocation_log_value)),
@@ -445,6 +571,22 @@ def build_indexing_dependencies() -> IndexingDependencies:
         document_root = (
             document_root / sha256(settings.graph.workspace_id.encode("utf-8")).hexdigest()[:16]
         )
+    parser_cache = None
+    if settings.cache.enabled:
+        from backend.cache.parser_cache import ParserResultCache
+        from backend.cache.redis_backend import build_sync_redis_cache
+
+        if settings.cache.redis_url is None:
+            raise RagConfigurationError("REDIS_URL is required when Redis caching is enabled.")
+        parser_cache = ParserResultCache(
+            backend=build_sync_redis_cache(
+                url=settings.cache.redis_url,
+                socket_timeout_seconds=settings.cache.socket_timeout_seconds,
+            ),
+            schema_version=settings.cache.parser_schema_version,
+            ttl_seconds=settings.cache.parser_ttl_seconds,
+            max_entry_bytes=settings.cache.parser_max_entry_bytes,
+        )
     ingestion_service = IngestionService(
         loader=SourceFileLoader(
             workspace_id=settings.graph.workspace_id,
@@ -452,6 +594,7 @@ def build_indexing_dependencies() -> IndexingDependencies:
         ),
         registry=ParserRegistry((MarkdownParser(), PdfParser(), CsvParser())),
         chunker=document_chunker,
+        parser_cache=parser_cache,
     )
     return IndexingDependencies(
         settings=settings,
@@ -521,8 +664,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     from backend.rerankers.fallback import FallbackReranker, LocalBgeReranker
     from backend.rerankers.local_installer import LocalRerankerManager, SecureLocalRerankerInstaller
     from backend.retrievers.mixed_retriever import MixedRetriever, RetrievalSettings
-    from backend.vector_store.async_chroma import build_async_chroma_store
-    from backend.vector_store.contracts import VectorCollectionIdentity
+    from backend.vector_store.contracts import AsyncVectorStore, VectorCollectionIdentity
     from backend.workflows.context_budget import ContextBudgeter
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
@@ -539,35 +681,74 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         settings.storage.sqlite_database_url,
         workspace_id=settings.graph.workspace_id,
     )
-    store_kwargs = {
-        "persist_directory": settings.storage.chroma_persist_directory,
-        "source_metadata_limit": settings.graph.source_metadata_limit,
-        "source_metadata_policy": settings.graph.source_metadata_policy,
-    }
-    chunk_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(
+    identities = (
+        VectorCollectionIdentity(
             settings.graph.chunk_collection,
             "chunk",
             schema_version="source-vector-v1",
         ),
-        **store_kwargs,  # type: ignore[arg-type]
-    )
-    entity_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(
+        VectorCollectionIdentity(
             settings.graph.entity_collection,
             "entity",
             schema_version="source-vector-v1",
         ),
-        **store_kwargs,  # type: ignore[arg-type]
-    )
-    relation_store = build_async_chroma_store(
-        identity=VectorCollectionIdentity(
+        VectorCollectionIdentity(
             settings.graph.relation_collection,
             "relation",
             schema_version="source-vector-v1",
         ),
-        **store_kwargs,  # type: ignore[arg-type]
     )
+    infrastructure_closers: list[Callable[[], Awaitable[None]]] = []
+    stores: tuple[AsyncVectorStore, AsyncVectorStore, AsyncVectorStore]
+    if settings.storage.vector_backend == "qdrant":
+        from qdrant_client import QdrantClient
+
+        from backend.vector_store.qdrant_store import build_qdrant_store
+
+        if settings.storage.qdrant_url is None:
+            raise RagConfigurationError("QDRANT_URL is required when Qdrant is selected.")
+        qdrant_client = QdrantClient(
+            url=settings.storage.qdrant_url,
+            api_key=settings.storage.qdrant_api_key,
+            timeout=settings.storage.qdrant_timeout_seconds,
+            check_compatibility=True,
+        )
+        def build_qdrant(identity: VectorCollectionIdentity) -> AsyncVectorStore:
+            return build_qdrant_store(
+                identity=identity,
+                client=qdrant_client,
+                timeout_seconds=settings.storage.qdrant_timeout_seconds,
+                source_metadata_limit=settings.graph.source_metadata_limit,
+                source_metadata_policy=settings.graph.source_metadata_policy,
+            )
+
+        stores = (
+            build_qdrant(identities[0]),
+            build_qdrant(identities[1]),
+            build_qdrant(identities[2]),
+        )
+
+        async def close_qdrant() -> None:
+            await asyncio.to_thread(qdrant_client.close)
+
+        infrastructure_closers.append(close_qdrant)
+    else:
+        from backend.vector_store.async_chroma import build_async_chroma_store
+
+        def build_chroma(identity: VectorCollectionIdentity) -> AsyncVectorStore:
+            return build_async_chroma_store(
+                persist_directory=settings.storage.chroma_persist_directory,
+                identity=identity,
+                source_metadata_limit=settings.graph.source_metadata_limit,
+                source_metadata_policy=settings.graph.source_metadata_policy,
+            )
+
+        stores = (
+            build_chroma(identities[0]),
+            build_chroma(identities[1]),
+            build_chroma(identities[2]),
+        )
+    chunk_store, entity_store, relation_store = stores
     gc_runner = GraphGcRunner(
         repository=repository,
         stores={
@@ -588,6 +769,23 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
     )
     embedding = build_async_embedding_client(settings.embedding)
     summarizer = OpenAICompatibleDescriptionSummarizer(settings.llm, cache=llm_cache)
+    retrieval_cache = None
+    if settings.cache.enabled:
+        from backend.cache.redis_backend import build_async_redis_cache
+        from backend.cache.retrieval_cache import RetrievalResultCache
+
+        if settings.cache.redis_url is None:
+            raise RagConfigurationError("REDIS_URL is required when Redis caching is enabled.")
+        retrieval_cache = RetrievalResultCache(
+            backend=build_async_redis_cache(
+                url=settings.cache.redis_url,
+                socket_timeout_seconds=settings.cache.socket_timeout_seconds,
+            ),
+            schema_version=settings.cache.retrieval_schema_version,
+            ttl_seconds=settings.cache.retrieval_ttl_seconds,
+            max_entry_bytes=settings.cache.retrieval_max_entry_bytes,
+        )
+        infrastructure_closers.append(retrieval_cache.close)
     retriever = MixedRetriever(
         repository=repository,
         chunk_store=chunk_store,
@@ -604,6 +802,9 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             graph_aware_enabled=settings.graph.aware_retrieval_enabled,
             related_chunk_selection=settings.graph.related_chunk_selection,
         ),
+        cache=retrieval_cache,
+        embedding_model=settings.embedding.model,
+        keyword_model_name=settings.llm.model,
     )
     local = (
         LocalBgeReranker(
@@ -694,6 +895,10 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             tombstone=tombstone,
         )
 
+    async def close_infrastructure() -> None:
+        for close in reversed(infrastructure_closers):
+            await close()
+
     return GraphDependencies(
         repository=repository,
         chunk_store=chunk_store,
@@ -709,4 +914,5 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         embedding_health=embedding_health,
         llm_health=llm_provider_probe.check,
         reranker_health=reranker_health,
+        close_infrastructure=close_infrastructure,
     )

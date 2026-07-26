@@ -560,12 +560,46 @@ class AsyncGraphRepository:
         try:
             async with self._sessions.begin() as session:
                 if await session.get(Workspace, self.workspace_id) is None:
-                    session.add(Workspace(workspace_id=self.workspace_id, created_at=now))
+                    session.add(
+                        Workspace(
+                            workspace_id=self.workspace_id,
+                            index_version=0,
+                            created_at=now,
+                        )
+                    )
         except IntegrityError:
             # A concurrent creator won the unique-key race; the workspace now exists.
             return
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not initialize the workspace.") from error
+
+    async def retrieval_cache_version(self) -> int:
+        await self.ensure_workspace()
+        try:
+            async with self._sessions() as session:
+                version = await session.scalar(
+                    select(Workspace.index_version).where(
+                        Workspace.workspace_id == self.workspace_id
+                    )
+                )
+                if version is None:
+                    raise GraphMetadataStoreError("The workspace cache version is unavailable.")
+                return int(version)
+        except GraphMetadataStoreError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError(
+                "SQL could not read the workspace cache version."
+            ) from error
+
+    async def _advance_retrieval_cache_version(self, session: AsyncSession) -> None:
+        result = await session.execute(
+            update(Workspace)
+            .where(Workspace.workspace_id == self.workspace_id)
+            .values(index_version=Workspace.index_version + 1)
+        )
+        if _rowcount(result) != 1:
+            raise GraphMetadataStoreError("The workspace cache version could not advance.")
 
     async def current_document_state(self, document_id: str) -> ActiveDocumentState:
         try:
@@ -696,9 +730,7 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read source metadata.") from error
 
-    async def active_source_diagnostics(
-        self, source_id: str
-    ) -> tuple[ParseDiagnostic, ...]:
+    async def active_source_diagnostics(self, source_id: str) -> tuple[ParseDiagnostic, ...]:
         """Read ordered diagnostics belonging to the active source generation."""
         try:
             async with self._sessions() as session:
@@ -1438,6 +1470,7 @@ class AsyncGraphRepository:
                 row.state = "COMMITTED"
                 row.updated_at = now
                 row.committed_at = now
+                await self._advance_retrieval_cache_version(session)
             return GenerationSnapshot(
                 generation.generation_id,
                 generation.document_id,
@@ -1879,8 +1912,7 @@ class AsyncGraphRepository:
                     update(SourceGeneration)
                     .where(
                         SourceGeneration.workspace_id == self.workspace_id,
-                        SourceGeneration.source_generation_id
-                        == generation.source_generation_id,
+                        SourceGeneration.source_generation_id == generation.source_generation_id,
                         SourceGeneration.fencing_token == generation.fencing_token,
                         SourceGeneration.state == "VECTOR_WRITTEN",
                     )
@@ -2229,8 +2261,7 @@ class AsyncGraphRepository:
         if pointer is None or pointer.source_generation_id is None:
             return False
         owner_generation = await session.scalar(
-            select(SourceGeneration.source_generation_id)
-            .where(
+            select(SourceGeneration.source_generation_id).where(
                 SourceGeneration.workspace_id == self.workspace_id,
                 SourceGeneration.source_generation_id == pointer.source_generation_id,
             )
@@ -2359,9 +2390,7 @@ class AsyncGraphRepository:
                     for kind, logical_id in (*pointer_keys, *tombstone_keys)
                     if kind in ("entity", "relation")
                 }
-                graph_baseline_keys = {
-                    (item.kind, item.logical_id) for item in graph_baseline
-                }
+                graph_baseline_keys = {(item.kind, item.logical_id) for item in graph_baseline}
                 pointer_counts = {
                     kind: sum(pointer.kind == kind for pointer in pointers)
                     for kind in ("chunk", "entity", "relation")
@@ -2484,6 +2513,7 @@ class AsyncGraphRepository:
                 row.state = "COMMITTED"
                 row.updated_at = now
                 row.committed_at = now
+                await self._advance_retrieval_cache_version(session)
             return SourceGenerationSnapshot(
                 generation.source_generation_id,
                 generation.source_id,
@@ -2611,8 +2641,7 @@ class AsyncGraphRepository:
                                 or_(
                                     SourceLease.lease_id.is_(None),
                                     SourceLease.expires_at <= now,
-                                    SourceLease.fencing_token
-                                    != SourceGeneration.fencing_token,
+                                    SourceLease.fencing_token != SourceGeneration.fencing_token,
                                 ),
                             )
                             .order_by(SourceGeneration.updated_at)
@@ -3617,18 +3646,14 @@ class AsyncGraphRepository:
             return ()
         try:
             async with self._sessions() as session:
-                statement = select(ChunkRecord).where(
-                    ChunkRecord.chunk_id.in_(tuple(chunk_ids))
-                )
+                statement = select(ChunkRecord).where(ChunkRecord.chunk_id.in_(tuple(chunk_ids)))
                 legacy_statement, source_statement = _active_chunk_owner_statements(
                     statement,
                     workspace_id=self.workspace_id,
                 )
                 legacy_rows = tuple(await session.scalars(legacy_statement))
                 source_rows = tuple(await session.scalars(source_statement))
-                rows_by_pk = {
-                    row.chunk_pk: row for row in (*legacy_rows, *source_rows)
-                }
+                rows_by_pk = {row.chunk_pk: row for row in (*legacy_rows, *source_rows)}
                 rows = sorted(
                     rows_by_pk.values(),
                     key=lambda row: (
@@ -3990,6 +4015,7 @@ class AsyncGraphRepository:
                     VectorPointer.physical_id.in_(tuple(physical_ids)),
                 )
                 if kind == "chunk":
+
                     def legacy_chunk_statement() -> Select[Any]:
                         return (
                             select(VectorPointer.physical_id)
@@ -4003,10 +4029,7 @@ class AsyncGraphRepository:
                                 DocumentState,
                                 (DocumentState.workspace_id == ChunkRecord.workspace_id)
                                 & (DocumentState.document_id == ChunkRecord.document_id)
-                                & (
-                                    DocumentState.active_generation_id
-                                    == ChunkRecord.generation_id
-                                ),
+                                & (DocumentState.active_generation_id == ChunkRecord.generation_id),
                             )
                             .where(
                                 *pointer_filter,
@@ -4212,6 +4235,7 @@ class AsyncGraphRepository:
 
         try:
             async with self._sessions() as session:
+
                 async def load_entities(
                     *criteria: ColumnElement[bool],
                 ) -> list[EntityRecord]:
@@ -4231,16 +4255,12 @@ class AsyncGraphRepository:
                     return list(rows.values())
 
                 seed_entity_rows = (
-                    await load_entities(
-                        EntityRecord.entity_id.in_(ordered_entity_ids)
-                    )
+                    await load_entities(EntityRecord.entity_id.in_(ordered_entity_ids))
                     if ordered_entity_ids
                     else []
                 )
                 seed_relation_rows = (
-                    await load_relations(
-                        RelationRecord.relation_id.in_(ordered_relation_ids)
-                    )
+                    await load_relations(RelationRecord.relation_id.in_(ordered_relation_ids))
                     if ordered_relation_ids
                     else []
                 )
@@ -4280,9 +4300,7 @@ class AsyncGraphRepository:
                     else []
                 )
                 endpoint_entity_rows = (
-                    await load_entities(
-                        EntityRecord.normalized_name.in_(endpoint_names)
-                    )
+                    await load_entities(EntityRecord.normalized_name.in_(endpoint_names))
                     if endpoint_names
                     else []
                 )

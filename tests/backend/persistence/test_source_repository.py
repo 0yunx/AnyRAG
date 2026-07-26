@@ -227,6 +227,7 @@ def test_source_generation_publish_round_trip(tmp_path: Path) -> None:
         repository = AsyncGraphRepository(database_url)
         try:
             assert (await repository.current_source_state("src-1")).status is None
+            assert await repository.retrieval_cache_version() == 0
 
             grant = await repository.acquire_source_lease(source_id="src-1", owner_id="worker-a")
             generation = await repository.begin_source_generation(
@@ -250,6 +251,7 @@ def test_source_generation_publish_round_trip(tmp_path: Path) -> None:
                 await repository.publish_source_generation(
                     grant=grant, generation=generation, pointers=()
                 )
+            assert await repository.retrieval_cache_version() == 0
 
             vector_written = await repository.transition_source_generation(
                 generation=generation,
@@ -262,6 +264,7 @@ def test_source_generation_publish_round_trip(tmp_path: Path) -> None:
                 grant=grant, generation=vector_written, pointers=()
             )
             assert committed.state == "COMMITTED"
+            assert await repository.retrieval_cache_version() == 1
 
             indexed = await repository.current_source_state("src-1")
             assert indexed.status == "indexed"
@@ -430,22 +433,14 @@ def test_manifest_restage_retains_retry_vectors_until_publish_gc(tmp_path: Path)
     async def scenario() -> None:
         repository = AsyncGraphRepository(database_url)
         try:
-            grant = await repository.acquire_source_lease(
-                source_id="src-1", owner_id="worker-a"
-            )
+            grant = await repository.acquire_source_lease(source_id="src-1", owner_id="worker-a")
             generation = await repository.begin_source_generation(
                 **_begin(grant, source_generation_id="sgen-retry")
             )
-            chunks = (
-                _chunk(chunk_id="current-chunk", chunk_index=0, text="Current text."),
-            )
+            chunks = (_chunk(chunk_id="current-chunk", chunk_index=0, text="Current text."),)
             await _stage_source_snapshot(repository, generation, chunks)
-            current = VectorManifestEntry(
-                "chunk", "current-chunk", "physical-current"
-            )
-            retry_only = VectorManifestEntry(
-                "chunk", "retry-only-chunk", "physical-retry-only"
-            )
+            current = VectorManifestEntry("chunk", "current-chunk", "physical-current")
+            retry_only = VectorManifestEntry("chunk", "retry-only-chunk", "physical-retry-only")
 
             await repository.stage_source_vector_manifest(
                 generation=generation,
@@ -478,11 +473,7 @@ def test_manifest_restage_retains_retry_vectors_until_publish_gc(tmp_path: Path)
             await repository.publish_source_generation(
                 grant=grant,
                 generation=vector_written,
-                pointers=(
-                    VectorPointerUpdate(
-                        "chunk", "current-chunk", "physical-current", 1
-                    ),
-                ),
+                pointers=(VectorPointerUpdate("chunk", "current-chunk", "physical-current", 1),),
             )
 
             async with repository._sessions() as session:
@@ -490,9 +481,7 @@ def test_manifest_restage_retains_retry_vectors_until_publish_gc(tmp_path: Path)
                     await session.scalars(
                         select(GcJob).where(
                             GcJob.workspace_id == repository.workspace_id,
-                            GcJob.physical_id.in_(
-                                ("physical-current", "physical-retry-only")
-                            ),
+                            GcJob.physical_id.in_(("physical-current", "physical-retry-only")),
                         )
                     )
                 )
@@ -504,9 +493,7 @@ def test_manifest_restage_retains_retry_vectors_until_publish_gc(tmp_path: Path)
                 grant=gc_grant,
                 retention_versions=2,
             )
-            assert [claim.physical_id for claim in claims] == [
-                "physical-retry-only"
-            ]
+            assert [claim.physical_id for claim in claims] == ["physical-retry-only"]
             assert await repository.release_gc_lease(gc_grant)
             assert await repository.release_source_lease(grant)
         finally:
@@ -745,8 +732,7 @@ def test_source_document_title_page_table_and_provenance_round_trip(
                 documents=(replace(prepared, document=pending_document),),
             )
             assert [
-                item.page_number
-                for item in await repository.active_source_diagnostics("src-table")
+                item.page_number for item in await repository.active_source_diagnostics("src-table")
             ] == [3]
 
             async with repository._sessions() as session:
@@ -757,9 +743,7 @@ def test_source_document_title_page_table_and_provenance_round_trip(
                 assert stored_chunk.logical_document_id == "doc-table"
                 assert stored_chunk.contributing_block_ids == '["block-table"]'
                 assert '"page_number":2' in (stored_chunk.source_spans or "")
-                assert '"offset_basis":"parsed_character"' in (
-                    stored_chunk.source_spans or ""
-                )
+                assert '"offset_basis":"parsed_character"' in (stored_chunk.source_spans or "")
         finally:
             await repository.close()
 
@@ -1137,12 +1121,15 @@ def test_source_pointer_transfer_switches_active_retrieval_domain(tmp_path: Path
                     ),
                 ),
             )
-            assert len(
-                await repository.active_entity_evidence(
-                    logical_ids=(legacy_entity_id,),
-                    excluding_document_id="unrelated",
+            assert (
+                len(
+                    await repository.active_entity_evidence(
+                        logical_ids=(legacy_entity_id,),
+                        excluding_document_id="unrelated",
+                    )
                 )
-            ) == 1
+                == 1
+            )
             assert await repository.active_physical_ids(
                 kind="chunk", physical_ids=("vec-legacy",)
             ) == {"vec-legacy"}
@@ -1194,10 +1181,13 @@ def test_source_pointer_transfer_switches_active_retrieval_domain(tmp_path: Path
             assert [(chunk.document_id, chunk.text) for chunk in active_chunks] == [
                 ("doc-source", "Source text.")
             ]
-            assert await repository.active_entity_evidence(
-                logical_ids=(legacy_entity_id,),
-                excluding_document_id="unrelated",
-            ) == ()
+            assert (
+                await repository.active_entity_evidence(
+                    logical_ids=(legacy_entity_id,),
+                    excluding_document_id="unrelated",
+                )
+                == ()
+            )
             assert (await repository.validate_source_pointers(source_id="src-new")).drift_count == 0
 
             assert await repository.release_document_lease(document_grant)
@@ -1387,6 +1377,7 @@ def test_publish_source_generation_tombstones_logical_record(tmp_path: Path) -> 
                 next_state="VECTOR_WRITTEN",
             )
             await repository.publish_source_generation(grant=grant, generation=vw1, pointers=(ptr,))
+            assert await repository.retrieval_cache_version() == 1
             assert await repository.active_physical_ids(kind="chunk", physical_ids=("vec-t1",)) == {
                 "vec-t1"
             }
@@ -1423,6 +1414,7 @@ def test_publish_source_generation_tombstones_logical_record(tmp_path: Path) -> 
                     generation=vw2,
                     pointers=(),
                 )
+            assert await repository.retrieval_cache_version() == 1
 
             tombstone = VectorTombstone(kind="chunk", logical_id="c0")
             committed = await repository.publish_source_generation(
@@ -1433,6 +1425,7 @@ def test_publish_source_generation_tombstones_logical_record(tmp_path: Path) -> 
             )
             assert committed.state == "COMMITTED"
             assert committed.tombstone is True
+            assert await repository.retrieval_cache_version() == 2
             state = await repository.current_source_state("src-t")
             assert state.status == "deleted"
             assert (await repository.validate_source_pointers(source_id="src-t")).drift_count == 0
