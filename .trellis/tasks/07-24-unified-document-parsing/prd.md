@@ -35,12 +35,11 @@
 ## Proposed Delivery Decomposition
 
 1. 统一解析核心与现有 Markdown 兼容迁移；作为首个独立交付，不包含 PDF。
-2. 文本型 PDF 本地解析。
-3. CSV 来源适配。
-4. 数据库连接器、数据源版本与同步游标。
-5. 可选 LlamaParse/托管解析 Adapter。
-6. 扫描 PDF 的 OCR 降级。
-7. 独立图片 OCR 与多模态描述。
+2. 文本型 PDF 与 CSV 格式扩展（联合子任务）。
+3. 数据库连接器、数据源版本与同步游标。
+4. 可选 LlamaParse/托管解析 Adapter。
+5. 扫描 PDF 的 OCR 降级。
+6. 独立图片 OCR 与多模态描述。
 
 ## Acceptance Criteria
 
@@ -61,7 +60,7 @@
 ## Confirmed Decisions
 
 - 首个可实施子任务只覆盖统一解析核心与现有 Markdown 兼容迁移。
-- 文本型 PDF 是紧随其后的独立子任务，用第二种格式验证统一扩展边界。
+- 文本型 PDF 与 CSV 合并为紧随其后的联合子任务，用文件型第二、第三种格式验证统一扩展边界。
 
 ## Notes
 

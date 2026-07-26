@@ -19,7 +19,8 @@
   "pr_url": null,
   "subtasks": [],
   "children": [
-    "07-24-unified-parser-core"
+    "07-24-unified-parser-core",
+    "07-26-text-pdf-parser"
   ],
   "parent": null,
   "relatedFiles": [],
