@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 19
-- **Last Active**: 2026-07-24
+- **Total Sessions**: 20
+- **Last Active**: 2026-07-26
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~638 | Active |
+| `journal-1.md` | ~1558 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 20 | 2026-07-26 | Complete PDF and CSV document support | `214e0f7` | `master` |
 | 19 | 2026-07-24 | LightRAG frontend migration | `341e107` | `master` |
 | 18 | 2026-07-21 | RAG retrieval quality baseline | `5571ce5` | `master` |
 | 17 | 2026-07-21 | Harden Markdown chunking and cleaning | `3bce403` | `master` |

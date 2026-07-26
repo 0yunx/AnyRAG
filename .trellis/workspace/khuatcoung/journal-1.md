@@ -1523,3 +1523,36 @@ publisher landed in session 24 without composition wiring.
   This is the hard-dependency trigger point flagged by Q8 and the last large
   slice before the reindex migration (section 9) and Markdown-boundary removal
   (section 10).
+
+
+## Session 20: Complete PDF and CSV document support
+
+**Date**: 2026-07-26
+**Task**: Complete PDF and CSV document support
+**Branch**: `master`
+
+### Summary
+
+Added unified local PDF and CSV parsing, provenance diagnostics, API and frontend support, evaluation coverage, and review fixes; all quality gates passed.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `214e0f7` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
