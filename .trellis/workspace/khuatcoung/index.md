@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 20
+- **Total Sessions**: 21
 - **Last Active**: 2026-07-26
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~1558 | Active |
+| `journal-1.md` | ~1591 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 21 | 2026-07-26 | Qdrant and Redis storage infrastructure | `1a92ff3` | `master` |
 | 20 | 2026-07-26 | Complete PDF and CSV document support | `214e0f7` | `master` |
 | 19 | 2026-07-24 | LightRAG frontend migration | `341e107` | `master` |
 | 18 | 2026-07-21 | RAG retrieval quality baseline | `5571ce5` | `master` |

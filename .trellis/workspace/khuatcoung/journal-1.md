@@ -1556,3 +1556,36 @@ Added unified local PDF and CSV parsing, provenance diagnostics, API and fronten
 ### Next Steps
 
 - None - task complete
+
+
+## Session 21: Qdrant and Redis storage infrastructure
+
+**Date**: 2026-07-26
+**Task**: Qdrant and Redis storage infrastructure
+**Branch**: `master`
+
+### Summary
+
+Added backend-neutral Chroma/Qdrant selection, resumable migration tooling, optional fail-open Redis parser and retrieval caches, authoritative SQLite cache invalidation, documentation, and regression coverage.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1a92ff3` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
