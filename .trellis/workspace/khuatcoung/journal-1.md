@@ -1589,3 +1589,36 @@ Added backend-neutral Chroma/Qdrant selection, resumable migration tooling, opti
 ### Next Steps
 
 - None - task complete
+
+
+## Session 22: Workspace auth and BGE-M3 hybrid retrieval
+
+**Date**: 2026-07-29
+**Task**: Workspace auth and BGE-M3 hybrid retrieval
+**Branch**: `master`
+
+### Summary
+
+Added static-account JWT workspace isolation, shared local BGE-M3 dense/sparse retrieval, vector-profile migration and rollback, evaluation metrics, and frontend auth/operations support. Full backend, frontend, migration, and offline evaluation gates passed.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3552443` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
