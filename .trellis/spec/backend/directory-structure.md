@@ -17,7 +17,7 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
     ├── retrievers/    Retrieval strategies
     ├── rerankers/     Optional reranking adapters
     ├── prompt/        LangChain Agent prompt templates
-    ├── logging/       Framework-neutral invocation record lifecycle and JSON sink
+    ├── loging/        Framework-neutral invocation record lifecycle and JSON sink
     ├── workflows/     LlamaIndex ingestion/query orchestration
     └── agents/        Optional LangChain agents/tools
     tests/backend/     Mirrors owning module
@@ -38,7 +38,7 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
 - LlamaIndex belongs in workflows. LangChain imports belong in agents except
   `prompt/`, which owns reusable LangChain prompt objects and no Agent loop or
   provider client.
-- `logging/` owns only framework-neutral record contracts and persistence.
+- `loging/` owns only framework-neutral record contracts and persistence.
   LangChain callback imports stay in `agents/`; LlamaIndex stage mapping stays
   in `workflows/`.
 

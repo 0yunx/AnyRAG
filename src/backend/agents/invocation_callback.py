@@ -8,8 +8,8 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, GenerationChunk, LLMResult
 
-from backend.logging import InvocationContext, InvocationLogger, InvocationRun
-from backend.logging.invocation import normalized_tokens
+from backend.loging import InvocationContext, InvocationLogger, InvocationRun
+from backend.loging.invocation import normalized_tokens
 
 _MESSAGE_FIELDS = (
     "content",

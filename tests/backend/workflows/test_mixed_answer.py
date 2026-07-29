@@ -3,7 +3,7 @@
 import asyncio
 
 from backend.core.contracts import QueryOptions
-from backend.logging import InvocationContext
+from backend.loging import InvocationContext
 from backend.persistence.graph_repository import AuthoritativeChunk
 from backend.rerankers import FallbackReranker
 from backend.retrievers.graph_retrieval import GraphMatch

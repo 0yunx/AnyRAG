@@ -1,6 +1,6 @@
 """Local invocation records shared by RAG orchestration owners."""
 
-from backend.logging.invocation import (
+from backend.loging.invocation import (
     InvocationContext,
     InvocationLogger,
     InvocationLogSink,

@@ -43,8 +43,8 @@ from backend.core.contracts import (
 )
 from backend.embeddings.contracts import AsyncEmbeddingRuntime
 from backend.core.documents import DocumentParseError
-from backend.logging import InvocationContext
-from backend.logging.trace_reader import TraceReader
+from backend.loging import InvocationContext
+from backend.loging.trace_reader import TraceReader
 from backend.loaders.document_source import (
     DocumentContentError,
     DocumentMediaMismatchError,

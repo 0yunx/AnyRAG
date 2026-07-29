@@ -5,7 +5,7 @@ from pathlib import Path
 
 from _pytest.logging import LogCaptureFixture
 
-from backend.logging import InvocationContext, InvocationLogger, JsonInvocationLogSink
+from backend.loging import InvocationContext, InvocationLogger, JsonInvocationLogSink
 
 
 def test_json_sink_replaces_started_record_with_utf8_result(tmp_path: Path) -> None:

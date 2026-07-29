@@ -819,7 +819,7 @@ def build_chat_dependencies(
     from pydantic import SecretStr
 
     from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
-    from backend.logging import InvocationLogger, JsonInvocationLogSink
+    from backend.loging import InvocationLogger, JsonInvocationLogSink
 
     indexing = build_indexing_dependencies(settings)
     invocation_logger = InvocationLogger(

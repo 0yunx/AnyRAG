@@ -19,7 +19,7 @@ from backend.core.contracts import (
     RerankerNetworkError,
     RerankerServiceError,
 )
-from backend.logging import InvocationContext, InvocationLogger
+from backend.loging import InvocationContext, InvocationLogger
 
 _NO_MATCH_MESSAGE = "No relevant project source was found for this question."
 _MAX_EXCERPT_LENGTH = 500

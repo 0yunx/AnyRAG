@@ -19,8 +19,8 @@ from backend.core.contracts import (
     RetrievalReport,
 )
 from backend.loaders.document_source import DocumentNotFoundError
-from backend.logging import InvocationContext
-from backend.logging.trace_reader import TraceSummary
+from backend.loging import InvocationContext
+from backend.loging.trace_reader import TraceSummary
 from backend.persistence.graph_repository import ReindexJobSnapshot
 from backend.workflows.document_indexing import IndexDocumentResult
 from backend.workflows.document_library import (

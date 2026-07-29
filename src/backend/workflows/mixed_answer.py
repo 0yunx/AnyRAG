@@ -12,7 +12,7 @@ from backend.core.contracts import (
     RagSource,
     RagSynthesisError,
 )
-from backend.logging import InvocationContext
+from backend.loging import InvocationContext
 from backend.retrievers.mixed_retriever import RetrievedGraphEntity, RetrievedGraphRelation
 from backend.workflows.retrieve_rag import RetrieveRagWorkflow
 

@@ -30,7 +30,7 @@ from backend.core.contracts import (
     VectorRecallItem,
 )
 from backend.core.documents import SourceSpan
-from backend.logging import InvocationContext
+from backend.loging import InvocationContext
 from backend.loaders import markdown_source
 from backend.parsers.csv_parser import CsvParser
 from backend.parsers.markdown_parser import MarkdownParser

@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from backend.logging.trace_reader import TraceReader
+from backend.loging.trace_reader import TraceReader
 
 
 def test_trace_reader_projects_question_sources_stages_and_safe_error(tmp_path: Path) -> None:

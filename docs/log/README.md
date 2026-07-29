@@ -25,7 +25,7 @@ docs/log/                                  # 版本控制中的规范文档
 ├── langchain.md
 └── llamaindex.md
 
-src/backend/logging/                       # 通用记录生命周期与 JSON 写入器
+src/backend/loging/                        # 通用记录生命周期与 JSON 写入器
 src/backend/agents/invocation_callback.py  # LangChain 回调适配
 
 data/logs/                                 # 运行时生成；由 .gitignore 忽略

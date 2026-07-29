@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, LLMResult
 
 from backend.agents.invocation_callback import LangChainInvocationCallback
-from backend.logging import InvocationContext, InvocationLogger
+from backend.loging import InvocationContext, InvocationLogger
 
 
 class MemorySink:

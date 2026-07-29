@@ -13,7 +13,7 @@ from backend.core.contracts import (
     RetrievalReport,
     VectorRecallItem,
 )
-from backend.logging import InvocationContext
+from backend.loging import InvocationContext
 from backend.rerankers import FallbackReranker
 from backend.retrievers.mixed_retriever import (
     DirectRetrievalMethod,

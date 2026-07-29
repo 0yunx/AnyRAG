@@ -12,7 +12,7 @@ from langchain_core.messages import SystemMessage
 
 from backend.agents.rag_agent import AgentChatWorkflow, AgentGroundingError, LangChainAgentRuntime, RagTool
 from backend.core.contracts import QueryOptions, RagAnswer, RagSource
-from backend.logging import InvocationContext, InvocationLogger
+from backend.loging import InvocationContext, InvocationLogger
 from backend.prompt import AGENT_RAG_PROMPT
 
 

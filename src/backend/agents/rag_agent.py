@@ -9,7 +9,7 @@ from langchain_core.tools import tool
 
 from backend.agents.invocation_callback import LangChainInvocationCallback
 from backend.core.contracts import QueryOptions, RagAnswer
-from backend.logging import InvocationContext, InvocationLogger
+from backend.loging import InvocationContext, InvocationLogger
 from backend.prompt import render_agent_system_prompt
 from backend.workflows.rag_answer import AnswerRagWorkflow
 

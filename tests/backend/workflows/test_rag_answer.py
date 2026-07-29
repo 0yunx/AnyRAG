@@ -14,7 +14,7 @@ from llama_index.core.postprocessor.types import BaseNodePostprocessor
 import pytest
 
 from backend.core.contracts import QueryOptions, RerankerNetworkError, RerankerServiceError
-from backend.logging import InvocationContext, InvocationLogger
+from backend.loging import InvocationContext, InvocationLogger
 from backend.workflows.rag_answer import LlamaIndexAnswerWorkflow
 
 
