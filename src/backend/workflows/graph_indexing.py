@@ -6,11 +6,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+import math
 from typing import Literal, Protocol
 
 from backend.core.documents import Chunk, ChunkProjection, PreparedSourceSnapshot
 from backend.core.graph import EntityEvidence, RelationEvidence, stable_hash
-from backend.embeddings.openai_compatible import AsyncEmbeddingClient
+from backend.embeddings.contracts import (
+    AsyncDenseEmbeddingClient,
+    AsyncEmbeddingRuntime,
+    SparseEmbedding,
+)
 from backend.persistence.graph_repository import (
     ActiveDocumentState,
     ActiveSourceState,
@@ -81,7 +86,10 @@ def _collection_identity(stores: Sequence[AsyncVectorStore]) -> str:
         f"{store.identity.kind}:{store.identity.physical_name}:"
         f"{store.identity.schema_version}:"
         f"{store.identity.embedding_model}:{store.identity.embedding_dimension}:"
-        f"{store.identity.metric}"
+        f"{store.identity.metric}:{store.identity.vector_profile}:"
+        f"{store.identity.embedding_revision or ''}:"
+        f"{store.identity.sparse_protocol or ''}:"
+        f"{int(store.identity.dense_normalized)}"
         for store in stores
     )
 
@@ -153,6 +161,50 @@ class _GraphVectorBatch:
     chunk_records: tuple[VectorRecord, ...]
     entity_records: tuple[VectorRecord, ...]
     relation_records: tuple[VectorRecord, ...]
+
+
+async def _validate_v2_vector_payloads(
+    *,
+    workspace_id: str,
+    groups: Sequence[tuple[AsyncVectorStore, Sequence[VectorRecord]]],
+) -> None:
+    for store, records in groups:
+        if store.identity.schema_version != "source-vector-v2" or not records:
+            continue
+        returned = await store.get_by_ids(
+            record_ids=tuple(record.record_id for record in records),
+            workspace_id=workspace_id,
+        )
+        by_physical_id = {item.physical_id: item for item in returned}
+        for record in records:
+            actual = by_physical_id.get(record.physical_id)
+            if actual is None or actual.embedding is None:
+                raise GraphIndexingError("Qdrant v2 vector readback is incomplete.")
+            expected_embedding: Sequence[float] = record.embedding
+            if store.identity.metric == "cosine":
+                norm = math.sqrt(math.fsum(value * value for value in expected_embedding))
+                if norm > 0:
+                    expected_embedding = tuple(value / norm for value in expected_embedding)
+            if len(actual.embedding) != len(expected_embedding) or any(
+                not math.isclose(left, right, rel_tol=1e-6, abs_tol=1e-7)
+                for left, right in zip(actual.embedding, expected_embedding, strict=True)
+            ):
+                raise GraphIndexingError("Qdrant v2 Dense vector readback does not match.")
+            expected_sparse = record.sparse_embedding
+            actual_sparse = actual.sparse_embedding
+            if expected_sparse is None:
+                if actual_sparse is not None:
+                    raise GraphIndexingError(
+                        "Qdrant v2 graph readback unexpectedly contains Sparse."
+                    )
+                continue
+            if actual_sparse is None or actual_sparse.indices != expected_sparse.indices:
+                raise GraphIndexingError("Qdrant v2 Sparse vector readback does not match.")
+            if len(actual_sparse.values) != len(expected_sparse.values) or any(
+                not math.isclose(left, right, rel_tol=1e-6, abs_tol=1e-7)
+                for left, right in zip(actual_sparse.values, expected_sparse.values, strict=True)
+            ):
+                raise GraphIndexingError("Qdrant v2 Sparse vector readback does not match.")
 
 
 async def _extract_chunks(
@@ -316,13 +368,24 @@ async def _write_graph_vectors(
     chunk_store: AsyncVectorStore,
     entity_store: AsyncVectorStore,
     relation_store: AsyncVectorStore,
-    embedding: AsyncEmbeddingClient,
+    embedding: AsyncDenseEmbeddingClient,
+    embedding_runtime: AsyncEmbeddingRuntime | None = None,
     node_context: NodePublicationContext | None = None,
     source_generation: SourceGenerationSnapshot | None = None,
 ) -> _GraphVectorBatch:
     chunk_texts = [chunk.text for chunk in chunks]
     texts = [*chunk_texts, *graph.entity_texts, *graph.relation_texts]
-    vectors = tuple(await embedding.embed_texts(texts=texts)) if texts else ()
+    chunk_sparse: tuple[SparseEmbedding | None, ...]
+    vectors: tuple[Sequence[float], ...]
+    if texts and embedding_runtime is not None:
+        encoded = await embedding_runtime.encode(texts=texts, include_sparse=True)
+        vectors = tuple(item.dense for item in encoded)
+        chunk_sparse = tuple(item.sparse for item in encoded[: len(chunk_texts)])
+        if any(item is None for item in chunk_sparse):
+            raise GraphIndexingError("Local BGE-M3 did not return aligned Chunk sparse vectors.")
+    else:
+        vectors = tuple(await embedding.embed_texts(texts=texts)) if texts else ()
+        chunk_sparse = (None,) * len(chunk_texts)
     if len(vectors) != len(texts):
         raise GraphIndexingError("Embedding response count does not match graph records.")
 
@@ -330,7 +393,7 @@ async def _write_graph_vectors(
     entity_offset = len(chunk_texts)
     relation_offset = entity_offset + len(graph.entity_writes)
     chunk_records: list[VectorRecord] = []
-    for chunk, vector in zip(chunks, chunk_vectors, strict=True):
+    for chunk, vector, sparse in zip(chunks, chunk_vectors, chunk_sparse, strict=True):
         metadata: dict[str, object]
         if isinstance(chunk, Chunk) and node_context is not None:
             node = chunk_to_text_node(chunk, node_context)
@@ -358,6 +421,7 @@ async def _write_graph_vectors(
                 workspace_id=repository.workspace_id,
                 content=chunk.text,
                 embedding=vector,
+                sparse_embedding=sparse,
                 metadata=metadata,
             )
         )
@@ -423,6 +487,14 @@ async def _write_graph_vectors(
         entity_records=batch.entity_records,
         relation_records=batch.relation_records,
     )
+    await _validate_v2_vector_payloads(
+        workspace_id=repository.workspace_id,
+        groups=(
+            (chunk_store, batch.chunk_records),
+            (entity_store, batch.entity_records),
+            (relation_store, batch.relation_records),
+        ),
+    )
     return batch
 
 
@@ -435,10 +507,11 @@ async def index_graph_document(
     chunk_store: AsyncVectorStore,
     entity_store: AsyncVectorStore,
     relation_store: AsyncVectorStore,
-    embedding: AsyncEmbeddingClient,
+    embedding: AsyncDenseEmbeddingClient,
     extractor: GraphExtractor,
     summarize: SummaryFunction,
     owner_id: str,
+    embedding_runtime: AsyncEmbeddingRuntime | None = None,
     extraction_concurrency: int = 4,
     summary_policy: SummaryPolicy = SummaryPolicy(),
     tombstone: bool = False,
@@ -502,6 +575,7 @@ async def index_graph_document(
             entity_store=entity_store,
             relation_store=relation_store,
             embedding=embedding,
+            embedding_runtime=embedding_runtime,
         )
         vector_written = await repository.transition_generation(
             generation=generation,
@@ -583,10 +657,11 @@ async def index_prepared_source(
     chunk_store: AsyncVectorStore,
     entity_store: AsyncVectorStore,
     relation_store: AsyncVectorStore,
-    embedding: AsyncEmbeddingClient,
+    embedding: AsyncDenseEmbeddingClient,
     extractor: GraphExtractor,
     summarize: SummaryFunction,
     owner_id: str,
+    embedding_runtime: AsyncEmbeddingRuntime | None = None,
     extraction_concurrency: int = 4,
     summary_policy: SummaryPolicy = SummaryPolicy(),
     tombstone: bool = False,
@@ -715,6 +790,7 @@ async def index_prepared_source(
                 entity_store=entity_store,
                 relation_store=relation_store,
                 embedding=embedding,
+                embedding_runtime=embedding_runtime,
                 node_context=NodePublicationContext(
                     workspace_id=repository.workspace_id,
                     source_generation_id=generation.source_generation_id,

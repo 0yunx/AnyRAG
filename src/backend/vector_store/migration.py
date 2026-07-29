@@ -175,9 +175,7 @@ async def _run(args: argparse.Namespace) -> tuple[MigrationReport, ...]:
     settings = load_settings()
     if not settings.storage.qdrant_url:
         raise ValueError("QDRANT_URL is required for Chroma to Qdrant migration.")
-    chroma_client = chromadb.PersistentClient(
-        path=str(settings.storage.chroma_persist_directory)
-    )
+    chroma_client = chromadb.PersistentClient(path=str(settings.storage.chroma_persist_directory))
     qdrant_client = QdrantClient(
         url=settings.storage.qdrant_url,
         api_key=settings.storage.qdrant_api_key,
@@ -185,9 +183,7 @@ async def _run(args: argparse.Namespace) -> tuple[MigrationReport, ...]:
         check_compatibility=True,
     )
     kinds: tuple[VectorKind, ...] = (
-        ("chunk", "entity", "relation")
-        if args.kind == "all"
-        else (cast(VectorKind, args.kind),)
+        ("chunk", "entity", "relation") if args.kind == "all" else (cast(VectorKind, args.kind),)
     )
     reports: list[MigrationReport] = []
     try:
@@ -207,9 +203,7 @@ async def _run(args: argparse.Namespace) -> tuple[MigrationReport, ...]:
             except VectorCollectionCompatibilityError:
                 raise
             except Exception as error:
-                raise AsyncVectorStoreError(
-                    "Qdrant target validation failed."
-                ) from error
+                raise AsyncVectorStoreError("Qdrant target validation failed.") from error
             prepared.append((identity, collection))
 
         targets: dict[VectorKind, QdrantVectorStore] = {}
@@ -247,7 +241,9 @@ def main() -> None:
         raise SystemExit(str(error)) from error
     for report in reports:
         action = "validated" if report.dry_run else "migrated"
-        print(f"{report.kind}: {action} {report.point_count} point(s) from {report.source_collection}")
+        print(
+            f"{report.kind}: {action} {report.point_count} point(s) from {report.source_collection}"
+        )
 
 
 if __name__ == "__main__":

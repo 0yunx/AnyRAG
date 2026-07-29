@@ -19,6 +19,7 @@ from backend.evaluation.perf import (
 )
 from backend.evaluation.report import build_result, compare_results, read_result
 from backend.evaluation.runner import (
+    EVALUATION_PROFILES,
     EvaluationRunError,
     LocalApiEvaluationClient,
     load_fixture_observations,
@@ -38,6 +39,12 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--baseline", type=Path)
     run.add_argument("--save-baseline", type=Path)
     run.add_argument("--ragas", action="store_true")
+    run.add_argument(
+        "--profile",
+        choices=EVALUATION_PROFILES,
+        default="hybrid-mix-rerank",
+        help="Retrieval ranking profile to evaluate.",
+    )
     perf = subparsers.add_parser(
         "perf", help="Measure the offline preparation path and compare to a baseline."
     )
@@ -90,9 +97,13 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             "chunking_policy_version": CHUNKING_POLICY_VERSION,
             "reranker_model": "fixture",
             "similarity_top_k": 5,
+            "evaluation_profile": args.profile,
         }
     else:
-        client = LocalApiEvaluationClient(base_url=args.base_url)
+        client = LocalApiEvaluationClient(
+            base_url=args.base_url,
+            profile=args.profile,
+        )
         observations = client.run(dataset)
         configuration = client.configuration
         mode = "local-api"

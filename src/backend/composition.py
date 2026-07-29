@@ -6,7 +6,7 @@ The sole runtime boundary that reads `.env` and constructs infrastructure settin
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping
@@ -14,7 +14,9 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
+from backend.auth import AuthConfigurationError, AuthSettings, parse_auth_settings
 from backend.core.contracts import (
+    BGE_M3_MODEL_REVISION,
     MVP_EMBEDDING_MODEL,
     RESERVED_ANSWER_TOKENS,
     SERVER_MAX_INPUT_TOKENS,
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
     from backend.agents.rag_agent import AgentChatWorkflow
     from backend.extractors.openai_compatible import OpenAICompatibleDescriptionSummarizer
     from backend.persistence.graph_repository import AsyncGraphRepository
+    from backend.embeddings.contracts import AsyncEmbeddingRuntime
     from backend.vector_store.contracts import AsyncVectorStore
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
     from backend.workflows.gc_runtime import GraphGcRunner
@@ -41,12 +44,35 @@ class RagConfigurationError(ValueError):
 
 @dataclass(frozen=True)
 class EmbeddingSettings:
-    """Added OpenAI-compatible embedding configuration; secrets never leave composition."""
+    """Embedding profile plus rollback provider values; secrets stay in composition."""
 
-    api_key: str
-    base_url: str
+    api_key: str | None
+    base_url: str | None
     model: str
     batch_size: int
+    backend: Literal["local_bge_m3", "openai_compatible"] = "openai_compatible"
+
+
+@dataclass(frozen=True)
+class LocalEmbeddingSettings:
+    model_path: Path
+    model_repo: str
+    pinned_revision: str
+    device: Literal["cuda", "cpu"]
+    use_fp16: bool
+    batch_size: int
+    max_concurrency: int
+    queue_capacity: int
+    runtime_protocol: str = "flagembedding-bge-m3-v1"
+
+
+@dataclass(frozen=True)
+class HybridRetrievalSettings:
+    sparse_enabled: bool
+    sparse_candidate_top_k: int
+    rrf_k: int
+    dense_weight: float
+    sparse_weight: float
 
 
 @dataclass(frozen=True)
@@ -65,6 +91,7 @@ class StorageSettings:
     chroma_persist_directory: Path
     sqlite_database_url: str
     vector_backend: Literal["chroma", "qdrant"]
+    vector_profile: Literal["v1", "v2"]
     qdrant_url: str | None
     qdrant_api_key: str | None = field(repr=False)
     qdrant_timeout_seconds: int
@@ -153,6 +180,8 @@ class AppSettings:
     """Validated settings passed from composition into infrastructure factories."""
 
     embedding: EmbeddingSettings
+    local_embedding: LocalEmbeddingSettings
+    hybrid_retrieval: HybridRetrievalSettings
     chunking: ChunkingSettings
     storage: StorageSettings
     cache: CacheSettings
@@ -162,6 +191,8 @@ class AppSettings:
     graph: GraphSettings
     local_reranker: LocalRerankerSettings
     admin: AdminSettings
+    auth: AuthSettings
+    uvicorn_workers: int
 
 
 @dataclass(frozen=True)
@@ -196,6 +227,7 @@ class GraphDependencies:
     index_document: "SourceIndexer"
     gc_runner: "GraphGcRunner"
     local_reranker: "LocalRerankerManager"
+    embedding_runtime: "AsyncEmbeddingRuntime | None"
     embedding_health: Callable[[], Awaitable[None]]
     llm_health: Callable[[], Awaitable[None]]
     reranker_health: Callable[[], Awaitable[None]]
@@ -252,6 +284,31 @@ def _defaulted_int(
     return value
 
 
+def _defaulted_float(
+    environment: Mapping[str, str], *, name: str, default: float, minimum: float, maximum: float
+) -> float:
+    raw = environment.get(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise RagConfigurationError(f"{name} must be a number.") from error
+    if not minimum <= value <= maximum:
+        raise RagConfigurationError(f"{name} must be between {minimum} and {maximum}.")
+    return value
+
+
+def _local_model_path(value: str) -> Path:
+    if not value.strip():
+        raise RagConfigurationError("LOCAL_EMBEDDING_MODEL_PATH must not be empty.")
+    project_root = Path(__file__).resolve().parents[2]
+    venv_root = (project_root / ".venv").resolve()
+    candidate = Path(value)
+    resolved = (candidate if candidate.is_absolute() else project_root / candidate).resolve()
+    if resolved == venv_root or venv_root not in resolved.parents:
+        raise RagConfigurationError("LOCAL_EMBEDDING_MODEL_PATH must be below project .venv.")
+    return candidate
+
+
 def _optional_threshold(environment: Mapping[str, str], name: str) -> float | None:
     raw = environment.get(name, "").strip()
     if not raw:
@@ -280,6 +337,14 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     if environment is None:
         load_dotenv()
         environment = os.environ
+    raw_embedding_backend = (
+        environment.get("EMBEDDING_BACKEND", "openai_compatible").strip().casefold()
+    )
+    if raw_embedding_backend not in {"local_bge_m3", "openai_compatible"}:
+        raise RagConfigurationError("EMBEDDING_BACKEND must be local_bge_m3 or openai_compatible.")
+    embedding_backend: Literal["local_bge_m3", "openai_compatible"] = (
+        "local_bge_m3" if raw_embedding_backend == "local_bge_m3" else "openai_compatible"
+    )
     raw_batch_size = environment.get("EMBEDDING_BATCH_SIZE", "32")
     try:
         batch_size = int(raw_batch_size)
@@ -290,14 +355,72 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     model = _required(environment, "EMBEDDING_MODEL")
     if model != MVP_EMBEDDING_MODEL:
         raise RagConfigurationError("The MVP embedding model must be BAAI/bge-m3.")
+    raw_embedding_api_key = environment.get("EMBEDDING_API_KEY", "").strip()
+    raw_embedding_base_url = environment.get("EMBEDDING_BASE_URL", "").strip()
+    embedding_base_url: str | None
+    if embedding_backend == "openai_compatible":
+        if not raw_embedding_api_key:
+            raise RagConfigurationError("Missing required configuration: EMBEDDING_API_KEY.")
+        if not raw_embedding_base_url:
+            raise RagConfigurationError("Missing required configuration: EMBEDDING_BASE_URL.")
+        embedding_base_url = _validate_base_url(raw_embedding_base_url, name="EMBEDDING_BASE_URL")
+    else:
+        embedding_base_url = (
+            _validate_base_url(raw_embedding_base_url, name="EMBEDDING_BASE_URL")
+            if raw_embedding_base_url
+            else None
+        )
     embedding = EmbeddingSettings(
-        api_key=_required(environment, "EMBEDDING_API_KEY"),
-        base_url=_validate_base_url(
-            _required(environment, "EMBEDDING_BASE_URL"), name="EMBEDDING_BASE_URL"
-        ),
+        api_key=raw_embedding_api_key or None,
+        base_url=embedding_base_url,
         model=model,
         batch_size=batch_size,
+        backend=embedding_backend,
     )
+    raw_local_device = environment.get("LOCAL_EMBEDDING_DEVICE", "cuda").strip().casefold()
+    if raw_local_device not in {"cuda", "cpu"}:
+        raise RagConfigurationError("LOCAL_EMBEDDING_DEVICE must be cuda or cpu.")
+    local_device: Literal["cuda", "cpu"] = "cuda" if raw_local_device == "cuda" else "cpu"
+    local_embedding = LocalEmbeddingSettings(
+        model_path=_local_model_path(
+            environment.get("LOCAL_EMBEDDING_MODEL_PATH", ".venv/models/bge-m3")
+        ),
+        model_repo=environment.get("LOCAL_EMBEDDING_MODEL_REPO", MVP_EMBEDDING_MODEL).strip(),
+        pinned_revision=environment.get(
+            "LOCAL_EMBEDDING_PINNED_REVISION", BGE_M3_MODEL_REVISION
+        ).strip(),
+        device=local_device,
+        use_fp16=_boolean(environment, "LOCAL_EMBEDDING_USE_FP16", default=True),
+        batch_size=_defaulted_int(
+            environment,
+            name="LOCAL_EMBEDDING_BATCH_SIZE",
+            default=8,
+            minimum=1,
+            maximum=64,
+        ),
+        max_concurrency=_defaulted_int(
+            environment,
+            name="LOCAL_EMBEDDING_MAX_CONCURRENCY",
+            default=1,
+            minimum=1,
+            maximum=1,
+        ),
+        queue_capacity=_defaulted_int(
+            environment,
+            name="LOCAL_EMBEDDING_QUEUE_CAPACITY",
+            default=8,
+            minimum=1,
+            maximum=256,
+        ),
+    )
+    if local_embedding.model_repo != MVP_EMBEDDING_MODEL:
+        raise RagConfigurationError("LOCAL_EMBEDDING_MODEL_REPO is not allowlisted.")
+    if local_embedding.pinned_revision != BGE_M3_MODEL_REVISION:
+        raise RagConfigurationError(
+            "LOCAL_EMBEDDING_PINNED_REVISION must be immutable and allowlisted."
+        )
+    if local_embedding.device == "cpu" and local_embedding.use_fp16:
+        raise RagConfigurationError("LOCAL_EMBEDDING_USE_FP16 must be false on cpu.")
     tokenizer_path_value = environment.get(
         "EMBEDDING_TOKENIZER_PATH", "data/models/bge-m3/tokenizer.json"
     )
@@ -326,6 +449,10 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     vector_backend: Literal["chroma", "qdrant"] = (
         "qdrant" if raw_vector_backend == "qdrant" else "chroma"
     )
+    raw_vector_profile = environment.get("VECTOR_COLLECTION_PROFILE", "v1").strip().casefold()
+    if raw_vector_profile not in {"v1", "v2"}:
+        raise RagConfigurationError("VECTOR_COLLECTION_PROFILE must be v1 or v2.")
+    vector_profile: Literal["v1", "v2"] = "v2" if raw_vector_profile == "v2" else "v1"
     raw_qdrant_url = environment.get("QDRANT_URL", "").strip()
     qdrant_url = (
         _validate_service_url(
@@ -343,6 +470,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         chroma_persist_directory=chroma_path,
         sqlite_database_url=sqlite_database_url,
         vector_backend=vector_backend,
+        vector_profile=vector_profile,
         qdrant_url=qdrant_url,
         qdrant_api_key=raw_qdrant_api_key or None,
         qdrant_timeout_seconds=_defaulted_int(
@@ -353,6 +481,40 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             maximum=300,
         ),
     )
+    hybrid_retrieval = HybridRetrievalSettings(
+        sparse_enabled=_boolean(environment, "HYBRID_SPARSE_ENABLED"),
+        sparse_candidate_top_k=_defaulted_int(
+            environment,
+            name="HYBRID_SPARSE_CANDIDATE_TOP_K",
+            default=20,
+            minimum=1,
+            maximum=1000,
+        ),
+        rrf_k=_defaulted_int(
+            environment, name="HYBRID_RRF_K", default=60, minimum=1, maximum=10000
+        ),
+        dense_weight=_defaulted_float(
+            environment,
+            name="HYBRID_DENSE_WEIGHT",
+            default=1.0,
+            minimum=0.000001,
+            maximum=100.0,
+        ),
+        sparse_weight=_defaulted_float(
+            environment,
+            name="HYBRID_SPARSE_WEIGHT",
+            default=1.0,
+            minimum=0.000001,
+            maximum=100.0,
+        ),
+    )
+    if embedding_backend == "local_bge_m3":
+        if vector_backend != "qdrant" or vector_profile != "v2":
+            raise RagConfigurationError("local_bge_m3 requires the Qdrant v2 vector profile.")
+    elif vector_profile != "v1":
+        raise RagConfigurationError("openai_compatible requires the v1 vector profile.")
+    if hybrid_retrieval.sparse_enabled and embedding_backend != "local_bge_m3":
+        raise RagConfigurationError("Learned sparse retrieval requires local_bge_m3.")
     cache_enabled = _boolean(environment, "REDIS_CACHE_ENABLED")
     raw_redis_url = environment.get("REDIS_URL", "").strip()
     redis_url = (
@@ -423,9 +585,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     workspace_id = environment.get("WORKSPACE_ID", "default").strip()
     if not workspace_id:
         raise RagConfigurationError("WORKSPACE_ID must not be empty.")
-    raw_source_metadata_policy = environment.get(
-        "GRAPH_SOURCE_METADATA_POLICY", "KEEP"
-    ).upper()
+    raw_source_metadata_policy = environment.get("GRAPH_SOURCE_METADATA_POLICY", "KEEP").upper()
     if raw_source_metadata_policy not in {"KEEP", "FIFO"}:
         raise RagConfigurationError("GRAPH_SOURCE_METADATA_POLICY must be KEEP or FIFO.")
     source_metadata_policy: Literal["KEEP", "FIFO"] = (
@@ -460,11 +620,22 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         raise RagConfigurationError(
             "Graph context token limits must leave room for the question and source chunks."
         )
+    default_chunk_collection = (
+        "anyrag_chunks_graph_v2" if vector_profile == "v2" else "anyrag_chunks_graph_v1"
+    )
+    default_entity_collection = (
+        "anyrag_entities_v2" if vector_profile == "v2" else "anyrag_entities_v1"
+    )
+    default_relation_collection = (
+        "anyrag_relations_v2" if vector_profile == "v2" else "anyrag_relations_v1"
+    )
     graph = GraphSettings(
         workspace_id=workspace_id,
-        chunk_collection=environment.get("CHUNK_COLLECTION_NAME", "anyrag_chunks_graph_v1"),
-        entity_collection=environment.get("ENTITY_COLLECTION_NAME", "anyrag_entities_v1"),
-        relation_collection=environment.get("RELATION_COLLECTION_NAME", "anyrag_relations_v1"),
+        chunk_collection=environment.get("CHUNK_COLLECTION_NAME", default_chunk_collection),
+        entity_collection=environment.get("ENTITY_COLLECTION_NAME", default_entity_collection),
+        relation_collection=environment.get(
+            "RELATION_COLLECTION_NAME", default_relation_collection
+        ),
         extraction_concurrency=_defaulted_int(
             environment, name="GRAPH_EXTRACTION_CONCURRENCY", default=4, minimum=1, maximum=32
         ),
@@ -520,8 +691,22 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             "LOCAL_RERANKER_PINNED_REVISION must be immutable and allowlisted."
         )
     admin_token = environment.get("ADMIN_API_TOKEN")
+    uvicorn_workers = _defaulted_int(
+        environment, name="UVICORN_WORKERS", default=1, minimum=1, maximum=1
+    )
+    try:
+        auth = parse_auth_settings(
+            auth_accounts=environment.get("AUTH_ACCOUNTS", ""),
+            token_secret=environment.get("TOKEN_SECRET"),
+            default_account=environment.get("AUTH_DEFAULT_ACCOUNT"),
+            whitelist_paths=environment.get("WHITELIST_PATHS", ""),
+        )
+    except AuthConfigurationError as error:
+        raise RagConfigurationError(str(error)) from error
     return AppSettings(
         embedding=embedding,
+        local_embedding=local_embedding,
+        hybrid_retrieval=hybrid_retrieval,
         chunking=chunking,
         storage=storage,
         cache=cache,
@@ -531,6 +716,8 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         graph=graph,
         local_reranker=local_reranker,
         admin=AdminSettings(admin_token if admin_token and admin_token.strip() else None),
+        auth=auth,
+        uvicorn_workers=uvicorn_workers,
     )
 
 
@@ -544,7 +731,21 @@ def load_storage_settings() -> StorageSettings:
     return load_settings().storage
 
 
-def build_indexing_dependencies() -> IndexingDependencies:
+def settings_for_workspace(settings: AppSettings, workspace_id: str) -> AppSettings:
+    """Derive one immutable workspace graph without rereading deployment settings."""
+    if not workspace_id:
+        raise RagConfigurationError("Workspace ID must not be empty.")
+    log_directory = settings.invocation_log.directory
+    if workspace_id != settings.graph.workspace_id:
+        log_directory = log_directory / sha256(workspace_id.encode("utf-8")).hexdigest()[:16]
+    return replace(
+        settings,
+        graph=replace(settings.graph, workspace_id=workspace_id),
+        invocation_log=replace(settings.invocation_log, directory=log_directory),
+    )
+
+
+def build_indexing_dependencies(settings: AppSettings | None = None) -> IndexingDependencies:
     """Construct the format-neutral prepare path used by source publication."""
     from backend.chunkers.document_chunker import (
         ChunkPolicy,
@@ -559,7 +760,7 @@ def build_indexing_dependencies() -> IndexingDependencies:
     from backend.parsers.registry import ParserRegistry
     from backend.workflows.source_ingestion import IngestionService
 
-    settings = load_settings()
+    settings = settings or load_settings()
     tokenizer = HuggingFaceMarkdownTokenizer.from_file(
         model_id=settings.embedding.model,
         tokenizer_path=settings.chunking.tokenizer_path,
@@ -608,7 +809,11 @@ def build_ingestion_service() -> "IngestionService":
     return build_indexing_dependencies().ingestion_service
 
 
-def build_chat_dependencies() -> ChatDependencies:
+def build_chat_dependencies(
+    settings: AppSettings | None = None,
+    *,
+    embedding_runtime: "AsyncEmbeddingRuntime | None" = None,
+) -> ChatDependencies:
     """Assemble LlamaIndex answer synthesis and the single-tool LangChain Agent."""
     from langchain_openai import ChatOpenAI
     from pydantic import SecretStr
@@ -616,7 +821,7 @@ def build_chat_dependencies() -> ChatDependencies:
     from backend.agents.rag_agent import AgentChatWorkflow, LangChainAgentRuntime
     from backend.logging import InvocationLogger, JsonInvocationLogSink
 
-    indexing = build_indexing_dependencies()
+    indexing = build_indexing_dependencies(settings)
     invocation_logger = InvocationLogger(
         JsonInvocationLogSink(indexing.settings.invocation_log.directory)
     )
@@ -626,7 +831,7 @@ def build_chat_dependencies() -> ChatDependencies:
         base_url=indexing.settings.llm.base_url,
         temperature=0,
     )
-    graph = build_graph_dependencies(indexing.settings)
+    graph = build_graph_dependencies(indexing.settings, embedding_runtime=embedding_runtime)
     answer_rag = graph.answer_rag
     return ChatDependencies(
         indexing=indexing,
@@ -644,13 +849,19 @@ def build_chat_dependencies() -> ChatDependencies:
     )
 
 
-def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
+def build_graph_dependencies(
+    settings: AppSettings,
+    *,
+    embedding_runtime: "AsyncEmbeddingRuntime | None" = None,
+) -> GraphDependencies:
     """Build the async graph/query stack from already validated settings."""
     from uuid import uuid4
 
     from tiktoken import encoding_for_model, get_encoding
 
     from backend.core.documents import PreparedSourceSnapshot
+    from backend.embeddings.contracts import AsyncDenseEmbeddingClient
+    from backend.embeddings.local_bge_m3.runtime import DenseEmbeddingClient
     from backend.embeddings.openai_compatible import build_async_embedding_client
     from backend.extractors.openai_compatible import (
         OpenAICompatibleAnswerGenerator,
@@ -681,23 +892,52 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         settings.storage.sqlite_database_url,
         workspace_id=settings.graph.workspace_id,
     )
-    identities = (
-        VectorCollectionIdentity(
-            settings.graph.chunk_collection,
-            "chunk",
-            schema_version="source-vector-v1",
-        ),
-        VectorCollectionIdentity(
-            settings.graph.entity_collection,
-            "entity",
-            schema_version="source-vector-v1",
-        ),
-        VectorCollectionIdentity(
-            settings.graph.relation_collection,
-            "relation",
-            schema_version="source-vector-v1",
-        ),
-    )
+    if settings.storage.vector_profile == "v2":
+        identity_options: dict[str, object] = {
+            "schema_version": "source-vector-v2",
+            "embedding_protocol": settings.local_embedding.runtime_protocol,
+            "embedding_revision": settings.local_embedding.pinned_revision,
+            "dense_normalized": True,
+        }
+        identities = (
+            VectorCollectionIdentity(
+                settings.graph.chunk_collection,
+                "chunk",
+                vector_profile="named-dense-sparse-v2",
+                sparse_protocol="bge-m3-lexical-weights-v1",
+                **identity_options,  # type: ignore[arg-type]
+            ),
+            VectorCollectionIdentity(
+                settings.graph.entity_collection,
+                "entity",
+                vector_profile="named-dense-v2",
+                **identity_options,  # type: ignore[arg-type]
+            ),
+            VectorCollectionIdentity(
+                settings.graph.relation_collection,
+                "relation",
+                vector_profile="named-dense-v2",
+                **identity_options,  # type: ignore[arg-type]
+            ),
+        )
+    else:
+        identities = (
+            VectorCollectionIdentity(
+                settings.graph.chunk_collection,
+                "chunk",
+                schema_version="source-vector-v1",
+            ),
+            VectorCollectionIdentity(
+                settings.graph.entity_collection,
+                "entity",
+                schema_version="source-vector-v1",
+            ),
+            VectorCollectionIdentity(
+                settings.graph.relation_collection,
+                "relation",
+                schema_version="source-vector-v1",
+            ),
+        )
     infrastructure_closers: list[Callable[[], Awaitable[None]]] = []
     stores: tuple[AsyncVectorStore, AsyncVectorStore, AsyncVectorStore]
     if settings.storage.vector_backend == "qdrant":
@@ -713,6 +953,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             timeout=settings.storage.qdrant_timeout_seconds,
             check_compatibility=True,
         )
+
         def build_qdrant(identity: VectorCollectionIdentity) -> AsyncVectorStore:
             return build_qdrant_store(
                 identity=identity,
@@ -767,7 +1008,13 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         schema_version="graph-schema-v1",
         cache=llm_cache,
     )
-    embedding = build_async_embedding_client(settings.embedding)
+    embedding: AsyncDenseEmbeddingClient
+    if settings.embedding.backend == "local_bge_m3":
+        if embedding_runtime is None:
+            raise RagConfigurationError("The local BGE-M3 runtime is required by this profile.")
+        embedding = DenseEmbeddingClient(embedding_runtime)
+    else:
+        embedding = build_async_embedding_client(settings.embedding)
     summarizer = OpenAICompatibleDescriptionSummarizer(settings.llm, cache=llm_cache)
     retrieval_cache = None
     if settings.cache.enabled:
@@ -793,6 +1040,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         relation_store=relation_store,
         embedding=embedding,
         keyword_model=OpenAICompatibleKeywordModel(settings.llm, cache=llm_cache),
+        embedding_runtime=embedding_runtime,
         settings=RetrievalSettings(
             candidate_top_k=settings.graph.candidate_top_k,
             candidate_cap=settings.graph.candidate_cap,
@@ -801,9 +1049,18 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             relation_score_threshold=settings.graph.relation_score_threshold,
             graph_aware_enabled=settings.graph.aware_retrieval_enabled,
             related_chunk_selection=settings.graph.related_chunk_selection,
+            sparse_enabled=settings.hybrid_retrieval.sparse_enabled,
+            sparse_candidate_top_k=settings.hybrid_retrieval.sparse_candidate_top_k,
+            rrf_k=settings.hybrid_retrieval.rrf_k,
+            dense_weight=settings.hybrid_retrieval.dense_weight,
+            sparse_weight=settings.hybrid_retrieval.sparse_weight,
         ),
         cache=retrieval_cache,
-        embedding_model=settings.embedding.model,
+        embedding_model=(
+            embedding_runtime.identity.cache_key
+            if embedding_runtime is not None
+            else settings.embedding.model
+        ),
         keyword_model_name=settings.llm.model,
     )
     local = (
@@ -888,6 +1145,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
             entity_store=entity_store,
             relation_store=relation_store,
             embedding=embedding,
+            embedding_runtime=embedding_runtime,
             extractor=extraction,
             summarize=summarizer,
             owner_id=uuid4().hex,
@@ -911,6 +1169,7 @@ def build_graph_dependencies(settings: AppSettings) -> GraphDependencies:
         index_document=source_indexer,
         gc_runner=gc_runner,
         local_reranker=local_reranker_manager,
+        embedding_runtime=embedding_runtime,
         embedding_health=embedding_health,
         llm_health=llm_provider_probe.check,
         reranker_health=reranker_health,

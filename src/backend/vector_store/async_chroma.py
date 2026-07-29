@@ -33,6 +33,8 @@ class AsyncChromaVectorStore:
         documents: list[str] = []
         metadatas: list[dict[str, MetadataValue]] = []
         for record in records:
+            if record.sparse_embedding is not None:
+                raise AsyncVectorStoreError("Chroma does not support learned sparse vectors.")
             validate_vector(
                 record.embedding,
                 expected_dimension=self.identity.embedding_dimension,

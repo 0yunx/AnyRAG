@@ -87,8 +87,9 @@ index.insert_nodes(nodes)
 
 Use this contract when changing the async vector-store port, Qdrant/Chroma
 selection or migration, parser-result caching, retrieval-result caching, or the
-SQLite transaction that publishes an active generation. Chroma remains the
-default until an operator measures a reason to migrate.
+SQLite transaction that publishes an active generation. Chroma remains a
+dense-only v1 rollback/source adapter; the checked-in production example uses
+local BGE-M3 with Qdrant v2.
 
 ### 2. Signatures
 
@@ -115,9 +116,9 @@ versioned JSON codecs; pickle is forbidden.
 
 ### 3. Contracts
 
-- `VECTOR_STORE_BACKEND` is `chroma` by default or explicit `qdrant`.
+- `VECTOR_STORE_BACKEND` selects legacy `chroma` or explicit `qdrant`.
   `QDRANT_URL` is optional while Chroma runs, required for migration/Qdrant,
-  and Qdrant server 1.16+ is required for collection metadata.
+  and Qdrant client/server 1.18.x is required for the v2 profile.
 - Keep one Qdrant collection per `chunk`/`entity`/`relation` vector kind and
   share it across workspaces. Collection metadata stores schema, vector kind,
   embedding protocol/model/dimension, and metric.
@@ -168,7 +169,8 @@ versioned JSON codecs; pickle is forbidden.
 ### 5. Good / Base / Bad Cases
 
 - Good: validate/copy compatible Chroma vectors, verify counts, then explicitly
-  change the runtime backend; rollback only changes configuration back.
+  change the runtime backend; v2 rollback restores the captured SQL baseline
+  before applying the complete remote-v1 configuration.
 - Base: Chroma + disabled Redis behaves exactly as the historical runtime and
   creates no Redis/Qdrant connections.
 - Good: Redis is offline during deletion; SQLite still advances the workspace
@@ -295,4 +297,133 @@ chroma.collection.upsert(ids=ids, embeddings=vectors)
 # Correct: workflow only coordinates its injected ports.
 vector_store.delete_document(document_id=document.document_id)
 index.insert_nodes(nodes)
+```
+
+## Scenario: Local BGE-M3 learned-sparse Qdrant v2 profile
+
+### 1. Scope / Trigger
+
+Use this contract when changing local embedding installation/runtime ownership,
+Qdrant v2 schemas, learned-sparse indexing/retrieval, Dense/Sparse fusion, or
+the non-destructive v1-to-v2 profile migration.
+
+### 2. Signatures
+
+```text
+uv sync --extra local-embedding
+PYTHONPATH=src python -m backend.embeddings.local_bge_m3 install
+```
+
+```python
+AsyncEmbeddingRuntime.encode(texts, include_sparse) -> tuple[HybridEmbedding, ...]
+QdrantVectorStore.count_workspace(workspace_id) -> int
+QdrantVectorStore.delete_workspace(workspace_id) -> None
+VectorProfileMigrationRepository.begin(...) -> VectorProfileMigrationSnapshot
+VectorProfileMigrationRepository.commit(...) -> VectorProfileMigrationSnapshot
+VectorProfileMigrationRepository.rollback(...) -> VectorProfileMigrationSnapshot
+```
+
+Chunk v2 uses named `dense` plus named `sparse`; Entity and Relation v2 use
+only named `dense`. SQL tables `vector_profile_migrations` and normalized
+source/document/pointer baseline tables own migration state and rollback data.
+
+### 3. Contracts
+
+- One FastAPI process owns one BGE-M3 model and one bounded inference queue for
+  every workspace. `UVICORN_WORKERS` and local inference concurrency are `1`.
+- The immutable model revision is installed below `.venv/models/bge-m3`.
+  Runtime never downloads. Per-file downloads must match Content-Length, known
+  sizes, and known SHA-256; short transfers retry at most three times.
+- Production defaults to strict CUDA/FP16. Windows uses the official PyTorch
+  CUDA 13.2 index; explicit CPU requires FP32 and never receives silent fallback.
+- One model call returns aligned Dense plus learned Sparse output. Do not apply
+  Qdrant BM25/IDF modifiers to BGE-M3 lexical weights.
+- Qdrant client and server stay on compatible 1.18.x minor versions. Every
+  operation and exact count filters `workspace_id`; point IDs remain stable
+  UUIDv5 values derived from physical IDs.
+- Qdrant Cosine collections normalize Dense vectors when they are stored.
+  Publication readback therefore L2-normalizes the expected Dense vector before
+  comparing components with `rel_tol=1e-6` and `abs_tol=1e-7`. Never compare a
+  Qdrant Cosine readback directly with the raw near-unit BGE output; Sparse
+  lexical weights are not normalized by this rule.
+- Dense and Sparse result lists are independently SQL-active validated before
+  weighted RRF. RRF remains inside logical `direct`, then existing route fusion
+  and exactly one final rerank run.
+- Dense-only and Sparse-only evaluation are explicit server retrieval methods.
+  They return each method's independently validated top-k and do not post-filter
+  an already RRF-truncated candidate DTO list.
+- Profile rollback deletes only the current workspace from each target v2
+  collection and verifies all three counts are zero before restoring SQL. The
+  cleanup is idempotent so `ROLLING_BACK` can be retried after Qdrant failure.
+- v1 collections remain unchanged. Local BGE-M3 accepts only Qdrant v2;
+  OpenAI-compatible embedding accepts only v1 Qdrant/Chroma rollback profiles.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| missing/corrupt model pointer or hash | startup/install typed local-model error; no publication |
+| CUDA configured but unavailable | readiness/startup `local_embedding_cuda_unavailable`; no CPU fallback |
+| wrong named vectors, revision, sparse modifier, or metadata | `VectorCollectionCompatibilityError`; serve no traffic |
+| one direct Dense/Sparse query fails | healthy method continues with sanitized degradation and no cache write |
+| both direct methods fail | typed retrieval failure, never `no_match` |
+| raw BGE Dense norm is near one but Qdrant returns its Cosine-normalized value | normalize the expected Dense vector, then apply the bounded component tolerance; do not reject publication |
+| Qdrant workspace count differs from SQL baseline | migration remains `VALIDATING`; commit is rejected |
+| rollback target cleanup is incomplete | retain `ROLLING_BACK`; do not restore baseline pointers |
+| local embedding paired with v1/Chroma or remote paired with v2 | `RagConfigurationError` before dependencies are built |
+
+### 5. Good / Base / Bad Cases
+
+- Good: one Chinese input returns 1024 finite Dense values and non-empty finite
+  Sparse weights, then one Chunk point stores both representations.
+- Good: a finite near-unit Dense vector such as norm `0.9999` survives Qdrant
+  Cosine write/read normalization and still passes publication readback.
+- Base: `HYBRID_SPARSE_ENABLED=false` retains local v2 Dense recall for diagnosis;
+  a full rollback restores SQL baseline and restarts on remote v1.
+- Good: rollback removes the target workspace's v2 physical points without
+  changing another workspace in the shared collections.
+- Bad: instantiate a model per workspace, add raw Dense/Sparse scores, enable
+  Qdrant IDF, query stale points before SQL validation, or mutate v1 collections.
+
+### 6. Tests Required
+
+- Installer tests cover short-transfer retry, hashes, atomic publish,
+  idempotency, corrupt existing versions, and path/reparse-point escape.
+- Runtime tests cover strict CUDA/CPU, one encode call, ordering, queue bounds,
+  invalid output, and a shared model instance across workspaces.
+- Qdrant/indexing/retrieval tests cover exact v2 metadata, Chunk sparse
+  readback, workspace isolation, counts, stale-pointer refill, weighted RRF,
+  one-method degradation, isolated Dense/Sparse top-k, workspace cleanup,
+  publication failure, and v1 compatibility.
+- Migration tests prove reindex cancellation settles active publication, target
+  counts are zero before baseline restoration, and `ROLLING_BACK` is retryable.
+- The graph-indexing readback fake must simulate Qdrant Cosine normalization and
+  include a near-unit vector regression; an exact echo fake alone is
+  insufficient for this boundary.
+- Run a real bounded CUDA Chinese Dense+Sparse smoke plus Ruff, mypy, offline
+  pytest, and Qdrant client/server compatibility validation.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: stale Qdrant points contribute ranks and raw scores are mixed.
+score = dense_hit.score + sparse_hit.score
+
+# Correct: validate each list through SQL, then combine ranks only.
+score = dense_weight / (rrf_k + dense_rank) + sparse_weight / (
+    rrf_k + sparse_rank
+)
+
+# Wrong: Qdrant has normalized the stored vector, so raw equality reports a
+# false publication mismatch for valid near-unit BGE output.
+matches = all(isclose(actual, raw) for actual, raw in zip(readback, expected))
+
+# Correct: compare the stored Cosine representation with the same expected
+# representation under the owned tolerance.
+norm = sqrt(fsum(value * value for value in expected))
+normalized = tuple(value / norm for value in expected)
+matches = all(
+    isclose(actual, wanted, rel_tol=1e-6, abs_tol=1e-7)
+    for actual, wanted in zip(readback, normalized, strict=True)
+)
 ```

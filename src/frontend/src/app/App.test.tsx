@@ -1,9 +1,23 @@
-import { cleanup, render, screen } from "@testing-library/react"
+import { cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { axe } from "jest-axe"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { api } from "../api/client"
 import { App } from "./App"
+
+beforeEach(() => {
+  vi.spyOn(api.auth, "config").mockResolvedValue({
+    data: {
+      auth_configured: false,
+      auth_mode: "disabled",
+      access_token: "guest-token",
+      token_type: "bearer",
+      username: "guest",
+      role: "guest",
+    },
+    requestId: "auth-request",
+  })
+})
 
 afterEach(() => {
   cleanup()
@@ -13,6 +27,45 @@ afterEach(() => {
 })
 
 describe("application shell", () => {
+  it("logs in, shows the account, and returns to login on logout", async () => {
+    vi.mocked(api.auth.config).mockResolvedValue({
+      data: { auth_configured: true, auth_mode: "enabled" },
+      requestId: "auth-request",
+    })
+    vi.spyOn(api.auth, "login").mockResolvedValue({
+      data: {
+        access_token: "user-token",
+        token_type: "bearer",
+        auth_mode: "enabled",
+        username: "user1",
+        role: "user",
+      },
+      requestId: "login-request",
+    })
+    vi.spyOn(api, "documents").mockResolvedValue({
+      data: [],
+      requestId: "documents-request",
+    })
+    const user = userEvent.setup()
+    render(<App />)
+
+    await user.type(await screen.findByLabelText("账号"), "user1")
+    await user.type(screen.getByLabelText("密码"), "user123")
+    await user.click(screen.getByRole("button", { name: "登录" }))
+
+    expect(await screen.findByTitle("user1")).toBeVisible()
+    expect(window.localStorage.getItem("anyrag-auth-session")).toContain(
+      "user-token",
+    )
+
+    await user.click(screen.getByRole("button", { name: "退出登录" }))
+
+    expect(
+      await screen.findByRole("heading", { name: "登录工作区" }),
+    ).toBeVisible()
+    expect(window.localStorage.getItem("anyrag-auth-session")).toBeNull()
+  })
+
   it("renders only the approved normal workspace tabs", async () => {
     vi.spyOn(api, "documents").mockResolvedValue({
       data: [],
@@ -21,6 +74,7 @@ describe("application shell", () => {
     window.history.replaceState({}, "", "/documents")
     const { container } = render(<App />)
 
+    await screen.findByRole("navigation", { name: "主工作区" })
     expect(container.querySelector("header.site-header")).not.toBeNull()
     expect(screen.getByRole("navigation", { name: "主工作区" })).toBeVisible()
     expect(screen.getByRole("link", { name: "文档" })).toBeVisible()
@@ -45,7 +99,9 @@ describe("application shell", () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole("button", { name: "进入管理员工作区" }))
+    await user.click(
+      await screen.findByRole("button", { name: "进入管理员工作区" }),
+    )
 
     expect(
       screen.getByRole("navigation", { name: "管理员工作区" }),
@@ -69,10 +125,10 @@ describe("application shell", () => {
     expect(
       await screen.findByRole("navigation", { name: "主工作区" }),
     ).toBeVisible()
-    expect(window.location.pathname).toBe("/retrieval")
+    await waitFor(() => expect(window.location.pathname).toBe("/retrieval"))
   })
 
-  it("keeps one browser history listener across rerenders", () => {
+  it("keeps one browser history listener across rerenders", async () => {
     vi.spyOn(api, "documents").mockResolvedValue({
       data: [],
       requestId: "request-1",
@@ -83,6 +139,7 @@ describe("application shell", () => {
     const popstateListenerCount = () =>
       addEventListener.mock.calls.filter(([type]) => type === "popstate").length
 
+    await screen.findByRole("navigation", { name: "主工作区" })
     expect(popstateListenerCount()).toBe(1)
     rerender(<App />)
 
@@ -108,7 +165,7 @@ describe("application shell", () => {
     })
     const user = userEvent.setup()
     render(<App />)
-    await user.click(screen.getByRole("link", { name: "API" }))
+    await user.click(await screen.findByRole("link", { name: "API" }))
 
     const frame = await screen.findByTitle("FastAPI API 文档")
     expect(frame).toHaveAttribute("src", "/docs?theme=light")

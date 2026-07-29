@@ -7,6 +7,7 @@ from typing import Literal, Mapping, Sequence
 from backend.core.documents import SourceSpan
 
 MVP_EMBEDDING_MODEL = "BAAI/bge-m3"
+BGE_M3_MODEL_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 EMBEDDING_DIMENSION = 1024
 CHUNKING_POLICY_VERSION = "markdown-clean-bge-v2"
 SERVER_MAX_INPUT_TOKENS = 12_000
@@ -74,6 +75,7 @@ class QueryOptions:
     retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
     candidate_top_k: int | None = None
     max_input_tokens: int | None = None
+    direct_method: Literal["hybrid", "dense", "sparse"] = "hybrid"
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,8 @@ class VectorRecallItem:
     rank: int
     score: float
     source_chunk_ids: tuple[str, ...] = ()
+    method: Literal["dense", "sparse"] = "dense"
+    rrf_contribution: float | None = None
 
 
 @dataclass(frozen=True)

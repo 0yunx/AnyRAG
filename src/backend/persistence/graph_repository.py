@@ -2875,6 +2875,43 @@ class AsyncGraphRepository:
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not read the reindex job.") from error
 
+    async def cancel_reindex_job(self, job_id: str) -> ReindexJobSnapshot | None:
+        """Fence every unfinished item so a rollback can wait for workers to settle."""
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                job = await session.scalar(
+                    select(ReindexJob)
+                    .where(
+                        ReindexJob.workspace_id == self.workspace_id,
+                        ReindexJob.job_id == job_id,
+                    )
+                    .with_for_update()
+                )
+                if job is None:
+                    return None
+                if job.state in {"PENDING", "RUNNING"}:
+                    await session.execute(
+                        update(ReindexJobItem)
+                        .where(
+                            ReindexJobItem.job_id == job_id,
+                            ReindexJobItem.state != "SUCCEEDED",
+                        )
+                        .values(
+                            state="CANCELLED",
+                            error_code="job_cancelled",
+                            claim_token=None,
+                            claimed_by=None,
+                            updated_at=now,
+                        )
+                    )
+                    job.state = "CANCELLED"
+                    job.updated_at = now
+                    job.finished_at = now
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not cancel the reindex job.") from error
+        return await self.get_reindex_job(job_id)
+
     async def latest_reindex_job(self, *, requested_by: str) -> ReindexJobSnapshot | None:
         """Return the newest job for one stable requester in this workspace."""
         if not requested_by.strip():

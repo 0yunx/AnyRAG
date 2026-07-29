@@ -5,11 +5,19 @@ Local RAG development service with a React inspection console.
 ## Backend
 
 ```powershell
-uv sync --frozen
+uv sync --extra local-embedding
 $env:PYTHONPATH = "src"
+uv run python -m backend.embeddings.local_bge_m3 install
 uv run alembic upgrade head
 uv run python -m backend.main
 ```
+
+The installer publishes the pinned `BAAI/bge-m3` revision below
+`.venv/models/bge-m3`; a second run validates the existing files and exits
+without downloading again. Normal startup never downloads model assets. The
+Windows resolves Torch from PyTorch's official CUDA 13.2 wheel index. The
+default CUDA profile requires a compatible NVIDIA driver and runs exactly one
+Uvicorn worker; use explicit CPU/FP32 settings only for offline development.
 
 Open `http://127.0.0.1:8000/docs` for the API documentation. The backend is API-only and does not serve the frontend build.
 
@@ -25,23 +33,42 @@ Open `http://127.0.0.1:5173`. Vite proxies `/api` to the local backend on port 8
 
 Document limits are format-specific: Markdown is capped at 2 MiB, PDF at 50 MiB / 500 pages / 20 MiB extracted UTF-8 text, and CSV at 20 MiB / 100,000 data rows / 256 columns / 64 KiB per cell. Scanned PDFs require OCR and are rejected by the local text-only parser; mixed PDFs index extractable text and report skipped pages as diagnostics.
 
-## Optional storage backends
+## Qdrant and vector-profile migration
 
-Chroma remains the default vector backend. Qdrant is available as an explicit
-alternative and requires Qdrant server 1.16 or newer. Configure `QDRANT_URL`,
-then validate compatible Chroma collections without writing Qdrant:
+Local BGE-M3 uses Qdrant v2: Chunk points store named Dense and learned Sparse
+vectors, while Entity and Relation points store named Dense vectors. Run a
+Qdrant 1.18.x server matching the pinned client minor version; no Qdrant source
+checkout is required:
+
+```powershell
+docker run -d --name anyrag-qdrant `
+  -p 6333:6333 -p 6334:6334 `
+  -v anyrag_qdrant_data:/qdrant/storage `
+  qdrant/qdrant:v1.18.0
+```
+
+For a local unsecured server, set `QDRANT_URL=http://127.0.0.1:6333` and leave
+`QDRANT_API_KEY` blank. A remote Qdrant deployment supplies its own API key.
+If the machine defines a global HTTP proxy, include `localhost,127.0.0.1` in
+`NO_PROXY` so local Qdrant traffic is not sent through that proxy.
+Application startup validates/creates isolated v2 collections but never starts
+the corpus rebuild. Use the Operations page or the authorized
+`/api/admin/vector-profile` status/start/commit/rollback endpoints. The start
+action captures the SQL v1 baseline and closes RAG/document writes; commit opens
+v2 only after the reindex, counts, and evaluation gate pass.
+
+Rollback restores the captured SQL pointers and active generations but keeps
+reads closed. Then apply the complete `openai_compatible + v1` block from
+[.env.example](.env.example) and restart. Existing v1 Qdrant collections are
+never modified or deleted by the v2 migration.
+
+Chroma remains a dense-only v1 rollback/source adapter. The legacy bounded
+copy validator is still available when needed:
 
 ```powershell
 $env:PYTHONPATH = "src"
 uv run python -m backend.vector_store.migration --dry-run
 ```
-
-Run the same command without `--dry-run` to copy compatible vectors in bounded,
-restart-safe batches. The tool refuses collections whose embedding model,
-dimension, metric, vector kind, or schema version differs. Rebuild those old
-indexes through the existing `/api/admin/rebuild` source reindex flow. Only set
-`VECTOR_STORE_BACKEND=qdrant` after migration verification; changing it back to
-`chroma` is the rollback.
 
 Redis parser and retrieval-candidate caches are optional and disabled by
 default. When enabled, Redis failures are cache misses and do not fail parsing

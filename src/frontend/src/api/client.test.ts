@@ -1,7 +1,142 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { onUnauthorized, readStoredSession, storeSession } from "./auth"
 import { api } from "./client"
 
+afterEach(() => {
+  window.localStorage.clear()
+  vi.unstubAllGlobals()
+})
+
 describe("api client", () => {
+  it("injects bearer auth and stores a renewed token", async () => {
+    storeSession({ token: "old-token", username: "user1", role: "user" })
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-New-Token": "new-token",
+          },
+        }),
+      ))
+
+    await api.documents()
+
+    const [, init] = vi.mocked(fetch).mock.calls[0] ?? []
+    expect(new Headers(init?.headers).get("Authorization")).toBe(
+      "Bearer old-token",
+    )
+    expect(readStoredSession()?.token).toBe("new-token")
+  })
+
+  it("clears the session and reports protected unauthorized responses", async () => {
+    storeSession({ token: "expired", username: "user1", role: "user" })
+    const unauthorized = vi.fn()
+    const unsubscribe = onUnauthorized(unauthorized)
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "auth_unauthorized",
+              message: "Authentication required.",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    await expect(api.documents()).rejects.toMatchObject({ status: 401 })
+
+    expect(readStoredSession()).toBeNull()
+    expect(unauthorized).toHaveBeenCalledOnce()
+    unsubscribe()
+  })
+
+  it("keeps the bearer session after an administrator authorization failure", async () => {
+    storeSession({ token: "user-token", username: "user1", role: "user" })
+    const unauthorized = vi.fn()
+    const unsubscribe = onUnauthorized(unauthorized)
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "admin_unauthorized",
+              message: "Administrator authorization is required.",
+            },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+      ))
+
+    await expect(api.operations.health("wrong-token")).rejects.toMatchObject({
+      code: "admin_unauthorized",
+      status: 401,
+    })
+
+    expect(readStoredSession()?.token).toBe("user-token")
+    expect(unauthorized).not.toHaveBeenCalled()
+    unsubscribe()
+  })
+
+  it("ignores a renewed token from a previous account request", async () => {
+    storeSession({ token: "user1-token", username: "user1", role: "user" })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() => {
+        storeSession({ token: "user2-token", username: "user2", role: "user" })
+        return Promise.resolve(
+          new Response(JSON.stringify([]), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-New-Token": "renewed-user1-token",
+            },
+          }),
+        )
+      }),
+    )
+
+    await api.documents()
+
+    expect(readStoredSession()).toEqual({
+      token: "user2-token",
+      username: "user2",
+      role: "user",
+    })
+  })
+
+  it("ignores an unauthorized response from a previous account request", async () => {
+    storeSession({ token: "user1-token", username: "user1", role: "user" })
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() => {
+        storeSession({ token: "user2-token", username: "user2", role: "user" })
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "auth_unauthorized",
+                message: "Authentication required.",
+              },
+            }),
+            { status: 401, headers: { "Content-Type": "application/json" } },
+          ),
+        )
+      }),
+    )
+
+    await expect(api.documents()).rejects.toMatchObject({
+      code: "auth_unauthorized",
+      status: 401,
+    })
+
+    expect(readStoredSession()).toEqual({
+      token: "user2-token",
+      username: "user2",
+      role: "user",
+    })
+  })
+
   it.each([
     ["notes.md", "text/markdown"],
     ["report.pdf", "application/pdf"],
@@ -301,6 +436,47 @@ describe("api client", () => {
           "X-Admin-Token": "secret",
         },
         body: JSON.stringify({ document_ids: ["doc-1"] }),
+      }),
+    )
+  })
+
+  it("decodes vector-profile status and sends explicit cutover acknowledgement", async () => {
+    const profile = {
+      target_profile: "local-v2",
+      migration_id: "migration-1",
+      state: "READY",
+      reindex_job_id: "job-1",
+      from_profile: "remote-v1",
+      to_profile: "local-v2",
+      expected_counts: { chunk: 3, entity: 2, relation: 1 },
+      actual_counts: { chunk: 3, entity: 2, relation: 1 },
+      evaluation_acknowledged: false,
+      ready_to_commit: true,
+      rollback_available: true,
+      failure_code: null,
+      reindex: null,
+    }
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(profile), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ))
+
+    const result = await api.operations.commitVectorProfile("secret")
+
+    expect(result.data.ready_to_commit).toBe(true)
+    expect(fetch).toHaveBeenCalledWith(
+      "/api/admin/vector-profile/commit",
+      expect.objectContaining({
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": "secret",
+        },
+        body: JSON.stringify({
+          confirm: true,
+          evaluation_acknowledged: true,
+        }),
       }),
     )
   })

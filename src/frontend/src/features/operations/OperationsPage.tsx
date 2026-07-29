@@ -1,10 +1,14 @@
 import { useMutation, useQuery } from "@tanstack/react-query"
 import {
   Activity,
+  CheckCircle2,
   DatabaseZap,
+  GitCompareArrows,
   LoaderCircle,
+  Play,
   RefreshCw,
   ShieldCheck,
+  Undo2,
 } from "lucide-react"
 import { useMemo, useState } from "react"
 import { api } from "../../api/client"
@@ -16,12 +20,26 @@ const jobStateLabels: Record<string, string> = {
   PARTIAL_FAILED: "部分失败",
 }
 
+const migrationStateLabels: Record<string, string> = {
+  NOT_STARTED: "未启动",
+  MAINTENANCE: "维护中",
+  REBUILDING: "重建中",
+  VALIDATING: "校验中",
+  READY: "待提交",
+  COMMITTED: "已切换",
+  FAILED: "失败",
+  ROLLING_BACK: "回滚中",
+  ROLLED_BACK: "已回滚",
+}
+
 export function OperationsPage() {
   const [adminToken, setAdminToken] = useState("")
   const [authorized, setAuthorized] = useState(false)
   const [authorizationAttempt, setAuthorizationAttempt] = useState(0)
   const [documentInput, setDocumentInput] = useState("")
   const [jobId, setJobId] = useState<string | null>(null)
+  const [migrationConsent, setMigrationConsent] = useState(false)
+  const [evaluationAcknowledged, setEvaluationAcknowledged] = useState(false)
   const [maintenanceResult, setMaintenanceResult] = useState<string | null>(
     null,
   )
@@ -52,6 +70,17 @@ export function OperationsPage() {
         ? 1_000
         : false,
   })
+  const vectorProfile = useQuery({
+    queryKey: ["vector-profile", authorizationAttempt],
+    queryFn: () => api.operations.vectorProfileStatus(adminToken),
+    enabled: authorized,
+    refetchInterval: (query) =>
+      ["MAINTENANCE", "REBUILDING", "VALIDATING", "ROLLING_BACK"].includes(
+        query.state.data?.data.state ?? "",
+      )
+        ? 1_000
+        : false,
+  })
   const reindex = useMutation({
     mutationFn: () => api.operations.reindex(adminToken, documentIds),
     onSuccess: (result) => setJobId(result.data.job_id),
@@ -59,6 +88,28 @@ export function OperationsPage() {
   const rebuild = useMutation({
     mutationFn: () => api.operations.rebuild(adminToken),
     onSuccess: (result) => setJobId(result.data.job_id),
+  })
+  const startVectorProfile = useMutation({
+    mutationFn: () => api.operations.startVectorProfile(adminToken),
+    onSuccess: () => {
+      setMigrationConsent(false)
+      void vectorProfile.refetch()
+    },
+  })
+  const commitVectorProfile = useMutation({
+    mutationFn: () => api.operations.commitVectorProfile(adminToken),
+    onSuccess: () => {
+      setEvaluationAcknowledged(false)
+      void vectorProfile.refetch()
+    },
+  })
+  const rollbackVectorProfile = useMutation({
+    mutationFn: () => api.operations.rollbackVectorProfile(adminToken),
+    onSuccess: () => {
+      setMigrationConsent(false)
+      setEvaluationAcknowledged(false)
+      void vectorProfile.refetch()
+    },
   })
   const recovery = useMutation({
     mutationFn: () => api.operations.recovery(adminToken),
@@ -77,13 +128,25 @@ export function OperationsPage() {
   const operationError =
     health.error ||
     job.error ||
+    vectorProfile.error ||
     reindex.error ||
     rebuild.error ||
+    startVectorProfile.error ||
+    commitVectorProfile.error ||
+    rollbackVectorProfile.error ||
     recovery.error ||
     gc.error
   const report = authorized ? health.data?.data : undefined
   const currentJob = authorized ? job.data?.data : undefined
-  const busy = reindex.isPending || rebuild.isPending
+  const profile = authorized ? vectorProfile.data?.data : undefined
+  const migrationBusy =
+    startVectorProfile.isPending ||
+    commitVectorProfile.isPending ||
+    rollbackVectorProfile.isPending
+  const busy = reindex.isPending || rebuild.isPending || migrationBusy
+  const migrationCanStart = ["NOT_STARTED", "ROLLED_BACK"].includes(
+    profile?.state ?? "NOT_STARTED",
+  )
 
   return (
     <section
@@ -205,6 +268,127 @@ export function OperationsPage() {
                 <DatabaseZap aria-hidden="true" /> 运行 GC
               </button>
             </div>
+          </section>
+
+          <section
+            className="operations-panel vector-profile-panel"
+            aria-labelledby="vector-profile-title"
+          >
+            <div className="panel-heading">
+              <div>
+                <span className="eyebrow">Qdrant v2</span>
+                <h2 id="vector-profile-title">向量配置迁移</h2>
+              </div>
+              <GitCompareArrows aria-hidden="true" />
+            </div>
+            {profile ? (
+              <>
+                <div className="migration-state-row">
+                  <span
+                    className={`migration-state ${profile.state.toLowerCase()}`}
+                  >
+                    {migrationStateLabels[profile.state] ?? profile.state}
+                  </span>
+                  <code title={profile.target_profile}>
+                    {profile.target_profile}
+                  </code>
+                </div>
+                <div className="vector-counts" aria-label="向量计数校验">
+                  {(["chunk", "entity", "relation"] as const).map((kind) => (
+                    <div key={kind}>
+                      <span>{kind}</span>
+                      <strong>{profile.actual_counts[kind]}</strong>
+                      <small>基线 {profile.expected_counts[kind]}</small>
+                    </div>
+                  ))}
+                </div>
+                {profile.failure_code ? (
+                  <div className="notice error" role="alert">
+                    {profile.failure_code}
+                  </div>
+                ) : null}
+                {profile.reindex ? (
+                  <div className="migration-job-line">
+                    <span>重建任务</span>
+                    <code>{profile.reindex.job_id}</code>
+                    <strong>{profile.reindex.progress}%</strong>
+                  </div>
+                ) : null}
+                <div className="migration-confirmations">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={migrationConsent}
+                      onChange={(event) =>
+                        setMigrationConsent(event.target.checked)
+                      }
+                    />
+                    确认进入维护并全量重建
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={evaluationAcknowledged}
+                      onChange={(event) =>
+                        setEvaluationAcknowledged(event.target.checked)
+                      }
+                    />
+                    确认评估结果已通过
+                  </label>
+                </div>
+                <div className="maintenance-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={
+                      !authorized ||
+                      !migrationConsent ||
+                      !migrationCanStart ||
+                      migrationBusy
+                    }
+                    onClick={() => startVectorProfile.mutate()}
+                  >
+                    {startVectorProfile.isPending ? (
+                      <LoaderCircle className="spin" aria-hidden="true" />
+                    ) : (
+                      <Play aria-hidden="true" />
+                    )}
+                    启动迁移
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={
+                      !authorized ||
+                      !profile.ready_to_commit ||
+                      !evaluationAcknowledged ||
+                      migrationBusy
+                    }
+                    onClick={() => commitVectorProfile.mutate()}
+                  >
+                    <CheckCircle2 aria-hidden="true" /> 提交切换
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary danger"
+                    disabled={
+                      !authorized ||
+                      !profile.rollback_available ||
+                      migrationBusy
+                    }
+                    onClick={() => rollbackVectorProfile.mutate()}
+                  >
+                    <Undo2 aria-hidden="true" /> 回滚
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="empty compact">
+                {vectorProfile.isFetching
+                  ? "正在读取迁移状态"
+                  : "等待管理员授权"}
+              </div>
+            )}
           </section>
 
           <section

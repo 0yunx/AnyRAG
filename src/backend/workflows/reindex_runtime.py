@@ -73,6 +73,8 @@ class ReindexCoordinator:
         self._stop = asyncio.Event()
         self._run_lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
+        self._cancelled_jobs: set[str] = set()
+        self._active_index_tasks: dict[str, set[asyncio.Task[object]]] = {}
 
     async def create_job(self, document_ids: Sequence[str] | None = None) -> ReindexJobSnapshot:
         if document_ids is None:
@@ -169,6 +171,19 @@ class ReindexCoordinator:
 
     async def status(self, job_id: str) -> ReindexJobSnapshot | None:
         return await self._repository.get_reindex_job(job_id)
+
+    async def cancel_job(self, job_id: str) -> ReindexJobSnapshot | None:
+        """Fence new claims and wait until any in-process publication has settled."""
+        job = await self._repository.cancel_reindex_job(job_id)
+        if job is not None and job.state == "CANCELLED":
+            self._cancelled_jobs.add(job_id)
+            tasks = tuple(self._active_index_tasks.get(job_id, ()))
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._run_lock:
+            pass
+        return job
 
     async def cutover_status(
         self, job_id: str, *, golden_parity_passed: bool
@@ -282,7 +297,12 @@ class ReindexCoordinator:
             except StaleFencingTokenError:
                 _logger.warning("stale reindex source resolution ignored: job=%s", claim.job_id)
             return
+        if claim.job_id in self._cancelled_jobs:
+            return
         index_task = asyncio.create_task(self._documents.index_document_async(claim.document_id))
+        active_tasks = self._active_index_tasks.setdefault(claim.job_id, set())
+        active_tasks.add(index_task)
+        index_task.add_done_callback(active_tasks.discard)
         try:
             while True:
                 done, _ = await asyncio.wait(
@@ -300,6 +320,8 @@ class ReindexCoordinator:
         except asyncio.CancelledError:
             index_task.cancel()
             await asyncio.gather(index_task, return_exceptions=True)
+            if claim.job_id in self._cancelled_jobs:
+                return
             raise
         except StaleFencingTokenError:
             index_task.cancel()

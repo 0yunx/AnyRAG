@@ -12,6 +12,7 @@ from backend.composition import (
     build_graph_dependencies,
     build_indexing_dependencies,
     load_settings,
+    settings_for_workspace,
 )
 from backend.loaders import markdown_source
 from backend.workflows.gc_runtime import GraphGcRunner
@@ -19,12 +20,14 @@ from backend.workflows.gc_runtime import GraphGcRunner
 
 def _environment(**overrides: str) -> dict[str, str]:
     values = {
+        "EMBEDDING_BACKEND": "openai_compatible",
         "EMBEDDING_API_KEY": "test-key",
         "EMBEDDING_BASE_URL": "https://example.test/v1",
         "EMBEDDING_MODEL": "BAAI/bge-m3",
         "EMBEDDING_BATCH_SIZE": "8",
         "CHROMA_PERSIST_DIRECTORY": "data/chroma",
         "SQLITE_DATABASE_URL": "sqlite:///data/anyrag.sqlite3",
+        "VECTOR_COLLECTION_PROFILE": "v1",
         "LLM_API_KEY": "test-key",
         "LLM_BASE_URL": "https://example.test/v1",
         "LLM_MODEL": "test-chat-model",
@@ -39,6 +42,13 @@ def _environment(**overrides: str) -> dict[str, str]:
 def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     settings = load_settings(_environment())
     assert settings.embedding.batch_size == 8
+    assert settings.embedding.backend == "openai_compatible"
+    assert settings.storage.vector_profile == "v1"
+    assert settings.local_embedding.device == "cuda"
+    assert settings.local_embedding.queue_capacity == 8
+    assert not settings.hybrid_retrieval.sparse_enabled
+    assert settings.hybrid_retrieval.rrf_k == 60
+    assert settings.uvicorn_workers == 1
     assert settings.chunking.tokenizer_path == Path("data/models/bge-m3/tokenizer.json")
     assert settings.chunking.max_tokens == 800
     assert settings.chunking.overlap_tokens == 100
@@ -56,6 +66,44 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert settings.graph.entity_context_max_tokens == 2000
     assert settings.graph.relation_context_max_tokens == 3000
     assert not settings.local_reranker.enabled
+    assert not settings.auth.configured
+
+
+def test_settings_validate_static_authentication() -> None:
+    settings = load_settings(
+        _environment(
+            AUTH_ACCOUNTS="admin:admin123,user1:secret",
+            TOKEN_SECRET="test-secret",
+            AUTH_DEFAULT_ACCOUNT="admin",
+            WHITELIST_PATHS="/public,/demo/*",
+        )
+    )
+    assert settings.auth.configured
+    assert tuple(settings.auth.account_map) == ("admin", "user1")
+    assert settings.auth.default_account == "admin"
+
+    with pytest.raises(RagConfigurationError, match="TOKEN_SECRET"):
+        load_settings(_environment(AUTH_ACCOUNTS="admin:admin123"))
+    with pytest.raises(RagConfigurationError, match="AUTH_DEFAULT_ACCOUNT"):
+        load_settings(
+            _environment(
+                AUTH_ACCOUNTS="admin:admin123",
+                TOKEN_SECRET="test-secret",
+                AUTH_DEFAULT_ACCOUNT="missing",
+            )
+        )
+
+
+def test_workspace_settings_override_scope_and_namespace_logs() -> None:
+    settings = load_settings(_environment(INVOCATION_LOG_DIRECTORY="data/logs"))
+
+    tenant = settings_for_workspace(settings, "account-123")
+    default = settings_for_workspace(settings, "default")
+
+    assert tenant.graph.workspace_id == "account-123"
+    assert tenant.invocation_log.directory.parent == Path("data/logs")
+    assert tenant.invocation_log.directory != settings.invocation_log.directory
+    assert default == settings
 
 
 def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:
@@ -96,6 +144,71 @@ def test_settings_validate_optional_qdrant_and_redis_without_connecting() -> Non
         load_settings(_environment(VECTOR_STORE_BACKEND="other"))
     with pytest.raises(RagConfigurationError):
         load_settings(_environment(REDIS_CACHE_ENABLED="true", REDIS_URL="http://localhost:6379"))
+
+
+def test_settings_accept_local_bge_m3_qdrant_v2_profile() -> None:
+    settings = load_settings(
+        _environment(
+            EMBEDDING_BACKEND="local_bge_m3",
+            EMBEDDING_API_KEY="",
+            EMBEDDING_BASE_URL="",
+            VECTOR_STORE_BACKEND="qdrant",
+            VECTOR_COLLECTION_PROFILE="v2",
+            QDRANT_URL="http://localhost:6333",
+            HYBRID_SPARSE_ENABLED="true",
+        )
+    )
+
+    assert settings.embedding.backend == "local_bge_m3"
+    assert settings.embedding.api_key is None
+    assert settings.storage.vector_profile == "v2"
+    assert settings.graph.chunk_collection == "anyrag_chunks_graph_v2"
+    assert settings.local_embedding.model_path == Path(".venv/models/bge-m3")
+    assert settings.local_embedding.use_fp16
+    assert settings.hybrid_retrieval.sparse_enabled
+    assert settings.hybrid_retrieval.sparse_candidate_top_k == 20
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"EMBEDDING_BACKEND": "other"}, "EMBEDDING_BACKEND"),
+        (
+            {
+                "EMBEDDING_BACKEND": "local_bge_m3",
+                "VECTOR_STORE_BACKEND": "chroma",
+                "VECTOR_COLLECTION_PROFILE": "v2",
+            },
+            "Qdrant v2",
+        ),
+        (
+            {
+                "EMBEDDING_BACKEND": "local_bge_m3",
+                "VECTOR_STORE_BACKEND": "qdrant",
+                "VECTOR_COLLECTION_PROFILE": "v1",
+                "QDRANT_URL": "http://localhost:6333",
+            },
+            "Qdrant v2",
+        ),
+        ({"VECTOR_COLLECTION_PROFILE": "v2"}, "v1 vector profile"),
+        ({"HYBRID_SPARSE_ENABLED": "true"}, "local_bge_m3"),
+        ({"LOCAL_EMBEDDING_DEVICE": "auto"}, "cuda or cpu"),
+        (
+            {"LOCAL_EMBEDDING_DEVICE": "cpu", "LOCAL_EMBEDDING_USE_FP16": "true"},
+            "false on cpu",
+        ),
+        ({"LOCAL_EMBEDDING_MODEL_PATH": "data/models/bge-m3"}, "project .venv"),
+        ({"LOCAL_EMBEDDING_MODEL_REPO": "other/model"}, "not allowlisted"),
+        ({"LOCAL_EMBEDDING_PINNED_REVISION": "main"}, "immutable"),
+        ({"LOCAL_EMBEDDING_MAX_CONCURRENCY": "2"}, "between 1 and 1"),
+        ({"UVICORN_WORKERS": "2"}, "between 1 and 1"),
+    ],
+)
+def test_settings_reject_invalid_embedding_profiles(
+    overrides: dict[str, str], message: str
+) -> None:
+    with pytest.raises(RagConfigurationError, match=message):
+        load_settings(_environment(**overrides))
 
 
 def test_settings_reject_non_allowlisted_local_reranker_revision() -> None:

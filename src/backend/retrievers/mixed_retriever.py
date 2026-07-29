@@ -2,9 +2,13 @@
 
 import asyncio
 from dataclasses import asdict, dataclass, field
-from typing import Literal, Mapping, Protocol, Sequence
+from typing import Literal, Mapping, Protocol, Sequence, cast
 
-from backend.embeddings.openai_compatible import AsyncEmbeddingClient
+from backend.embeddings.contracts import (
+    AsyncDenseEmbeddingClient,
+    AsyncEmbeddingRuntime,
+    SparseEmbedding,
+)
 from backend.persistence.graph_repository import (
     ActiveGraphEntity,
     ActiveGraphRelation,
@@ -20,10 +24,17 @@ from backend.retrievers.graph_retrieval import (
     parse_keyword_groups,
     round_robin_fuse,
     search_active_vectors,
+    search_active_sparse_vectors,
+    weighted_rrf,
 )
-from backend.vector_store.contracts import AsyncVectorStore, VectorSearchResult
+from backend.vector_store.contracts import (
+    AsyncHybridVectorStore,
+    AsyncVectorStore,
+    VectorSearchResult,
+)
 
 RetrievalMode = Literal["direct", "entity", "relation", "mix"]
+DirectRetrievalMethod = Literal["hybrid", "dense", "sparse"]
 
 
 class KeywordModel(Protocol):
@@ -116,6 +127,8 @@ class RawVectorRecall:
     rank: int
     score: float
     source_chunk_ids: tuple[str, ...]
+    method: Literal["dense", "sparse"] = "dense"
+    rrf_contribution: float | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +151,11 @@ class RetrievalSettings:
     relation_score_threshold: float | None = None
     graph_aware_enabled: bool = True
     related_chunk_selection: Literal["VECTOR", "WEIGHT"] = "VECTOR"
+    sparse_enabled: bool = False
+    sparse_candidate_top_k: int = 20
+    rrf_k: int = 60
+    dense_weight: float = 1.0
+    sparse_weight: float = 1.0
 
 
 @dataclass
@@ -165,8 +183,9 @@ class MixedRetriever:
         chunk_store: AsyncVectorStore,
         entity_store: AsyncVectorStore,
         relation_store: AsyncVectorStore,
-        embedding: AsyncEmbeddingClient,
+        embedding: AsyncDenseEmbeddingClient,
         keyword_model: KeywordModel,
+        embedding_runtime: AsyncEmbeddingRuntime | None = None,
         settings: RetrievalSettings = RetrievalSettings(),
         cache: RetrievalCache | None = None,
         embedding_model: str = "unknown",
@@ -179,6 +198,7 @@ class MixedRetriever:
             "relation": relation_store,
         }
         self._embedding = embedding
+        self._embedding_runtime = embedding_runtime
         self._keyword_model = keyword_model
         self._settings = settings
         self._cache = cache
@@ -191,6 +211,7 @@ class MixedRetriever:
         question: str,
         mode: RetrievalMode = "mix",
         candidate_top_k: int | None = None,
+        direct_method: DirectRetrievalMethod = "hybrid",
     ) -> MixedRetrievalResult:
         if not question.strip():
             raise ValueError("Retrieval question must not be blank.")
@@ -204,6 +225,7 @@ class MixedRetriever:
             cache_parameters = {
                 **asdict(self._settings),
                 "effective_candidate_top_k": effective_candidate_top_k,
+                "direct_method": direct_method,
             }
             cached = await self._cache.get(
                 workspace_id=self._repository.workspace_id,
@@ -258,7 +280,30 @@ class MixedRetriever:
             if route in requested_routes or needs_question_vector:
                 route_text_indexes[route] = len(texts)
                 texts.append(value)
-        vectors = tuple(await self._embedding.embed_texts(texts=texts))
+        direct_sparse: SparseEmbedding | None = None
+        vectors: tuple[Sequence[float], ...]
+        if self._embedding_runtime is not None:
+            encoded = await self._embedding_runtime.encode(
+                texts=texts,
+                include_sparse=(
+                    self._settings.sparse_enabled
+                    and "direct" in requested_routes
+                    and direct_method != "dense"
+                ),
+            )
+            vectors = tuple(item.dense for item in encoded)
+            if (
+                self._settings.sparse_enabled
+                and "direct" in requested_routes
+                and direct_method != "dense"
+            ):
+                direct_sparse = encoded[route_text_indexes["direct"]].sparse
+                if direct_sparse is None:
+                    raise RetrievalRouteUnavailableError(
+                        "Local BGE-M3 did not return a direct Sparse query vector."
+                    )
+        else:
+            vectors = tuple(await self._embedding.embed_texts(texts=texts))
         if len(vectors) != len(texts):
             raise RetrievalRouteUnavailableError(
                 "Embedding response count does not match retrieval routes."
@@ -266,6 +311,25 @@ class MixedRetriever:
 
         async def search(route: RetrievalRoute) -> _RouteSearchResult:
             kind = "chunk" if route == "direct" else route
+            if route == "direct" and direct_method == "sparse" and not self._settings.sparse_enabled:
+                raise RetrievalRouteUnavailableError(
+                    "The direct Sparse retrieval method is disabled."
+                )
+            if (
+                route == "direct"
+                and self._settings.sparse_enabled
+                and direct_method != "dense"
+            ):
+                if direct_sparse is None:
+                    raise RetrievalRouteUnavailableError(
+                        "The direct Sparse query vector is unavailable."
+                    )
+                return await self._direct_hybrid_route(
+                    dense_embedding=vectors[route_text_indexes[route]],
+                    sparse_embedding=direct_sparse,
+                    candidate_top_k=effective_candidate_top_k,
+                    method=direct_method,
+                )
             results = await search_active_vectors(
                 store=self._stores[route],
                 repository=self._repository,
@@ -415,6 +479,128 @@ class MixedRetriever:
                 index_version=cache_index_version,
             )
         return retrieval_result
+
+    async def _direct_hybrid_route(
+        self,
+        *,
+        dense_embedding: Sequence[float],
+        sparse_embedding: SparseEmbedding,
+        candidate_top_k: int,
+        method: DirectRetrievalMethod = "hybrid",
+    ) -> _RouteSearchResult:
+        async def search_dense() -> Sequence[VectorSearchResult]:
+            return await search_active_vectors(
+                store=self._stores["direct"],
+                repository=self._repository,
+                kind="chunk",
+                query_embedding=dense_embedding,
+                workspace_id=self._repository.workspace_id,
+                top_k=candidate_top_k,
+                initial_candidates=candidate_top_k * self._settings.oversample_factor,
+                candidate_cap=self._settings.candidate_cap,
+            )
+
+        async def search_sparse() -> Sequence[VectorSearchResult]:
+            return await search_active_sparse_vectors(
+                store=cast(AsyncHybridVectorStore, self._stores["direct"]),
+                repository=self._repository,
+                query_embedding=sparse_embedding,
+                workspace_id=self._repository.workspace_id,
+                top_k=min(
+                    self._settings.sparse_candidate_top_k,
+                    self._settings.candidate_cap,
+                ),
+                initial_candidates=(
+                    self._settings.sparse_candidate_top_k
+                    * self._settings.oversample_factor
+                ),
+                candidate_cap=self._settings.candidate_cap,
+            )
+        reasons: list[str] = []
+        if method == "dense":
+            dense = tuple(await search_dense())
+            sparse: tuple[VectorSearchResult, ...] = ()
+        elif method == "sparse":
+            dense = ()
+            sparse = tuple(await search_sparse())
+        else:
+            dense_result, sparse_result = await asyncio.gather(
+                search_dense(), search_sparse(), return_exceptions=True
+            )
+            if isinstance(dense_result, BaseException) and isinstance(
+                sparse_result, BaseException
+            ):
+                raise RetrievalRouteUnavailableError(
+                    "Both direct Dense and Sparse recall are unavailable."
+                ) from dense_result
+            if isinstance(dense_result, BaseException):
+                reasons.append("direct_dense_unavailable")
+                dense = ()
+            else:
+                dense = tuple(dense_result)
+            if isinstance(sparse_result, BaseException):
+                reasons.append("direct_sparse_unavailable")
+                sparse = ()
+            else:
+                sparse = tuple(sparse_result)
+        threshold = self._settings.chunk_score_threshold
+        if threshold is not None:
+            dense = tuple(item for item in dense if item.score >= threshold)
+        fused = weighted_rrf(
+            dense,
+            sparse,
+            k=self._settings.rrf_k,
+            dense_weight=self._settings.dense_weight,
+            sparse_weight=self._settings.sparse_weight,
+            limit=candidate_top_k,
+        )
+        dense_by_id = {item.record_id: item for item in fused}
+        recalls = [
+            RawVectorRecall(
+                "direct",
+                result.record_id,
+                rank,
+                result.score,
+                (result.record_id,),
+                "dense",
+                (
+                    dense_by_id[result.record_id].dense_contribution
+                    if result.record_id in dense_by_id
+                    else self._settings.dense_weight / (self._settings.rrf_k + rank)
+                ),
+            )
+            for rank, result in enumerate(dense, start=1)
+        ]
+        recalls.extend(
+            RawVectorRecall(
+                "direct",
+                result.record_id,
+                rank,
+                result.score,
+                (result.record_id,),
+                "sparse",
+                (
+                    dense_by_id[result.record_id].sparse_contribution
+                    if result.record_id in dense_by_id
+                    else self._settings.sparse_weight / (self._settings.rrf_k + rank)
+                ),
+            )
+            for rank, result in enumerate(sparse, start=1)
+        )
+        return _RouteSearchResult(
+            candidates=tuple(
+                RouteCandidate(
+                    item.record_id,
+                    "direct",
+                    item.score,
+                    rank=rank,
+                    occurrence_count=item.occurrence_count,
+                )
+                for rank, item in enumerate(fused, start=1)
+            ),
+            vector_recall=tuple(recalls),
+            reasons=tuple(reasons),
+        )
 
     async def _graph_route(
         self,

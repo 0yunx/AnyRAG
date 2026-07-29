@@ -3,7 +3,7 @@
 import csv
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -18,6 +18,24 @@ from backend.evaluation.metrics import CaseObservation
 
 class EvaluationRunError(RuntimeError):
     """Raised when an evaluation target cannot return a valid safe response."""
+
+
+EvaluationProfile = Literal[
+    "direct-dense",
+    "direct-sparse",
+    "direct-hybrid",
+    "legacy-mix",
+    "hybrid-mix",
+    "hybrid-mix-rerank",
+]
+EVALUATION_PROFILES: tuple[EvaluationProfile, ...] = (
+    "direct-dense",
+    "direct-sparse",
+    "direct-hybrid",
+    "legacy-mix",
+    "hybrid-mix",
+    "hybrid-mix-rerank",
+)
 
 
 def load_fixture_observations(
@@ -150,8 +168,15 @@ def _candidate_span(item: dict[str, Any]) -> EvidenceSpan:
 
 
 class LocalApiEvaluationClient:
-    def __init__(self, *, base_url: str, timeout_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        profile: EvaluationProfile = "hybrid-mix-rerank",
+        timeout_seconds: float = 30.0,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
+        self._profile = profile
         self._timeout = timeout_seconds
         self.configuration: dict[str, object] = {}
 
@@ -162,8 +187,12 @@ class LocalApiEvaluationClient:
         request_payload = {
             "question": case.question,
             "similarity_top_k": 5,
-            "retrieval_mode": case.retrieval_mode,
+            "retrieval_mode": (
+                "direct" if self._profile.startswith("direct-") else "mix"
+            ),
         }
+        if self._profile.startswith("direct-"):
+            request_payload["direct_method"] = self._profile.removeprefix("direct-")
         retrieval = self._post("/api/rag/retrieve", request_payload)
         if not self.configuration:
             configuration = retrieval.get("configuration")
@@ -172,18 +201,33 @@ class LocalApiEvaluationClient:
                 raise EvaluationRunError("Retrieval response has no configuration identity.")
             self.configuration = {
                 **configuration,
+                "evaluation_profile": self._profile,
                 "similarity_top_k": retrieval.get("similarity_top_k"),
                 "candidate_top_k": retrieval.get("candidate_top_k"),
                 "server_max_input_tokens": budget.get("server_max_input_tokens"),
                 "reserved_answer_tokens": budget.get("reserved_answer_tokens"),
             }
+            sparse_enabled = configuration.get("sparse_enabled")
+            if self._profile == "legacy-mix" and sparse_enabled is not False:
+                raise EvaluationRunError(
+                    "legacy-mix evaluation requires HYBRID_SPARSE_ENABLED=false."
+                )
+            if self._profile in {
+                "direct-sparse",
+                "direct-hybrid",
+                "hybrid-mix",
+                "hybrid-mix-rerank",
+            } and sparse_enabled is not True:
+                raise EvaluationRunError(
+                    "The selected evaluation profile requires learned sparse retrieval."
+                )
         answer = self._post("/api/rag/ask", request_payload)
         candidates = [
             item
             for item in retrieval.get("candidates", [])
-            if isinstance(item, dict) and item.get("post_rerank_rank") is not None
+            if isinstance(item, dict)
         ]
-        candidates.sort(key=lambda item: int(item["post_rerank_rank"]))
+        candidates = self._ordered_candidates(retrieval, candidates)
         spans_by_chunk: dict[str, EvidenceSpan] = {}
         retrieved: list[EvidenceSpan] = []
         contexts: list[str] = []
@@ -210,10 +254,30 @@ class LocalApiEvaluationClient:
             case_id=case.case_id,
             retrieved=tuple(retrieved),
             citations=citations,
-            no_result=retrieval.get("status") == "no_match",
+            no_result=not retrieved,
             response=str(answer.get("answer", "")),
             retrieved_contexts=tuple(contexts),
         )
+
+    def _ordered_candidates(
+        self,
+        retrieval: dict[str, Any],
+        candidates: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if self._profile == "direct-hybrid":
+            candidates = [
+                item
+                for item in candidates
+                if "direct" in item.get("retrieval_paths", [])
+            ]
+        rank_field = (
+            "post_rerank_rank"
+            if self._profile == "hybrid-mix-rerank"
+            else "pre_rerank_rank"
+        )
+        ranked = [item for item in candidates if item.get(rank_field) is not None]
+        ranked.sort(key=lambda item: int(item[rank_field]))
+        return ranked
 
     def _post(self, path: str, payload: dict[str, object]) -> dict[str, Any]:
         request = Request(

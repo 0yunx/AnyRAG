@@ -5,6 +5,8 @@
       "citations": [
         {
           "end_offset": 123,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 39
         }
@@ -13,11 +15,15 @@
       "retrieved": [
         {
           "end_offset": 123,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 39
         },
         {
           "end_offset": 121,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 50
         }
@@ -28,6 +34,8 @@
       "citations": [
         {
           "end_offset": 211,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 124
         }
@@ -36,6 +44,8 @@
       "retrieved": [
         {
           "end_offset": 211,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 124
         }
@@ -46,6 +56,8 @@
       "citations": [
         {
           "end_offset": 312,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 232
         }
@@ -54,6 +66,8 @@
       "retrieved": [
         {
           "end_offset": 312,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 232
         }
@@ -64,6 +78,8 @@
       "citations": [
         {
           "end_offset": 393,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 313
         }
@@ -72,6 +88,8 @@
       "retrieved": [
         {
           "end_offset": 393,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 313
         }
@@ -82,6 +100,8 @@
       "citations": [
         {
           "end_offset": 488,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 409
         }
@@ -90,6 +110,8 @@
       "retrieved": [
         {
           "end_offset": 488,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "retrieval-guide.md",
           "start_offset": 409
         }
@@ -100,6 +122,8 @@
       "citations": [
         {
           "end_offset": 121,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 50
         }
@@ -108,6 +132,8 @@
       "retrieved": [
         {
           "end_offset": 121,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 50
         }
@@ -118,6 +144,8 @@
       "citations": [
         {
           "end_offset": 199,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 122
         }
@@ -126,6 +154,8 @@
       "retrieved": [
         {
           "end_offset": 199,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 122
         }
@@ -136,6 +166,8 @@
       "citations": [
         {
           "end_offset": 368,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 291
         }
@@ -144,6 +176,8 @@
       "retrieved": [
         {
           "end_offset": 368,
+          "page_numbers": [],
+          "row_numbers": [],
           "source_path": "operations-guide.md",
           "start_offset": 291
         }
@@ -160,64 +194,151 @@
       "citations": [],
       "no_result": true,
       "retrieved": []
+    },
+    {
+      "case_id": "pdf-page-provenance",
+      "citations": [
+        {
+          "end_offset": null,
+          "page_numbers": [
+            2
+          ],
+          "row_numbers": [],
+          "source_path": "pdf-provenance.pdf",
+          "start_offset": null
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": null,
+          "page_numbers": [
+            2
+          ],
+          "row_numbers": [],
+          "source_path": "pdf-provenance.pdf",
+          "start_offset": null
+        }
+      ]
+    },
+    {
+      "case_id": "csv-row-provenance",
+      "citations": [
+        {
+          "end_offset": null,
+          "page_numbers": [],
+          "row_numbers": [
+            2
+          ],
+          "source_path": "csv-provenance.csv",
+          "start_offset": null
+        }
+      ],
+      "no_result": false,
+      "retrieved": [
+        {
+          "end_offset": null,
+          "page_numbers": [],
+          "row_numbers": [
+            2
+          ],
+          "source_path": "csv-provenance.csv",
+          "start_offset": null
+        }
+      ]
     }
   ],
   "configuration": {
     "chunking_policy_version": "markdown-clean-bge-v2",
     "embedding_model": "BAAI/bge-m3",
+    "evaluation_profile": "hybrid-mix-rerank",
     "reranker_model": "fixture",
     "similarity_top_k": 5
   },
   "dataset": {
-    "hash": "1488cfdc03e6e5d6d83779e945867b2eb6518ab5da336000904c9c9244a45e24",
+    "hash": "d00765b4a57c3a73da54fb337186dca79edfdb280e4b2d447c27a605ffaac565",
     "version": "rag-v1"
   },
-  "generated_at": "2026-07-21T04:46:48.303249+00:00",
+  "generated_at": "2026-07-27T11:27:31.355332+00:00",
   "git": {
     "dirty": true,
-    "revision": "3ebba052724cb03bb9a6e8509639e060f56f198f"
+    "revision": "91fab58f22e5c988c97155dedd6160199ef87abd"
   },
   "metrics": {
     "citation_correctness": {
-      "denominator": 8,
-      "numerator": 8.0,
+      "denominator": 10,
+      "numerator": 10.0,
       "value": 1.0
     },
-    "metric_schema_version": "rag-retrieval-v1",
+    "metric_schema_version": "rag-retrieval-v3",
     "mrr": {
-      "denominator": 8,
-      "numerator": 8.0,
+      "denominator": 10,
+      "numerator": 10.0,
       "value": 1.0
     },
-    "no_result_accuracy": {
-      "denominator": 10,
-      "numerator": 10,
-      "value": 1.0
-    },
-    "no_result_rate": {
-      "denominator": 10,
-      "numerator": 2,
-      "value": 0.2
-    },
-    "recall_at_k": {
+    "ndcg_at_k": {
       "1": {
-        "denominator": 8,
-        "numerator": 8.0,
+        "denominator": 10,
+        "numerator": 10.0,
         "value": 1.0
       },
       "3": {
-        "denominator": 8,
-        "numerator": 8.0,
+        "denominator": 10,
+        "numerator": 10.0,
         "value": 1.0
       },
       "5": {
-        "denominator": 8,
-        "numerator": 8.0,
+        "denominator": 10,
+        "numerator": 10.0,
+        "value": 1.0
+      }
+    },
+    "no_result_accuracy": {
+      "denominator": 12,
+      "numerator": 12,
+      "value": 1.0
+    },
+    "no_result_rate": {
+      "denominator": 12,
+      "numerator": 2,
+      "value": 0.16666666666666666
+    },
+    "precision_at_k": {
+      "1": {
+        "denominator": 10,
+        "numerator": 10.0,
+        "value": 1.0
+      },
+      "3": {
+        "denominator": 10,
+        "numerator": 3.3333333333333335,
+        "value": 0.33333333333333337
+      },
+      "5": {
+        "denominator": 10,
+        "numerator": 1.9999999999999998,
+        "value": 0.19999999999999998
+      }
+    },
+    "recall_at_k": {
+      "1": {
+        "denominator": 10,
+        "numerator": 10.0,
+        "value": 1.0
+      },
+      "3": {
+        "denominator": 10,
+        "numerator": 10.0,
+        "value": 1.0
+      },
+      "5": {
+        "denominator": 10,
+        "numerator": 10.0,
         "value": 1.0
       }
     }
   },
   "mode": "fixture",
   "ragas": null,
-  "result_schema_version": "anyrag-evaluation-result-v1"
+  "result_schema_version": "anyrag-evaluation-result-v3"
 }

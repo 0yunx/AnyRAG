@@ -16,6 +16,7 @@ from backend.core.contracts import (
 from backend.logging import InvocationContext
 from backend.rerankers import FallbackReranker
 from backend.retrievers.mixed_retriever import (
+    DirectRetrievalMethod,
     MixedRetrievalResult,
     RetrievalMode,
     RawVectorRecall,
@@ -33,6 +34,7 @@ class RetrievalEngine(Protocol):
         question: str,
         mode: RetrievalMode,
         candidate_top_k: int | None = None,
+        direct_method: DirectRetrievalMethod = "hybrid",
     ) -> MixedRetrievalResult: ...
 
 
@@ -81,6 +83,7 @@ class RetrieveRagWorkflow:
                 question=question,
                 mode=options.retrieval_mode,
                 candidate_top_k=options.candidate_top_k,
+                direct_method=options.direct_method,
             )
         except RagRetrievalError:
             raise
@@ -135,13 +138,13 @@ class RetrieveRagWorkflow:
         return tuple(
             VectorRecallItem(
                 route=candidate.route,
-                record_kind=(
-                    "chunk" if candidate.route == "direct" else candidate.route
-                ),
+                record_kind=("chunk" if candidate.route == "direct" else candidate.route),
                 record_id=candidate.record_id,
                 rank=candidate.rank,
                 score=candidate.score,
                 source_chunk_ids=candidate.source_chunk_ids,
+                method=candidate.method,
+                rrf_contribution=candidate.rrf_contribution,
             )
             for candidate in candidates
         )
@@ -153,8 +156,7 @@ class RetrieveRagWorkflow:
         included: tuple[RetrievedContext, ...],
     ) -> tuple[RetrievalCandidateReport, ...]:
         post_ranks = {
-            context.chunk.chunk_id: rank
-            for rank, context in enumerate(reranked, start=1)
+            context.chunk.chunk_id: rank for rank, context in enumerate(reranked, start=1)
         }
         included_ids = {context.chunk.chunk_id for context in included}
         reports: list[RetrievalCandidateReport] = []

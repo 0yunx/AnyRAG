@@ -11,6 +11,7 @@ from backend.persistence.graph_repository import (
 )
 import pytest
 
+from backend.embeddings.contracts import HybridEmbedding, SparseEmbedding
 from backend.retrievers.mixed_retriever import (
     MixedRetriever,
     RetrievalRouteUnavailableError,
@@ -109,6 +110,23 @@ class FakeEmbedding:
     async def embed_texts(self, *, texts: Sequence[str]) -> Sequence[Sequence[float]]:
         self.calls.append(tuple(texts))
         return tuple([float(index)] * 1024 for index, _ in enumerate(texts))
+
+
+class FakeHybridRuntime:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], bool]] = []
+
+    async def encode(
+        self, *, texts: Sequence[str], include_sparse: bool
+    ) -> tuple[HybridEmbedding, ...]:
+        self.calls.append((tuple(texts), include_sparse))
+        return tuple(
+            HybridEmbedding(
+                dense=tuple([float(index)] * 1024),
+                sparse=SparseEmbedding((1,), (1.0,)) if include_sparse else None,
+            )
+            for index, _ in enumerate(texts)
+        )
 
 
 class FakeKeywordModel:
@@ -525,5 +543,193 @@ def test_graph_expansion_failure_degrades_mix_without_mutating_active_state() ->
             "relation:RuntimeError",
         )
         assert repository.active_generation == "baseline"
+
+    asyncio.run(scenario())
+
+
+def test_direct_hybrid_rrf_combines_dense_sparse_and_preserves_method_diagnostics() -> None:
+    class HybridStore(FakeStore):
+        def __init__(self) -> None:
+            super().__init__("chunk", "unused")
+
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (
+                VectorSearchResult("chunk-a", "dense-a", 0.91, {}),
+                VectorSearchResult("chunk-b", "dense-b", 0.80, {}),
+            )
+
+        async def search_sparse(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (
+                VectorSearchResult("chunk-c", "sparse-c", 8.0, {}),
+                VectorSearchResult("chunk-b", "sparse-b", 3.0, {}),
+            )
+
+    async def scenario() -> None:
+        runtime = FakeHybridRuntime()
+        result = await MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=HybridStore(),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=runtime,  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(
+                candidate_top_k=3,
+                oversample_factor=1,
+                candidate_cap=3,
+                sparse_enabled=True,
+                sparse_candidate_top_k=3,
+            ),
+        ).retrieve(question="How does Azure authentication work?", mode="direct")
+
+        assert runtime.calls == [(("How does Azure authentication work?",), True)]
+        assert [context.chunk.chunk_id for context in result.contexts] == [
+            "chunk-b",
+            "chunk-a",
+            "chunk-c",
+        ]
+        assert result.contexts[0].duplicate_occurrences == 2
+        assert [(item.method, item.record_id, item.rank) for item in result.vector_recall] == [
+            ("dense", "chunk-a", 1),
+            ("dense", "chunk-b", 2),
+            ("sparse", "chunk-c", 1),
+            ("sparse", "chunk-b", 2),
+        ]
+        assert all(item.rrf_contribution is not None for item in result.vector_recall)
+
+    asyncio.run(scenario())
+
+
+def test_direct_dense_profile_is_not_truncated_by_hybrid_rrf() -> None:
+    class DisjointStore(FakeStore):
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (
+                VectorSearchResult("chunk-dense-a", "dense-a", 0.91, {}),
+                VectorSearchResult("chunk-dense-b", "dense-b", 0.80, {}),
+            )
+
+        async def search_sparse(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (
+                VectorSearchResult("chunk-sparse-a", "sparse-a", 8.0, {}),
+                VectorSearchResult("chunk-sparse-b", "sparse-b", 7.0, {}),
+            )
+
+    async def retrieve(method: str):
+        runtime = FakeHybridRuntime()
+        result = await MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=DisjointStore("chunk", "unused"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=runtime,  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(
+                candidate_top_k=2,
+                oversample_factor=1,
+                candidate_cap=2,
+                sparse_enabled=True,
+                sparse_candidate_top_k=2,
+            ),
+        ).retrieve(
+            question="How does Azure authentication work?",
+            mode="direct",
+            direct_method=method,  # type: ignore[arg-type]
+        )
+        return result, runtime
+
+    async def scenario() -> None:
+        hybrid, _ = await retrieve("hybrid")
+        dense, runtime = await retrieve("dense")
+
+        hybrid_ids = {context.chunk.chunk_id for context in hybrid.contexts}
+        assert "chunk-dense-b" not in hybrid_ids
+        assert [context.chunk.chunk_id for context in dense.contexts] == [
+            "chunk-dense-a",
+            "chunk-dense-b",
+        ]
+        assert runtime.calls == [(('How does Azure authentication work?',), False)]
+        assert {item.method for item in dense.vector_recall} == {"dense"}
+
+    asyncio.run(scenario())
+
+
+def test_direct_sparse_profile_does_not_execute_dense_recall() -> None:
+    class SparseIsolatedStore(FakeStore):
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            raise AssertionError("dense recall must not run")
+
+        async def search_sparse(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (VectorSearchResult("chunk-sparse", "sparse", 8.0, {}),)
+
+    async def scenario() -> None:
+        result = await MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=SparseIsolatedStore("chunk", "unused"),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=FakeHybridRuntime(),  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(
+                candidate_top_k=1,
+                oversample_factor=1,
+                candidate_cap=1,
+                sparse_enabled=True,
+                sparse_candidate_top_k=1,
+            ),
+        ).retrieve(
+            question="How does Azure authentication work?",
+            mode="direct",
+            direct_method="sparse",
+        )
+
+        assert [context.chunk.chunk_id for context in result.contexts] == ["chunk-sparse"]
+        assert not result.diagnostics.degraded
+        assert {item.method for item in result.vector_recall} == {"sparse"}
+
+    asyncio.run(scenario())
+
+
+def test_direct_hybrid_fails_open_for_one_method_and_closed_for_both() -> None:
+    class SparseOnlyStore(FakeStore):
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            raise AsyncVectorStoreError("dense private failure")
+
+        async def search_sparse(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (VectorSearchResult("chunk-sparse", "sparse", 4.0, {}),)
+
+    class MissingBothStore(SparseOnlyStore):
+        async def search_sparse(self, **_: Any) -> Sequence[VectorSearchResult]:
+            raise AsyncVectorStoreError("sparse private failure")
+
+    async def build(store: FakeStore):
+        return await MixedRetriever(
+            repository=FakeRepository(),  # type: ignore[arg-type]
+            chunk_store=store,  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=FakeHybridRuntime(),  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            settings=RetrievalSettings(
+                candidate_top_k=1,
+                oversample_factor=1,
+                candidate_cap=1,
+                sparse_enabled=True,
+                sparse_candidate_top_k=1,
+            ),
+        ).retrieve(question="How does Azure authentication work?", mode="direct")
+
+    async def scenario() -> None:
+        sparse_only = await build(SparseOnlyStore("chunk", "unused"))
+        assert [context.chunk.chunk_id for context in sparse_only.contexts] == ["chunk-sparse"]
+        assert sparse_only.diagnostics.degraded
+        assert sparse_only.diagnostics.reasons == ("direct_dense_unavailable",)
+
+        with pytest.raises(RetrievalRouteUnavailableError) as caught:
+            await build(MissingBothStore("chunk", "unused"))
+        assert "private" not in str(caught.value)
 
     asyncio.run(scenario())

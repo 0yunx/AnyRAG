@@ -56,7 +56,13 @@ class OpenAICompatibleEmbeddingClient:
     """Added adapter: sends ordered batches through the configured compatible endpoint."""
 
     def __init__(self, settings: EmbeddingSettings) -> None:
-        if settings.model != MVP_EMBEDDING_MODEL or settings.batch_size <= 0:
+        if (
+            settings.backend != "openai_compatible"
+            or not settings.api_key
+            or not settings.base_url
+            or settings.model != MVP_EMBEDDING_MODEL
+            or settings.batch_size <= 0
+        ):
             raise EmbeddingConfigurationError("Invalid MVP embedding settings.")
         self._client = OpenAI(api_key=settings.api_key, base_url=settings.base_url)
         self._model = settings.model
@@ -82,7 +88,13 @@ class AsyncOpenAICompatibleEmbeddingClient:
     """Native async adapter that preserves one ordered provider batch."""
 
     def __init__(self, settings: EmbeddingSettings) -> None:
-        if settings.model != MVP_EMBEDDING_MODEL or settings.batch_size <= 0:
+        if (
+            settings.backend != "openai_compatible"
+            or not settings.api_key
+            or not settings.base_url
+            or settings.model != MVP_EMBEDDING_MODEL
+            or settings.batch_size <= 0
+        ):
             raise EmbeddingConfigurationError("Invalid MVP embedding settings.")
         self._client = AsyncOpenAI(api_key=settings.api_key, base_url=settings.base_url)
         self._model = settings.model

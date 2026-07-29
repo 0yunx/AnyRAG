@@ -634,3 +634,78 @@ class ReindexJobItem(Base):
     claim_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class VectorProfileMigration(Base):
+    __tablename__ = "vector_profile_migrations"
+    __table_args__ = (Index("ix_vector_profile_migration_state", "workspace_id", "state"),)
+
+    migration_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    reindex_job_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    from_profile: Mapped[str] = mapped_column(String(1024), nullable=False)
+    to_profile: Mapped[str] = mapped_column(String(1024), nullable=False)
+    baseline_index_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    expected_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actual_chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actual_entity_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actual_relation_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    evaluation_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    failure_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VectorProfileSourceBaseline(Base):
+    __tablename__ = "vector_profile_source_baselines"
+
+    migration_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    active_source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_source_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    current_content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parser_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    parser_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chunking_policy_identity: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    collection_identity: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class VectorProfileDocumentBaseline(Base):
+    __tablename__ = "vector_profile_document_baselines"
+
+    migration_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    document_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    active_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    current_content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    chunking_policy_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    collection_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    embedding_dimension: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    last_error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class VectorProfilePointerBaseline(Base):
+    __tablename__ = "vector_profile_pointer_baselines"
+
+    migration_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    workspace_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    vector_kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    logical_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    pointer_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    physical_id: Mapped[str] = mapped_column(String(512), nullable=False)
+    aggregate_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    source_generation_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

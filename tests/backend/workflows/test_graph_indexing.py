@@ -2,9 +2,11 @@
 
 import asyncio
 from dataclasses import replace
+import math
 from typing import Sequence
 
-from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
+from backend.core.contracts import BGE_M3_MODEL_REVISION, CHUNKING_POLICY_VERSION, MarkdownChunk
+from backend.embeddings.contracts import HybridEmbedding, SparseEmbedding
 from backend.loaders.markdown_source import MarkdownDocument
 from backend.persistence.graph_repository import (
     ActiveDocumentState,
@@ -83,18 +85,49 @@ class FakeRepository:
 
 
 class FakeStore:
-    def __init__(self, kind: str) -> None:
-        self.identity = VectorCollectionIdentity(f"{kind}-v1", kind)  # type: ignore[arg-type]
+    def __init__(
+        self, kind: str, *, v2: bool = False, normalize_dense_on_readback: bool = False
+    ) -> None:
+        self.identity = VectorCollectionIdentity(
+            f"{kind}-v{'2' if v2 else '1'}",
+            kind,  # type: ignore[arg-type]
+            schema_version="source-vector-v2" if v2 else "graph-v1",
+            embedding_protocol=("flagembedding-bge-m3-v1" if v2 else "openai-compatible-v1"),
+            vector_profile=(
+                "named-dense-sparse-v2"
+                if v2 and kind == "chunk"
+                else "named-dense-v2"
+                if v2
+                else "unnamed-dense-v1"
+            ),
+            embedding_revision=BGE_M3_MODEL_REVISION if v2 else None,
+            sparse_protocol=("bge-m3-lexical-weights-v1" if v2 and kind == "chunk" else None),
+        )
         self.records: list[VectorRecord] = []
         self.events: list[str] = []
+        self.normalize_dense_on_readback = normalize_dense_on_readback
 
     async def upsert(self, records: Sequence[VectorRecord]) -> None:
         self.records.extend(records)
         self.events.append("upsert")
 
     async def get_by_ids(self, **_: object) -> Sequence[VectorSearchResult]:
+        def readback_embedding(record: VectorRecord) -> tuple[float, ...]:
+            embedding = tuple(record.embedding)
+            if not self.normalize_dense_on_readback:
+                return embedding
+            norm = math.sqrt(math.fsum(value * value for value in embedding))
+            return tuple(value / norm for value in embedding) if norm > 0 else embedding
+
         return tuple(
-            VectorSearchResult(record.record_id, record.physical_id, 1.0, {})
+            VectorSearchResult(
+                record.record_id,
+                record.physical_id,
+                1.0,
+                {},
+                readback_embedding(record),
+                record.sparse_embedding,
+            )
             for record in self.records
         )
 
@@ -111,13 +144,40 @@ class FakeEmbedding:
         return tuple([0.0] * 1024 for _ in texts)
 
 
+class FakeHybridRuntime:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[str, ...], bool]] = []
+
+    async def encode(
+        self, *, texts: Sequence[str], include_sparse: bool
+    ) -> tuple[HybridEmbedding, ...]:
+        self.calls.append((tuple(texts), include_sparse))
+        return tuple(
+            HybridEmbedding(
+                dense=(0.9999,) + tuple([0.0] * 1023),
+                sparse=SparseEmbedding((index + 1,), (1.0,)) if include_sparse else None,
+            )
+            for index, _ in enumerate(texts)
+        )
+
+
 class FakeExtractor:
     async def extract(self, **_: object) -> ChunkGraphExtraction:
         return ChunkGraphExtraction.model_validate(
             {
                 "entities": [
-                    {"name": "Azure", "entity_type": "platform", "description": "Cloud", "evidence": "Azure"},
-                    {"name": "OAuth", "entity_type": "protocol", "description": "Auth", "evidence": "OAuth"},
+                    {
+                        "name": "Azure",
+                        "entity_type": "platform",
+                        "description": "Cloud",
+                        "evidence": "Azure",
+                    },
+                    {
+                        "name": "OAuth",
+                        "entity_type": "protocol",
+                        "description": "Auth",
+                        "evidence": "OAuth",
+                    },
                 ],
                 "relations": [
                     {
@@ -173,7 +233,11 @@ def test_generation_publishes_only_after_one_embedding_batch_and_vector_readback
         )
         assert result.status == "indexed"
         assert len(embedding.calls) == 1 and len(embedding.calls[0]) == 4
-        assert [len(store.records) for store in (chunk_store, entity_store, relation_store)] == [1, 2, 1]
+        assert [len(store.records) for store in (chunk_store, entity_store, relation_store)] == [
+            1,
+            2,
+            1,
+        ]
         assert repository.events == [
             "lease",
             "begin",
@@ -212,5 +276,63 @@ def test_empty_document_generation_receives_explicit_current_policy() -> None:
         assert repository.begin_kwargs["chunking_policy_version"] == (
             "markdown-clean-bge-v2:empty-policy"
         )
+
+    asyncio.run(scenario())
+
+
+def test_v2_generation_uses_one_hybrid_batch_and_persists_sparse_only_on_chunks() -> None:
+    async def summarize(_: str, __: str, values: Sequence[str]) -> str:
+        return "\n".join(values)
+
+    async def scenario() -> None:
+        repository = FakeRepository()
+        dense = FakeEmbedding()
+        runtime = FakeHybridRuntime()
+        stores = (
+            FakeStore("chunk", v2=True, normalize_dense_on_readback=True),
+            FakeStore("entity", v2=True, normalize_dense_on_readback=True),
+            FakeStore("relation", v2=True, normalize_dense_on_readback=True),
+        )
+        chunk = MarkdownChunk(
+            "doc",
+            "doc:hash:0",
+            0,
+            "# Guide",
+            "guide.md",
+            "hash",
+            CHUNKING_POLICY_VERSION,
+            2,
+            ("Guide",),
+            0,
+            len("# Guide"),
+        )
+
+        result = await index_graph_document(
+            document=MarkdownDocument("doc", "guide.md", "guide.md", "hash", "# Guide"),
+            chunks=[chunk],
+            chunking_policy_version=CHUNKING_POLICY_VERSION,
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=stores[0],  # type: ignore[arg-type]
+            entity_store=stores[1],  # type: ignore[arg-type]
+            relation_store=stores[2],  # type: ignore[arg-type]
+            embedding=dense,
+            embedding_runtime=runtime,  # type: ignore[arg-type]
+            extractor=FakeExtractor(),
+            summarize=summarize,
+            owner_id="worker",
+        )
+
+        assert result.status == "indexed"
+        assert dense.calls == []
+        assert len(runtime.calls) == 1
+        assert runtime.calls[0][1] is True
+        assert len(runtime.calls[0][0]) == 4
+        assert stores[0].records[0].sparse_embedding is not None
+        assert all(
+            record.sparse_embedding is None for store in stores[1:] for record in store.records
+        )
+        collection_identity = str(repository.begin_kwargs["collection_identity"])
+        assert "source-vector-v2" in collection_identity
+        assert BGE_M3_MODEL_REVISION in collection_identity
 
     asyncio.run(scenario())

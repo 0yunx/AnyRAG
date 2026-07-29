@@ -3,11 +3,14 @@
 import asyncio
 from collections.abc import Sequence
 
+from backend.embeddings.contracts import SparseEmbedding
 from backend.retrievers.graph_retrieval import (
     RouteCandidate,
     parse_keyword_groups,
     round_robin_fuse,
+    search_active_sparse_vectors,
     search_active_vectors,
+    weighted_rrf,
 )
 from backend.vector_store.contracts import VectorCollectionIdentity, VectorSearchResult
 
@@ -83,9 +86,7 @@ def test_stale_physical_pointer_is_filtered_and_candidate_window_refills() -> No
 
 def test_source_vector_schema_uses_source_pointer_validation_only() -> None:
     class Store:
-        identity = VectorCollectionIdentity(
-            "chunks-v1", "chunk", schema_version="source-vector-v1"
-        )
+        identity = VectorCollectionIdentity("chunks-v1", "chunk", schema_version="source-vector-v1")
 
         async def search(self, **_: object) -> Sequence[VectorSearchResult]:
             return (VectorSearchResult("active", "physical-active", 0.8, {}),)
@@ -173,5 +174,74 @@ def test_subset_search_refills_after_stale_pointer_without_reembedding() -> None
         )
         assert empty == ()
         assert len(store.calls) == 2
+
+    asyncio.run(scenario())
+
+
+def test_weighted_rrf_deduplicates_and_orders_ties_deterministically() -> None:
+    dense = (
+        VectorSearchResult("chunk-a", "dense-a", 0.91, {}),
+        VectorSearchResult("chunk-b", "dense-b", 0.80, {}),
+    )
+    sparse = (
+        VectorSearchResult("chunk-c", "sparse-c", 8.0, {}),
+        VectorSearchResult("chunk-b", "sparse-b", 3.0, {}),
+    )
+
+    fused = weighted_rrf(dense, sparse, k=60, dense_weight=1.0, sparse_weight=1.0, limit=3)
+
+    assert [item.record_id for item in fused] == ["chunk-b", "chunk-a", "chunk-c"]
+    assert fused[0].dense_rank == 2 and fused[0].sparse_rank == 2
+    assert fused[0].score == 2 / 62
+    assert fused[0].dense_score == 0.8
+    assert fused[0].sparse_score == 3.0
+    assert fused[0].occurrence_count == 2
+
+
+def test_sparse_refill_validates_source_pointers_before_rrf() -> None:
+    class Store:
+        identity = VectorCollectionIdentity(
+            "chunks-v2",
+            "chunk",
+            schema_version="source-vector-v2",
+            vector_profile="named-dense-sparse-v2",
+            embedding_revision="revision",
+            sparse_protocol="bge-m3-lexical-weights-v1",
+        )
+
+        def __init__(self) -> None:
+            self.windows: list[int] = []
+
+        async def search_sparse(self, *, top_k: int, **_: object) -> Sequence[VectorSearchResult]:
+            self.windows.append(top_k)
+            return (
+                VectorSearchResult("stale", "physical-stale", 9.0, {}),
+                VectorSearchResult("active", "physical-active", 2.0, {}),
+            )[:top_k]
+
+    class Repository:
+        def __init__(self) -> None:
+            self.domains: list[str] = []
+
+        async def active_physical_ids(self, **kwargs: object) -> set[str]:
+            self.domains.append(str(kwargs["pointer_domain"]))
+            return {"physical-active"}
+
+    async def scenario() -> None:
+        store = Store()
+        repository = Repository()
+        result = await search_active_sparse_vectors(
+            store=store,  # type: ignore[arg-type]
+            repository=repository,  # type: ignore[arg-type]
+            query_embedding=SparseEmbedding((1,), (1.0,)),
+            workspace_id="default",
+            top_k=1,
+            initial_candidates=1,
+            candidate_cap=4,
+        )
+
+        assert [item.record_id for item in result] == ["active"]
+        assert store.windows == [1, 2]
+        assert repository.domains == ["source", "source"]
 
     asyncio.run(scenario())

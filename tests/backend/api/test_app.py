@@ -1,7 +1,7 @@
 """API tests exercise injected services only; they never construct providers or stores."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
@@ -42,10 +42,15 @@ from backend.persistence.graph_repository import (
     ReindexJobSnapshot,
     SourceLeaseConflictError,
 )
+from backend.persistence.vector_profile_migration import VectorProfileMigrationSnapshot
 from backend.workflows.document_library import DocumentLibrary, DocumentSummary
 from backend.workflows.graph_indexing import GraphIndexingError
 from backend.workflows.gc_runtime import GcRunResult
 from backend.workflows.retrieve_rag import RagRetrievalResult
+from backend.workflows.vector_profile_migration import (
+    VectorProfileMigrationError,
+    VectorProfileMigrationView,
+)
 from backend.workflows.source_ingestion import ChunkerPort, IngestionService, SourceLoader
 from backend.rerankers.local_installer import (
     ALLOWED_MODEL_REPOSITORY,
@@ -184,6 +189,53 @@ class FakeReindexService:
 
     async def status(self, job_id: str) -> ReindexJobSnapshot | None:
         return self.job if job_id == self.job.job_id else None
+
+
+class FakeVectorProfileMigration:
+    def __init__(self, job: ReindexJobSnapshot) -> None:
+        self.job = job
+        self.calls: list[tuple[str, bool, bool]] = []
+        self.migration = VectorProfileMigrationSnapshot(
+            migration_id="migration-1",
+            workspace_id="default",
+            state="REBUILDING",
+            reindex_job_id=job.job_id,
+            from_profile="remote-v1",
+            to_profile="local-v2",
+            baseline_index_version=7,
+            expected_counts=(2, 1, 1),
+            actual_counts=(0, 0, 0),
+            evaluation_acknowledged=False,
+            failure_code=None,
+        )
+
+    async def status(self) -> VectorProfileMigrationView:
+        return VectorProfileMigrationView(self.migration, self.job)
+
+    async def start(self, *, confirmed: bool) -> VectorProfileMigrationView:
+        self.calls.append(("start", confirmed, False))
+        if not confirmed:
+            raise VectorProfileMigrationError(
+                "confirmation_required", "Explicit migration confirmation is required."
+            )
+        return await self.status()
+
+    async def commit(
+        self, *, confirmed: bool, evaluation_acknowledged: bool
+    ) -> VectorProfileMigrationView:
+        self.calls.append(("commit", confirmed, evaluation_acknowledged))
+        self.migration = replace(
+            self.migration,
+            state="COMMITTED",
+            actual_counts=self.migration.expected_counts,
+            evaluation_acknowledged=evaluation_acknowledged,
+        )
+        return await self.status()
+
+    async def rollback(self, *, confirmed: bool) -> VectorProfileMigrationView:
+        self.calls.append(("rollback", confirmed, False))
+        self.migration = replace(self.migration, state="ROLLED_BACK")
+        return await self.status()
 
 
 def _answer() -> RagAnswer:
@@ -395,6 +447,7 @@ def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> N
                 "similarity_top_k": 2,
                 "candidate_top_k": 3,
                 "max_input_tokens": 5_000,
+                "direct_method": "dense",
             },
         )
         assert response.status_code == 200
@@ -410,6 +463,14 @@ def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> N
             "embedding_model": "BAAI/bge-m3",
             "chunking_policy_version": "markdown-clean-bge-v2",
             "reranker_model": None,
+            "embedding_backend": "openai_compatible",
+            "vector_profile": "v1",
+            "vector_profile_identity": "legacy-v1",
+            "embedding_revision": None,
+            "sparse_enabled": False,
+            "rrf_k": 60,
+            "rrf_dense_weight": 1.0,
+            "rrf_sparse_weight": 1.0,
         }
         assert "private prompt" not in response.text
 
@@ -419,6 +480,7 @@ def test_retrieve_route_exposes_bounded_rank_dedup_and_budget_diagnostics() -> N
         retrieval_mode="mix",
         candidate_top_k=3,
         max_input_tokens=5_000,
+        direct_method="dense",
     )
 
 
@@ -824,6 +886,132 @@ def test_admin_reindex_routes_are_authorized_additive_and_sanitized() -> None:
     assert "private" not in status.text and "Traceback" not in status.text
     assert missing.status_code == 404
     assert reindex.created == [["doc-1"], None]
+
+
+def test_vector_profile_admin_routes_require_token_and_explicit_confirmation() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    reindex = FakeReindexService()
+    migration = FakeVectorProfileMigration(reindex.job)
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                admin_token="secret",
+                vector_profile_migration=migration,
+                vector_profile_target="local-v2",
+            )
+        )
+    )
+
+    assert client.get("/api/admin/vector-profile").status_code == 401
+    status = client.get(
+        "/admin/vector-profile", headers={"X-Admin-Token": "secret"}
+    )
+    unconfirmed = client.post(
+        "/api/admin/vector-profile/start",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": False},
+    )
+    invalid_confirmation = client.post(
+        "/api/admin/vector-profile/start",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": "true"},
+    )
+    started = client.post(
+        "/admin/vector-profile/start",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": True},
+    )
+    committed = client.post(
+        "/api/admin/vector-profile/commit",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": True, "evaluation_acknowledged": True},
+    )
+    rolled_back = client.post(
+        "/admin/vector-profile/rollback",
+        headers={"X-Admin-Token": "secret"},
+        json={"confirm": True},
+    )
+
+    assert status.status_code == 200
+    assert status.json()["target_profile"] == "local-v2"
+    assert status.json()["expected_counts"] == {"chunk": 2, "entity": 1, "relation": 1}
+    assert unconfirmed.status_code == 422
+    assert unconfirmed.json()["error"]["code"] == "confirmation_required"
+    assert invalid_confirmation.status_code == 422
+    assert started.status_code == 202
+    assert committed.status_code == 200 and committed.json()["state"] == "COMMITTED"
+    assert rolled_back.status_code == 200 and rolled_back.json()["state"] == "ROLLED_BACK"
+    assert migration.calls == [
+        ("start", False, False),
+        ("start", True, False),
+        ("commit", True, True),
+        ("rollback", True, False),
+    ]
+
+
+def test_vector_profile_maintenance_blocks_reads_writes_and_competing_reindex() -> None:
+    rag = FakeAnswerWorkflow(_answer())
+    agent = AgentChatWorkflow(answer_rag=rag, runtime=ToolCallingRuntime())
+    reindex = FakeReindexService()
+    migration = FakeVectorProfileMigration(reindex.job)
+
+    async def not_ready() -> bool:
+        return False
+
+    client = TestClient(
+        create_app(
+            AppServices(
+                rag,
+                agent,
+                rerank_candidate_top_k=20,
+                documents=FakeDocumentLibrary(),
+                admin_token="secret",
+                reindex=reindex,
+                read_path_ready=not_ready,
+                vector_profile_migration=migration,
+                vector_profile_target="local-v2",
+            )
+        )
+    )
+    blocked = (
+        client.post("/api/rag/ask", json={"question": "question"}),
+        client.post("/api/agent/chat", json={"question": "question"}),
+        client.post(
+            "/api/documents",
+            headers={
+                "X-File-Name": "guide.md",
+                "Content-Type": "text/markdown",
+            },
+            content=b"# Guide",
+        ),
+        client.post("/api/documents/doc-1/index"),
+        client.delete("/api/documents/doc-1"),
+        client.post(
+            "/api/admin/reindex",
+            headers={"X-Admin-Token": "secret"},
+            json={"document_ids": ["doc-1"]},
+        ),
+        client.post("/api/admin/rebuild", headers={"X-Admin-Token": "secret"}),
+    )
+    status = client.get(
+        "/api/admin/vector-profile", headers={"X-Admin-Token": "secret"}
+    )
+    job_status = client.get(
+        "/api/admin/reindex/job-1", headers={"X-Admin-Token": "secret"}
+    )
+
+    assert all(response.status_code == 503 for response in blocked)
+    assert all(
+        response.json()["error"]["code"] == "unified_migration_pending"
+        for response in blocked
+    )
+    assert status.status_code == 200
+    assert job_status.status_code == 200
+    assert reindex.created == []
 
 
 def test_recovery_and_gc_aliases_are_authorized_and_redact_failures(

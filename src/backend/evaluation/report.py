@@ -9,7 +9,7 @@ from typing import Any
 from backend.evaluation.dataset import EvaluationDataset
 from backend.evaluation.metrics import CaseObservation, EvaluationSummary
 
-RESULT_SCHEMA_VERSION = "anyrag-evaluation-result-v2"
+RESULT_SCHEMA_VERSION = "anyrag-evaluation-result-v3"
 
 
 def _git_metadata(workspace_root: Path) -> dict[str, object]:
@@ -70,6 +70,10 @@ def _metric_values(result: dict[str, Any]) -> dict[str, float | None]:
     values = {
         f"recall@{k}": item["value"] for k, item in metrics["recall_at_k"].items()
     }
+    values.update(
+        {f"precision@{k}": item["value"] for k, item in metrics["precision_at_k"].items()}
+    )
+    values.update({f"ndcg@{k}": item["value"] for k, item in metrics["ndcg_at_k"].items()})
     for name in ("mrr", "no_result_rate", "no_result_accuracy", "citation_correctness"):
         values[name] = metrics[name]["value"]
     return values

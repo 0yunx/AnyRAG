@@ -10,8 +10,16 @@ import {
   localRerankerStatusSchema,
   healthReportSchema,
   reindexJobSchema,
+  vectorProfileMigrationSchema,
+  authConfigSchema,
+  loginResponseSchema,
 } from "./schemas"
 import type { RetrievalMode } from "./schemas"
+import {
+  clearStoredSession,
+  readStoredSession,
+  replaceStoredToken,
+} from "./auth"
 
 const errorSchema = z.object({
   error: z.object({ code: z.string(), message: z.string() }),
@@ -33,12 +41,55 @@ export class ApiError extends Error {
   }
 }
 
+function isCurrentSession(session: ReturnType<typeof readStoredSession>) {
+  return readStoredSession()?.token === session?.token
+}
+
+async function isAuthenticationFailure(response: Response) {
+  if (response.status !== 401) return false
+  const parsed = errorSchema.safeParse(
+    await response
+      .clone()
+      .json()
+      .catch(() => null),
+  )
+  return parsed.success && parsed.data.error.code === "auth_unauthorized"
+}
+
+async function fetchApi(
+  path: string,
+  init?: RequestInit,
+  { ignoreUnauthorized = false } = {},
+) {
+  const session = readStoredSession()
+  let requestInit = init
+  if (session) {
+    const headers = new Headers(init?.headers)
+    headers.set("Authorization", `Bearer ${session.token}`)
+    requestInit = { ...init, headers }
+  }
+  const response = await fetch(path, requestInit)
+  const renewedToken = response.headers.get("X-New-Token")
+  if (renewedToken && session && isCurrentSession(session)) {
+    replaceStoredToken(renewedToken)
+  }
+  if (
+    !ignoreUnauthorized &&
+    isCurrentSession(session) &&
+    (await isAuthenticationFailure(response))
+  ) {
+    clearStoredSession({ notify: true })
+  }
+  return response
+}
+
 async function request<T>(
   path: string,
   schema: z.ZodType<T>,
   init?: RequestInit,
+  options?: { ignoreUnauthorized?: boolean },
 ) {
-  const response = await fetch(path, init)
+  const response = await fetchApi(path, init, options)
   if (!response.ok) {
     const parsed = errorSchema.safeParse(
       await response.json().catch(() => null),
@@ -56,7 +107,7 @@ async function request<T>(
 async function requestAvailability(path: string, signal?: AbortSignal) {
   const init: RequestInit = { method: "HEAD" }
   if (signal) init.signal = signal
-  const response = await fetch(path, init)
+  const response = await fetchApi(path, init)
   if (!response.ok) {
     const parsed = errorSchema.safeParse(
       await response.json().catch(() => null),
@@ -71,7 +122,7 @@ async function requestAvailability(path: string, signal?: AbortSignal) {
 }
 
 async function requestHealth(adminToken: string) {
-  const response = await fetch("/health/detail", {
+  const response = await fetchApi("/health/detail", {
     headers: { "X-Admin-Token": adminToken },
   })
   const payload: unknown = await response.json().catch(() => null)
@@ -91,6 +142,23 @@ async function requestHealth(adminToken: string) {
 }
 
 export const api = {
+  auth: {
+    config: () =>
+      request("/auth/config", authConfigSchema, undefined, {
+        ignoreUnauthorized: true,
+      }),
+    login: (username: string, password: string) =>
+      request(
+        "/login",
+        loginResponseSchema,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        },
+        { ignoreUnauthorized: true },
+      ),
+  },
   openApi: (signal?: AbortSignal) =>
     request(
       "/openapi.json",
@@ -166,7 +234,9 @@ export const api = {
       { method: "POST" },
     ),
   async delete(id: string) {
-    const response = await fetch(`/api/documents/${id}`, { method: "DELETE" })
+    const response = await fetchApi(`/api/documents/${id}`, {
+      method: "DELETE",
+    })
     if (!response.ok)
       throw new ApiError("删除未能完成。", "delete_failed", response.status)
   },
@@ -238,6 +308,48 @@ export const api = {
         reindexJobSchema,
         {
           headers: { "X-Admin-Token": adminToken },
+        },
+      ),
+    vectorProfileStatus: (adminToken: string) =>
+      request("/api/admin/vector-profile", vectorProfileMigrationSchema, {
+        headers: { "X-Admin-Token": adminToken },
+      }),
+    startVectorProfile: (adminToken: string) =>
+      request("/api/admin/vector-profile/start", vectorProfileMigrationSchema, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Token": adminToken,
+        },
+        body: JSON.stringify({ confirm: true }),
+      }),
+    commitVectorProfile: (adminToken: string) =>
+      request(
+        "/api/admin/vector-profile/commit",
+        vectorProfileMigrationSchema,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Token": adminToken,
+          },
+          body: JSON.stringify({
+            confirm: true,
+            evaluation_acknowledged: true,
+          }),
+        },
+      ),
+    rollbackVectorProfile: (adminToken: string) =>
+      request(
+        "/api/admin/vector-profile/rollback",
+        vectorProfileMigrationSchema,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Token": adminToken,
+          },
+          body: JSON.stringify({ confirm: true }),
         },
       ),
   },

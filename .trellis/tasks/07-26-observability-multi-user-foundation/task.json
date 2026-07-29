@@ -1,0 +1,28 @@
+{
+  "id": "observability-multi-user-foundation",
+  "name": "observability-multi-user-foundation",
+  "title": "Observability and multi-user foundation",
+  "description": "Add privacy-safe Phoenix/OpenInference observability and a production multi-user workspace isolation model.",
+  "status": "planning",
+  "dev_type": null,
+  "scope": null,
+  "package": null,
+  "priority": "P2",
+  "creator": "khuatcoung",
+  "assignee": "khuatcoung",
+  "createdAt": "2026-07-26",
+  "completedAt": null,
+  "branch": null,
+  "base_branch": "master",
+  "worktree_path": null,
+  "commit": null,
+  "pr_url": null,
+  "subtasks": [],
+  "children": [
+    "07-26-multi-user-workspace-isolation"
+  ],
+  "parent": null,
+  "relatedFiles": [],
+  "notes": "",
+  "meta": {}
+}

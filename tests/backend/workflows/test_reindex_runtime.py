@@ -106,6 +106,44 @@ def test_reindex_create_with_explicit_documents_does_not_expand_scope(tmp_path: 
     asyncio.run(scenario())
 
 
+def test_cancel_job_fences_claim_and_waits_for_active_indexing(tmp_path: Path) -> None:
+    database_url = f"sqlite:///{tmp_path / 'cancel-runtime.sqlite3'}"
+    _upgrade(database_url)
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class BlockingDocuments(FakeDocuments):
+            async def index_document_async(self, document_id: str) -> object:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return object()
+
+        repository = AsyncGraphRepository(database_url)
+        coordinator = ReindexCoordinator(repository=repository, documents=BlockingDocuments())
+        try:
+            job = await coordinator.create_job(["doc-ok"])
+            run_task = asyncio.create_task(coordinator.run_once())
+            await asyncio.wait_for(started.wait(), timeout=1)
+
+            cancelled_job = await coordinator.cancel_job(job.job_id)
+            await asyncio.wait_for(run_task, timeout=1)
+
+            assert cancelled.is_set()
+            assert cancelled_job is not None and cancelled_job.state == "CANCELLED"
+            assert [item.state for item in cancelled_job.items] == ["CANCELLED"]
+            assert await coordinator.run_once() == 0
+        finally:
+            await repository.close()
+
+    asyncio.run(scenario())
+
+
 def test_unified_reconciliation_queues_only_sources_missing_compatible_generation(
     tmp_path: Path,
 ) -> None:

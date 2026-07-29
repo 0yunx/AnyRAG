@@ -193,7 +193,7 @@ raise RerankerServiceError() from error
 
 ### 1. Scope / Trigger
 
-Use for the single-user local React console that manages Markdown, local text PDF, and UTF-8 CSV sources and reads invocation traces.
+Use for the local React console that manages Markdown, local text PDF, and UTF-8 CSV sources and reads invocation traces.
 
 ### 2. Signatures
 
@@ -314,6 +314,7 @@ reconcile_policy(policy_version) -> ReindexJobSnapshot | None
 claim_reindex_items(worker_id, limit, max_retries) -> tuple[ReindexItemClaim, ...]
 renew_reindex_item_claim(claim) -> ReindexItemClaim
 mark_reindex_item_succeeded(claim) / mark_reindex_item_failed(claim, error_code)
+cancel_reindex_job(job_id) -> ReindexJobSnapshot | None
 ```
 
 Root `/admin/...` aliases remain available. `GET /health/ready` is public and
@@ -392,6 +393,101 @@ terminal writes by token, and reconcile with
 `status == "indexed" and stored_policy != current_policy` before reusing one
 active `policy:<version>` job.
 
+## Scenario: Administrator vector-profile maintenance and cutover
+
+### 1. Scope / Trigger
+
+Use when changing Qdrant v2 migration state, maintenance routing, cutover
+validation, SQL baseline rollback, or the Operations UI payload.
+
+### 2. Signatures
+
+```text
+GET  /api/admin/vector-profile
+POST /api/admin/vector-profile/start    {"confirm": true}
+POST /api/admin/vector-profile/commit   {"confirm": true, "evaluation_acknowledged": true}
+POST /api/admin/vector-profile/rollback {"confirm": true}
+```
+
+Root `/admin/vector-profile...` aliases are required. Every endpoint requires
+normal bearer authentication when enabled plus `X-Admin-Token`.
+
+### 3. Contracts
+
+- Status returns target/from/to identities, migration and reindex IDs, durable
+  state, expected/actual Chunk/Entity/Relation counts, evaluation acknowledgement,
+  safe failure code, `ready_to_commit`, `rollback_available`, and optional
+  sanitized reindex progress.
+- Startup validates the exact configured target but never creates a v2 reindex
+  job. Only confirmed `start` captures the SQL baseline and creates the full job.
+- v2 without an exact committed target keeps RAG, Agent, upload, index, delete,
+  and competing reindex/rebuild routes closed with `unified_migration_pending`.
+  Status, reindex status, recovery, GC, and rollback remain authorized operations.
+- Commit requires terminal `COMPLETED`, no failed items, exact vector counts,
+  exact target identity, and evaluation acknowledgement. The commit transaction
+  advances `workspaces.index_version`.
+- Failed migration must roll back before another start. `VALIDATING` may repeat
+  count checks. Rollback first enters `ROLLING_BACK`, fences the reindex job,
+  waits for in-process indexing to settle, clears the workspace from all three
+  target v2 collections, verifies zero target counts, and only then restores
+  the source/document/pointer baseline. Failed cleanup remains retryable in
+  `ROLLING_BACK`; v2 reads stay closed until restart with remote-v1 configuration.
+
+### 4. Validation & Error Matrix
+
+| Condition | HTTP / code |
+| --- | --- |
+| missing/invalid admin token | 401 / `admin_unauthorized` |
+| missing or non-boolean confirmation | 422 / `confirmation_required` or `validation_error` |
+| missing migration | 404 / `vector_profile_migration_not_found` |
+| active/failed-unrolled migration start | 409 / `vector_profile_migration_conflict` |
+| job/count/profile/evaluation gate incomplete | 409 or 422 with stable vector-profile code |
+| SQL/Qdrant migration service unavailable | 503 / `vector_profile_unavailable` |
+| target workspace cleanup fails or leaves points | 503; retain `ROLLING_BACK` and current SQL pointers |
+| normal read/write during maintenance | 503 / `unified_migration_pending` |
+
+### 5. Good / Base / Bad Cases
+
+- Good: status polls `REBUILDING -> VALIDATING -> READY`; confirmed commit opens
+  reads only after every objective gate passes.
+- Good: rollback during `REBUILDING` settles the worker before v2 cleanup and
+  baseline restoration; a later worker cannot republish v2 pointers.
+- Base: v2 starts with `NOT_STARTED` and no background rebuild; v1 continues its
+  existing unified-source readiness flow.
+- Bad: trust an environment ready flag, auto-rebuild during lifespan, reopen
+  after partial vectors, expose exception text, or allow failed migration restart
+  without restoring its baseline.
+
+### 6. Tests Required
+
+- API tests cover both aliases, bearer/admin authorization, strict booleans,
+  safe response fields, maintenance blocks, status availability, and errors.
+- Repository/coordinator tests cover baseline capture, exact counts, repeated
+  validation, failed-start conflict, committed cache-version increment, and
+  rollback restoration. Worker tests prove cancellation invalidates claims and
+  waits for active indexing; Qdrant tests prove workspace cleanup preserves
+  other workspaces and leaves the rolled-back workspace count at zero.
+- Lifespan tests prove v2 startup creates no job and exact target mismatch stays
+  unready. Run Alembic `head -> previous -> head` on a temporary database.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: an environment toggle bypasses durable job/count validation.
+ready = os.getenv("VECTOR_PROFILE_MIGRATION_READY") == "true"
+
+# Correct: readiness is exact SQL state plus immutable target identity.
+ready = migration.state == "COMMITTED" and migration.to_profile == target_profile
+
+# Wrong: restore v1 SQL pointers while a v2 reindex task can still publish.
+await repository.rollback(migration_id)
+
+# Correct: fence and settle work, clear target vectors, then restore SQL.
+await reindex.cancel_job(job_id)
+await cleanup_target_workspace()
+await repository.rollback(migration_id)
+```
+
 ## Scenario: Retrieval diagnostics and context-budget API
 
 ### 1. Scope / Trigger
@@ -414,8 +510,10 @@ RetrieveRagWorkflow.retrieve(
 
 - The route invokes one injected retrieval workflow and never calls the answer generator.
 - Requests accept the existing bounded question/mode/final top-k plus optional
-  `candidate_top_k` and `max_input_tokens`; clients may reduce, never raise,
-  composition-owned ceilings.
+  `candidate_top_k`, `max_input_tokens`, and
+  `direct_method=hybrid|dense|sparse`; clients may reduce, never raise,
+  composition-owned ceilings. Evaluation uses `direct_method` for server-side
+  isolation and never reconstructs method results from fused candidates.
 - Responses expose active vector route, stable logical record ID, one-based raw
   rank, raw score, mapped chunk IDs, fused candidates, pre/post rerank ranks,
   positive-is-upward rank delta, dedup occurrence count, route scores, source
@@ -434,11 +532,14 @@ RetrieveRagWorkflow.retrieve(
 | max input tokens is not above answer reserve or exceeds server max | 422 / `context_budget_limit_exceeded` |
 | missing injected retrieval service | 503 / `rag_unavailable` |
 | vector/retrieval failure | 503 / `rag_unavailable`; never empty success |
+| `direct_method=sparse` while sparse recall is disabled | 503 / `rag_unavailable` |
 
 ### 5. Good / Base / Bad Cases
 
 - Good: `/rag/retrieve` returns raw route scores and ranks, rerank movement,
   dedup metadata, and a budget total without a generation call.
+- Good: `direct_method=dense` returns dense top-k even when some results fall
+  outside hybrid RRF top-k; `direct_method=sparse` does not run Dense recall.
 - Base: no budgeted chunks returns `no_match` while explaining candidate
   exclusion as `context_budget`.
 - Bad: query Chroma/SQL from the router, return full prompt text, or silently
@@ -447,8 +548,8 @@ RetrieveRagWorkflow.retrieve(
 ### 6. Tests Required
 
 - Test both aliases, no generator invocation, request-ID propagation, 500-char
-  excerpt, all limit boundaries, rank delta, dedup count, budget exclusion, and
-  safe errors.
+  excerpt, all limit boundaries, rank delta, dedup count, budget exclusion,
+  server-side method isolation, and safe errors.
 - Preserve existing `/rag/ask` and Agent response tests.
 
 ### 7. Wrong vs Correct
@@ -457,3 +558,90 @@ Wrong: `router -> Chroma.search(...)` and `return source_nodes[:top_k]`.
 
 Correct: `router -> injected RetrieveRagWorkflow -> bounded DTO projection`;
 `MixedAnswerWorkflow` consumes that same result before generation.
+
+## Scenario: Static accounts and workspace routing
+
+### 1. Scope / Trigger
+
+Use whenever adding a user-facing route, changing lifespan composition, or
+changing authentication configuration. Authentication is a request boundary;
+business routes still consume only workspace-bound `AppServices`.
+
+### 2. Signatures
+
+```text
+GET  /auth/config
+POST /login {"username": string, "password": string}
+Authorization: Bearer <jwt>
+X-New-Token: <jwt>
+```
+
+```python
+AuthHandler.workspace_for(principal, base_workspace_id) -> str
+get_services(request: Request) -> AppServices
+settings_for_workspace(settings: AppSettings, workspace_id: str) -> AppSettings
+```
+
+### 3. Contracts
+
+- `AUTH_ACCOUNTS` is comma-separated `username:password`; split on the first
+  colon. Plaintext and explicit `{bcrypt}` values are supported.
+- `TOKEN_SECRET` is required when accounts exist. JWTs use fixed HS256 and
+  contain `sub`, `role`, `iat`, `exp`, and safe `metadata`.
+- Tokens last 24 hours and successful responses renew them through
+  `X-New-Token` only during the final hour.
+- `AUTH_DEFAULT_ACCOUNT` maps one configured account to the base
+  `WORKSPACE_ID`; other usernames map to opaque deterministic workspace IDs.
+- Middleware derives workspace state only from a validated principal. Headers,
+  query parameters, and request bodies never select an authenticated workspace.
+- Every unique workspace has an immutable runtime service graph. Missing
+  request workspace state or a registry miss fails closed.
+- Without accounts, requests use a guest principal and the base workspace.
+  Custom `WHITELIST_PATHS` routes also run as guest against only the base.
+- `ADMIN_API_TOKEN` remains additive: operational routes require normal bearer
+  authentication when accounts are enabled and the existing admin header.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| malformed/duplicate account, missing secret, unknown default account | startup `RagConfigurationError` |
+| missing, expired, malformed, wrong-role, or removed-account JWT | `401 / auth_unauthorized` with `X-Request-ID` |
+| invalid login username or password | generic `401 / auth_unauthorized` |
+| non-public route in guest mode | base workspace guest access |
+| forged workspace header | ignored; principal-derived workspace remains active |
+| valid token with less than one hour left and successful response | replacement `X-New-Token` |
+
+### 5. Good / Base / Bad Cases
+
+- Good: `user1` validates once, resolves to `account-<digest>`, and every route
+  receives that workspace's SQL/vector/cache/file/trace services.
+- Base: no accounts are configured; existing local guest behavior uses the
+  original base workspace and requires no storage migration.
+- Bad: mutate a global workspace per request, trust `LIGHTRAG-WORKSPACE`, share
+  one `AppServices` across authenticated accounts, or treat username `admin` as
+  sufficient operational authorization.
+
+### 6. Tests Required
+
+- Unit-test account parsing, plaintext/bcrypt verification, claims, expiry,
+  renewal, whitelist matching, and opaque/default workspace mapping.
+- API-test public/protected routes, generic failures, forged workspace headers,
+  default/guest behavior, and two-account selection for normal, trace, and
+  maintenance routes.
+- Lifespan-test that each unique workspace builds once and all runtimes close in
+  reverse order.
+- Run full Ruff, mypy, and offline pytest; default tests never read developer
+  credentials or call providers.
+
+### 7. Wrong vs Correct
+
+```python
+# Wrong: client input becomes an authorization scope.
+workspace_id = request.headers["LIGHTRAG-WORKSPACE"]
+request.app.state.services.workspace_id = workspace_id
+
+# Correct: immutable lookup after middleware validates the principal.
+workspace_id = request.state.workspace_id
+services = request.app.state.workspace_services[workspace_id]
+```

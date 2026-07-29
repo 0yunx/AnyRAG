@@ -8,6 +8,7 @@ requires-python = ">=3.13"
 dependencies = [
     "aiosqlite>=0.22.1",
     "alembic>=1.18.4",
+    "bcrypt>=5.0.0",
     "chromadb>=1.5.9",
     "fastapi>=0.139.1",
     "langchain>=1.3.13",
@@ -19,11 +20,12 @@ dependencies = [
     "llama-index-vector-stores-chroma>=0.5.5",
     "openai>=2.45.0",
     "python-dotenv>=1.2.2",
+    "pyjwt>=2.10.1",
     "sqlalchemy>=2.0.51",
     "tokenizers>=0.22.2",
     "uvicorn>=0.51.0",
     "pymupdf>=1.28,<1.29",
-    "qdrant-client>=1.16.0",
+    "qdrant-client>=1.18.0,<1.19.0",
     "redis>=7.0.0",
 ]
 
@@ -38,9 +40,24 @@ dev = [
 evaluation = [
     "ragas==0.4.3",
 ]
+local-embedding = [
+    "FlagEmbedding==1.4.0",
+    "torch==2.13.0",
+    "transformers==5.14.1",
+]
 local-reranker = [
     "sentence-transformers>=5.1.0",
 ]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu132", marker = "sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

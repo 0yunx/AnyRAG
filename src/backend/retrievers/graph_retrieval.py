@@ -7,8 +7,14 @@ from importlib import import_module
 import re
 from typing import Literal
 
+from backend.embeddings.contracts import SparseEmbedding
 from backend.persistence.graph_repository import AsyncGraphRepository, PointerDomain
-from backend.vector_store.contracts import AsyncVectorStore, VectorKind, VectorSearchResult
+from backend.vector_store.contracts import (
+    AsyncHybridVectorStore,
+    AsyncVectorStore,
+    VectorKind,
+    VectorSearchResult,
+)
 
 RetrievalRoute = Literal["direct", "entity", "relation"]
 GraphOrigin = Literal["vector", "expanded"]
@@ -59,6 +65,32 @@ class FusedCandidate:
     selection_scores: dict[RetrievalRoute, float] = field(default_factory=dict)
     route_ranks: dict[RetrievalRoute, int] = field(default_factory=dict)
     occurrence_count: int = 0
+
+
+@dataclass(frozen=True)
+class RrfCandidate:
+    record_id: str
+    score: float
+    dense_rank: int | None
+    sparse_rank: int | None
+    dense_score: float | None
+    sparse_score: float | None
+    dense_contribution: float
+    sparse_contribution: float
+
+    @property
+    def occurrence_count(self) -> int:
+        return int(self.dense_rank is not None) + int(self.sparse_rank is not None)
+
+
+@dataclass
+class _RrfAccumulator:
+    dense_rank: int | None = None
+    sparse_rank: int | None = None
+    dense_score: float | None = None
+    sparse_score: float | None = None
+    dense_contribution: float = 0.0
+    sparse_contribution: float = 0.0
 
 
 def _normalized_keywords(value: object, *, limit: int) -> tuple[str, ...]:
@@ -147,7 +179,8 @@ async def search_active_vectors(
                 pointer_domain
                 or (
                     "source"
-                    if store.identity.schema_version == "source-vector-v1"
+                    if store.identity.schema_version
+                    in {"source-vector-v1", "source-vector-v2"}
                     else "both"
                 )
             ),
@@ -161,6 +194,107 @@ async def search_active_vectors(
         if requested >= candidate_cap or len(coarse) < requested:
             return tuple(accepted)
         requested = min(candidate_cap, requested * 2)
+
+
+async def search_active_sparse_vectors(
+    *,
+    store: AsyncHybridVectorStore,
+    repository: AsyncGraphRepository,
+    query_embedding: SparseEmbedding,
+    workspace_id: str,
+    top_k: int,
+    initial_candidates: int | None = None,
+    candidate_cap: int = 100,
+    record_ids: Sequence[str] | None = None,
+    pointer_domain: PointerDomain | None = None,
+) -> tuple[VectorSearchResult, ...]:
+    """Refill one Sparse rank list only after authoritative SQL validation."""
+    if record_ids is not None and not record_ids:
+        return ()
+    requested = min(candidate_cap, max(top_k, initial_candidates or top_k * 2))
+    accepted: list[VectorSearchResult] = []
+    seen: set[str] = set()
+    while True:
+        if record_ids is None:
+            coarse = await store.search_sparse(
+                query_embedding=query_embedding,
+                workspace_id=workspace_id,
+                top_k=requested,
+            )
+        else:
+            coarse = await store.search_sparse_subset(
+                query_embedding=query_embedding,
+                workspace_id=workspace_id,
+                record_ids=record_ids,
+                top_k=requested,
+            )
+        active_ids = await repository.active_physical_ids(
+            kind="chunk",
+            physical_ids=[candidate.physical_id for candidate in coarse],
+            pointer_domain=pointer_domain or "source",
+        )
+        for candidate in coarse:
+            if candidate.physical_id in active_ids and candidate.record_id not in seen:
+                seen.add(candidate.record_id)
+                accepted.append(candidate)
+                if len(accepted) == top_k:
+                    return tuple(accepted)
+        if requested >= candidate_cap or len(coarse) < requested:
+            return tuple(accepted)
+        requested = min(candidate_cap, requested * 2)
+
+
+def weighted_rrf(
+    dense: Sequence[VectorSearchResult],
+    sparse: Sequence[VectorSearchResult],
+    *,
+    k: int,
+    dense_weight: float,
+    sparse_weight: float,
+    limit: int,
+) -> tuple[RrfCandidate, ...]:
+    if k < 1 or dense_weight <= 0 or sparse_weight <= 0 or limit < 1:
+        raise ValueError("RRF parameters must be positive.")
+    values: dict[str, _RrfAccumulator] = {}
+    for method, results, weight in (
+        ("dense", dense, dense_weight),
+        ("sparse", sparse, sparse_weight),
+    ):
+        seen: set[str] = set()
+        for rank, result in enumerate(results, start=1):
+            if result.record_id in seen:
+                continue
+            seen.add(result.record_id)
+            item = values.setdefault(result.record_id, _RrfAccumulator())
+            if method == "dense":
+                item.dense_rank = rank
+                item.dense_score = result.score
+                item.dense_contribution = weight / (k + rank)
+            else:
+                item.sparse_rank = rank
+                item.sparse_score = result.score
+                item.sparse_contribution = weight / (k + rank)
+    fused = [
+        RrfCandidate(
+            record_id=record_id,
+            score=item.dense_contribution + item.sparse_contribution,
+            dense_rank=item.dense_rank,
+            sparse_rank=item.sparse_rank,
+            dense_score=item.dense_score,
+            sparse_score=item.sparse_score,
+            dense_contribution=item.dense_contribution,
+            sparse_contribution=item.sparse_contribution,
+        )
+        for record_id, item in values.items()
+    ]
+    fused.sort(
+        key=lambda item: (
+            -item.score,
+            min(rank for rank in (item.dense_rank, item.sparse_rank) if rank is not None),
+            item.record_id,
+        )
+    )
+    return tuple(fused[:limit])
 
 
 def round_robin_fuse(

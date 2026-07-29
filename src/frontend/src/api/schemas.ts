@@ -1,5 +1,28 @@
 import { z } from "zod"
 
+export const authSessionSchema = z.object({
+  token: z.string().min(1),
+  username: z.string().min(1),
+  role: z.enum(["user", "guest"]),
+})
+
+export const authConfigSchema = z.object({
+  auth_configured: z.boolean(),
+  auth_mode: z.enum(["enabled", "disabled"]),
+  access_token: z.string().nullable().optional(),
+  token_type: z.literal("bearer").nullable().optional(),
+  username: z.string().nullable().optional(),
+  role: z.literal("guest").nullable().optional(),
+})
+
+export const loginResponseSchema = z.object({
+  access_token: z.string().min(1),
+  token_type: z.literal("bearer"),
+  auth_mode: z.enum(["enabled", "disabled"]),
+  username: z.string().min(1),
+  role: z.enum(["user", "guest"]),
+})
+
 export const sourceSchema = z.object({
   document_id: z.string(),
   chunk_id: z.string(),
@@ -47,6 +70,8 @@ export const vectorRecallSchema = z.object({
   rank: z.number().int().positive(),
   score: z.number(),
   source_chunk_ids: z.array(z.string()),
+  method: z.enum(["dense", "sparse"]).default("dense"),
+  rrf_contribution: z.number().nullable().default(null),
 })
 
 export const sourceSpanSchema = z.object({
@@ -98,6 +123,14 @@ export const ragRetrieveResponseSchema = z.object({
     embedding_model: z.string(),
     chunking_policy_version: z.string(),
     reranker_model: z.string().nullable(),
+    embedding_backend: z.string().default("openai_compatible"),
+    vector_profile: z.string().default("v1"),
+    vector_profile_identity: z.string().default("legacy-v1"),
+    embedding_revision: z.string().nullable().default(null),
+    sparse_enabled: z.boolean().default(false),
+    rrf_k: z.number().int().positive().default(60),
+    rrf_dense_weight: z.number().positive().default(1),
+    rrf_sparse_weight: z.number().positive().default(1),
   }),
 })
 
@@ -228,6 +261,28 @@ export const reindexJobSchema = z.object({
   items: z.array(reindexItemSchema),
 })
 
+export const vectorProfileCountsSchema = z.object({
+  chunk: z.number().int().nonnegative(),
+  entity: z.number().int().nonnegative(),
+  relation: z.number().int().nonnegative(),
+})
+
+export const vectorProfileMigrationSchema = z.object({
+  target_profile: z.string().min(1),
+  migration_id: z.string().nullable(),
+  state: z.string(),
+  reindex_job_id: z.string().nullable(),
+  from_profile: z.string().nullable(),
+  to_profile: z.string().nullable(),
+  expected_counts: vectorProfileCountsSchema,
+  actual_counts: vectorProfileCountsSchema,
+  evaluation_acknowledged: z.boolean(),
+  ready_to_commit: z.boolean(),
+  rollback_available: z.boolean(),
+  failure_code: z.string().nullable(),
+  reindex: reindexJobSchema.nullable(),
+})
+
 export type RagResponse = z.infer<typeof ragResponseSchema>
 export type RagRetrieveResponse = z.infer<typeof ragRetrieveResponseSchema>
 export type RetrievalMode = z.infer<typeof retrievalModeSchema>
@@ -238,3 +293,6 @@ export type TraceDetail = z.infer<typeof traceDetailSchema>
 export type LocalRerankerStatus = z.infer<typeof localRerankerStatusSchema>
 export type HealthReport = z.infer<typeof healthReportSchema>
 export type ReindexJob = z.infer<typeof reindexJobSchema>
+export type VectorProfileMigration = z.infer<typeof vectorProfileMigrationSchema>
+export type AuthSession = z.infer<typeof authSessionSchema>
+export type AuthConfig = z.infer<typeof authConfigSchema>
