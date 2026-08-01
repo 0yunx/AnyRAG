@@ -1622,3 +1622,36 @@ Added static-account JWT workspace isolation, shared local BGE-M3 dense/sparse r
 ### Next Steps
 
 - None - task complete
+
+
+## Session 23: BM25 sparse relevance backend switch
+
+**Date**: 2026-08-02
+**Task**: BM25 sparse relevance backend switch
+**Branch**: `master`
+
+### Summary
+
+Reviewed the BGE-M3/BM25 sparse backend switch diff, then drove Phase 3.4 commit. Fixed a P2 event-loop stall: BM25 index build now runs off-loop via asyncio.to_thread under a lock with double-checked versioning, and query tokenization is offloaded too. Added a degrade-path test locking in direct_bm25_tokenizer_unavailable -> dense-only fallback. Lint/typecheck/tests green (51 related tests). Committed as feat: add BM25 sparse relevance backend alongside BGE-M3 (9085ceb), archived task 08-02-sparse-relevance-backend-switch.
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `9085ceb` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
