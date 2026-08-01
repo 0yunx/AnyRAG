@@ -27,6 +27,10 @@ from backend.retrievers.graph_retrieval import (
     search_active_sparse_vectors,
     weighted_rrf,
 )
+from backend.retrievers.bm25_scorer import (
+    AsyncBm25Scorer,
+    Bm25TokenizerUnavailable,
+)
 from backend.vector_store.contracts import (
     AsyncHybridVectorStore,
     AsyncVectorStore,
@@ -156,6 +160,7 @@ class RetrievalSettings:
     rrf_k: int = 60
     dense_weight: float = 1.0
     sparse_weight: float = 1.0
+    sparse_backend: Literal["bge_m3", "bm25"] = "bge_m3"
 
 
 @dataclass
@@ -190,6 +195,7 @@ class MixedRetriever:
         cache: RetrievalCache | None = None,
         embedding_model: str = "unknown",
         keyword_model_name: str = "unknown",
+        bm25_scorer: AsyncBm25Scorer | None = None,
     ) -> None:
         self._repository = repository
         self._stores = {
@@ -200,6 +206,7 @@ class MixedRetriever:
         self._embedding = embedding
         self._embedding_runtime = embedding_runtime
         self._keyword_model = keyword_model
+        self._bm25_scorer = bm25_scorer
         self._settings = settings
         self._cache = cache
         self._embedding_model = embedding_model
@@ -287,6 +294,7 @@ class MixedRetriever:
                 texts=texts,
                 include_sparse=(
                     self._settings.sparse_enabled
+                    and self._settings.sparse_backend == "bge_m3"
                     and "direct" in requested_routes
                     and direct_method != "dense"
                 ),
@@ -294,6 +302,7 @@ class MixedRetriever:
             vectors = tuple(item.dense for item in encoded)
             if (
                 self._settings.sparse_enabled
+                and self._settings.sparse_backend == "bge_m3"
                 and "direct" in requested_routes
                 and direct_method != "dense"
             ):
@@ -311,22 +320,23 @@ class MixedRetriever:
 
         async def search(route: RetrievalRoute) -> _RouteSearchResult:
             kind = "chunk" if route == "direct" else route
-            if route == "direct" and direct_method == "sparse" and not self._settings.sparse_enabled:
+            if (
+                route == "direct"
+                and direct_method == "sparse"
+                and not self._settings.sparse_enabled
+            ):
                 raise RetrievalRouteUnavailableError(
                     "The direct Sparse retrieval method is disabled."
                 )
-            if (
-                route == "direct"
-                and self._settings.sparse_enabled
-                and direct_method != "dense"
-            ):
-                if direct_sparse is None:
+            if route == "direct" and self._settings.sparse_enabled and direct_method != "dense":
+                if self._settings.sparse_backend == "bge_m3" and direct_sparse is None:
                     raise RetrievalRouteUnavailableError(
                         "The direct Sparse query vector is unavailable."
                     )
                 return await self._direct_hybrid_route(
                     dense_embedding=vectors[route_text_indexes[route]],
                     sparse_embedding=direct_sparse,
+                    query_text=question,
                     candidate_top_k=effective_candidate_top_k,
                     method=direct_method,
                 )
@@ -484,7 +494,8 @@ class MixedRetriever:
         self,
         *,
         dense_embedding: Sequence[float],
-        sparse_embedding: SparseEmbedding,
+        sparse_embedding: SparseEmbedding | None,
+        query_text: str,
         candidate_top_k: int,
         method: DirectRetrievalMethod = "hybrid",
     ) -> _RouteSearchResult:
@@ -501,35 +512,43 @@ class MixedRetriever:
             )
 
         async def search_sparse() -> Sequence[VectorSearchResult]:
+            top_k = min(
+                self._settings.sparse_candidate_top_k,
+                self._settings.candidate_cap,
+            )
+            if self._settings.sparse_backend == "bm25":
+                if self._bm25_scorer is None:
+                    raise Bm25TokenizerUnavailable("The bm25 sparse backend is not configured.")
+                return await self._bm25_scorer.search(query_text=query_text, top_k=top_k)
+            assert sparse_embedding is not None
             return await search_active_sparse_vectors(
                 store=cast(AsyncHybridVectorStore, self._stores["direct"]),
                 repository=self._repository,
                 query_embedding=sparse_embedding,
                 workspace_id=self._repository.workspace_id,
-                top_k=min(
-                    self._settings.sparse_candidate_top_k,
-                    self._settings.candidate_cap,
-                ),
+                top_k=top_k,
                 initial_candidates=(
-                    self._settings.sparse_candidate_top_k
-                    * self._settings.oversample_factor
+                    self._settings.sparse_candidate_top_k * self._settings.oversample_factor
                 ),
                 candidate_cap=self._settings.candidate_cap,
             )
+
         reasons: list[str] = []
         if method == "dense":
             dense = tuple(await search_dense())
             sparse: tuple[VectorSearchResult, ...] = ()
         elif method == "sparse":
             dense = ()
-            sparse = tuple(await search_sparse())
+            try:
+                sparse = tuple(await search_sparse())
+            except Bm25TokenizerUnavailable:
+                reasons.append("direct_bm25_tokenizer_unavailable")
+                sparse = ()
         else:
             dense_result, sparse_result = await asyncio.gather(
                 search_dense(), search_sparse(), return_exceptions=True
             )
-            if isinstance(dense_result, BaseException) and isinstance(
-                sparse_result, BaseException
-            ):
+            if isinstance(dense_result, BaseException) and isinstance(sparse_result, BaseException):
                 raise RetrievalRouteUnavailableError(
                     "Both direct Dense and Sparse recall are unavailable."
                 ) from dense_result
@@ -539,7 +558,10 @@ class MixedRetriever:
             else:
                 dense = tuple(dense_result)
             if isinstance(sparse_result, BaseException):
-                reasons.append("direct_sparse_unavailable")
+                if isinstance(sparse_result, Bm25TokenizerUnavailable):
+                    reasons.append("direct_bm25_tokenizer_unavailable")
+                else:
+                    reasons.append("direct_sparse_unavailable")
                 sparse = ()
             else:
                 sparse = tuple(sparse_result)

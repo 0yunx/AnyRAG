@@ -27,6 +27,7 @@ dependencies = [
     "pymupdf>=1.28,<1.29",
     "qdrant-client>=1.18.0,<1.19.0",
     "redis>=7.0.0",
+    "jieba>=0.42.1",
 ]
 
 [dependency-groups]

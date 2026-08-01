@@ -17,6 +17,7 @@ from backend.retrievers.mixed_retriever import (
     RetrievalRouteUnavailableError,
     RetrievalSettings,
 )
+from backend.retrievers.bm25_scorer import AsyncBm25Scorer
 from backend.vector_store.contracts import (
     AsyncVectorStoreError,
     VectorCollectionIdentity,
@@ -29,9 +30,13 @@ class FakeRepository:
 
     def __init__(self) -> None:
         self.index_version = 0
+        self.active_chunks: tuple[tuple[str, str], ...] = ()
 
     async def retrieval_cache_version(self) -> int:
         return self.index_version
+
+    async def list_active_chunks(self) -> tuple[tuple[str, str], ...]:
+        return self.active_chunks
 
     async def active_physical_ids(self, **kwargs: Any) -> set[str]:
         return set(kwargs["physical_ids"])
@@ -649,7 +654,7 @@ def test_direct_dense_profile_is_not_truncated_by_hybrid_rrf() -> None:
             "chunk-dense-a",
             "chunk-dense-b",
         ]
-        assert runtime.calls == [(('How does Azure authentication work?',), False)]
+        assert runtime.calls == [(("How does Azure authentication work?",), False)]
         assert {item.method for item in dense.vector_recall} == {"dense"}
 
     asyncio.run(scenario())
@@ -731,5 +736,96 @@ def test_direct_hybrid_fails_open_for_one_method_and_closed_for_both() -> None:
         with pytest.raises(RetrievalRouteUnavailableError) as caught:
             await build(MissingBothStore("chunk", "unused"))
         assert "private" not in str(caught.value)
+
+    asyncio.run(scenario())
+
+
+def test_bm25_sparse_backend_scores_chunks_without_bge_m3_sparse() -> None:
+    class DenseStore(FakeStore):
+        def __init__(self) -> None:
+            super().__init__("chunk", "unused")
+
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (
+                VectorSearchResult("chunk-a", "dense-a", 0.91, {}),
+                VectorSearchResult("chunk-b", "dense-b", 0.80, {}),
+            )
+
+    async def scenario() -> None:
+        repository = FakeRepository()
+        repository.active_chunks = (
+            ("chunk-b", "检索 模型 BGE-M3 稀疏"),
+            ("chunk-c", "检索 召回 BM25"),
+            ("chunk-d", "无关文本"),
+        )
+        runtime = FakeHybridRuntime()
+        result = await MixedRetriever(
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=DenseStore(),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=runtime,  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            bm25_scorer=AsyncBm25Scorer(repository),  # type: ignore[arg-type]
+            settings=RetrievalSettings(
+                candidate_top_k=3,
+                oversample_factor=1,
+                candidate_cap=3,
+                sparse_enabled=True,
+                sparse_backend="bm25",
+                sparse_candidate_top_k=3,
+            ),
+        ).retrieve(question="检索 BM25", mode="direct")
+
+        # BM25 backend must not request a BGE-M3 sparse query vector.
+        assert runtime.calls == [(("检索 BM25",), False)]
+        sparse_recall = [item for item in result.vector_recall if item.method == "sparse"]
+        assert {item.record_id for item in sparse_recall} == {"chunk-c", "chunk-b"}
+        # chunk-c contains both query terms and outranks chunk-b.
+        assert sparse_recall[0].record_id == "chunk-c"
+        assert sparse_recall[0].rank == 1
+        assert all(item.rrf_contribution is not None for item in sparse_recall)
+
+    asyncio.run(scenario())
+
+
+def test_bm25_sparse_backend_without_scorer_degrades_to_dense_only() -> None:
+    class DenseStore(FakeStore):
+        def __init__(self) -> None:
+            super().__init__("chunk", "chunk-a")
+
+        async def search(self, **_: Any) -> Sequence[VectorSearchResult]:
+            return (VectorSearchResult("chunk-a", "dense-a", 0.91, {}),)
+
+    async def scenario() -> None:
+        repository = FakeRepository()
+        runtime = FakeHybridRuntime()
+        result = await MixedRetriever(
+            repository=repository,  # type: ignore[arg-type]
+            chunk_store=DenseStore(),  # type: ignore[arg-type]
+            entity_store=FakeStore("entity", "unused"),  # type: ignore[arg-type]
+            relation_store=FakeStore("relation", "unused"),  # type: ignore[arg-type]
+            embedding=FakeEmbedding(),
+            embedding_runtime=runtime,  # type: ignore[arg-type]
+            keyword_model=FakeKeywordModel(),
+            bm25_scorer=None,  # not wired: simulates missing jieba/scorer
+            settings=RetrievalSettings(
+                candidate_top_k=3,
+                oversample_factor=1,
+                candidate_cap=3,
+                sparse_enabled=True,
+                sparse_backend="bm25",
+                sparse_candidate_top_k=3,
+            ),
+        ).retrieve(question="检索 BM25", mode="direct")
+
+        assert result.diagnostics.degraded
+        assert "direct_bm25_tokenizer_unavailable" in result.diagnostics.reasons
+        sparse_recall = [item for item in result.vector_recall if item.method == "sparse"]
+        assert sparse_recall == []
+        assert [item.record_id for item in result.vector_recall if item.method == "dense"] == [
+            "chunk-a"
+        ]
 
     asyncio.run(scenario())

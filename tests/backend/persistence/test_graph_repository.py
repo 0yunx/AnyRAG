@@ -12,7 +12,12 @@ import pytest
 from sqlalchemy import select, update
 
 from backend.core.contracts import CHUNKING_POLICY_VERSION, MarkdownChunk
-from backend.core.graph import EntityEvidence, RelationEvidence, entity_logical_id, relation_logical_id
+from backend.core.graph import (
+    EntityEvidence,
+    RelationEvidence,
+    entity_logical_id,
+    relation_logical_id,
+)
 from backend.persistence.graph_repository import (
     AsyncGraphRepository,
     DocumentLeaseConflictError,
@@ -78,6 +83,8 @@ def test_fenced_generation_publish_and_authoritative_chunk_read(tmp_path: Path) 
             assert committed.state == "COMMITTED"
             chunks = await repository.get_active_chunks(["doc:hash:0"])
             assert len(chunks) == 1 and chunks[0].text == "# Guide"
+            active_texts = await repository.list_active_chunks()
+            assert active_texts == (("doc:hash:0", "# Guide"),)
             assert chunks[0].heading_path == ("Guide",)
             assert (chunks[0].start_offset, chunks[0].end_offset) == (0, 7)
             assert chunks[0].token_count == 2
@@ -433,9 +440,7 @@ def test_policy_reindex_job_reuses_only_an_active_request(tmp_path: Path) -> Non
             assert repeated.job_id == first.job_id
 
             claim = (
-                await repository.claim_reindex_items(
-                    worker_id="worker", limit=1, max_retries=1
-                )
+                await repository.claim_reindex_items(worker_id="worker", limit=1, max_retries=1)
             )[0]
             await repository.mark_reindex_item_succeeded(claim, max_retries=1)
             replacement = await repository.create_reindex_job_if_absent(
@@ -457,9 +462,7 @@ def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
     async def scenario() -> None:
         repository = AsyncGraphRepository(database_url)
         try:
-            grant = await repository.acquire_document_lease(
-                document_id="doc", owner_id="worker"
-            )
+            grant = await repository.acquire_document_lease(document_id="doc", owner_id="worker")
             generation = await repository.begin_generation(
                 grant=grant,
                 source_path="guide.md",
@@ -468,12 +471,30 @@ def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
             )
             chunks = [
                 MarkdownChunk(
-                    "doc", "chunk-1", 0, "Azure uses OAuth", "guide.md", "hash", CHUNKING_POLICY_VERSION,
-                    3, (), 0, len("Azure uses OAuth")
+                    "doc",
+                    "chunk-1",
+                    0,
+                    "Azure uses OAuth",
+                    "guide.md",
+                    "hash",
+                    CHUNKING_POLICY_VERSION,
+                    3,
+                    (),
+                    0,
+                    len("Azure uses OAuth"),
                 ),
                 MarkdownChunk(
-                    "doc", "chunk-2", 1, "OAuth works with Entra", "guide.md", "hash", CHUNKING_POLICY_VERSION,
-                    4, (), 0, len("OAuth works with Entra")
+                    "doc",
+                    "chunk-2",
+                    1,
+                    "OAuth works with Entra",
+                    "guide.md",
+                    "hash",
+                    CHUNKING_POLICY_VERSION,
+                    4,
+                    (),
+                    0,
+                    len("OAuth works with Entra"),
                 ),
             ]
             await repository.store_chunks(generation=generation, chunks=chunks)
@@ -509,7 +530,14 @@ def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
                         "p-oauth",
                     ),
                     EntityAggregateWrite(
-                        entra_id, "entra", "Entra", "platform", "Identity", ("chunk-2",), 1, "p-entra"
+                        entra_id,
+                        "entra",
+                        "Entra",
+                        "platform",
+                        "Identity",
+                        ("chunk-2",),
+                        1,
+                        "p-entra",
                     ),
                 ],
                 relations=[
@@ -562,9 +590,9 @@ def test_graph_neighborhood_loads_one_active_hop_with_deterministic_degrees(
             )
             assert [entity.entity_id for entity in neighborhood.seed_entities] == [azure_id]
             assert neighborhood.seed_entities[0].degree == 1
-            assert [relation.relation_id for relation in neighborhood.incident_relations[azure_id]] == [
-                azure_oauth_id
-            ]
+            assert [
+                relation.relation_id for relation in neighborhood.incident_relations[azure_id]
+            ] == [azure_oauth_id]
             assert neighborhood.incident_relations[azure_id][0].endpoint_degree == 3
             assert [
                 entity.entity_id for entity in neighborhood.endpoint_entities[oauth_entra_id]

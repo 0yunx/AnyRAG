@@ -45,6 +45,17 @@ expansion parent, and the originating vector score.
   calls an embedding provider.
 - Round-robin fusion never adds scores from different vector spaces. Route
   vector scores and chunk-selection scores remain separate.
+- The sparse relevance algorithm is selected by `HYBRID_SPARSE_BACKEND`
+  (`bge_m3` default, or `bm25`) when `HYBRID_SPARSE_ENABLED=true`. The
+  `bge_m3` backend emits a learned-sparse lexical-weights vector into the
+  Qdrant v2 sparse index and requires `EMBEDDING_BACKEND=local_bge_m3`. The
+  `bm25` backend scores raw `ChunkRecord.text` with application-side Okapi
+  BM25 over jieba (+ whole-token latin identifiers) and works with
+  `openai_compatible` embeddings; it never touches the Qdrant sparse index.
+  Both backends surface `VectorSearchResult` consumed by rank-based RRF; raw
+  BM25 scores are diagnostic only and never added to dense cosine scores.
+  If jieba is unavailable the `bm25` route degrades to dense-only with a
+  `direct_bm25_tokenizer_unavailable` reason instead of failing startup.
 - The final prompt uses JSON-lines for non-empty Entities, Relations, and
   Sources sections. Returned sources remain chunk-only and contain only
   chunks retained by the final prompt budget.
@@ -56,6 +67,8 @@ expansion parent, and the originating vector score.
   `GRAPH_RELATED_CHUNK_SELECTION` (`VECTOR|WEIGHT`, default `VECTOR`),
   `GRAPH_ENTITY_CONTEXT_MAX_TOKENS` (default `2000`), and
   `GRAPH_RELATION_CONTEXT_MAX_TOKENS` (default `3000`).
+  `HYBRID_SPARSE_ENABLED` (default `true`) and `HYBRID_SPARSE_BACKEND`
+  (`bge_m3` default, or `bm25`) also belong to `composition.py` only.
 
 ### 4. Validation & Error Matrix
 

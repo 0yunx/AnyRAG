@@ -3722,6 +3722,31 @@ class AsyncGraphRepository:
                 "SQL could not load active authoritative chunks."
             ) from error
 
+    async def list_active_chunks(self) -> Sequence[tuple[str, str]]:
+        """Return ``(chunk_id, text)`` for every active chunk in this workspace.
+
+        The BM25 sparse backend scores raw chunk text and never touches the
+        learned-sparse vector index. SQL remains authoritative; this method
+        never mutates generations, evidence, pointers, or vector records.
+        """
+        try:
+            async with self._sessions() as session:
+                statement = select(ChunkRecord.chunk_id, ChunkRecord.text)
+                legacy_statement, source_statement = _active_chunk_owner_statements(
+                    statement,
+                    workspace_id=self.workspace_id,
+                )
+                legacy_rows = (await session.execute(legacy_statement)).all()
+                source_rows = (await session.execute(source_statement)).all()
+                seen: dict[str, str] = {}
+                for row in (*legacy_rows, *source_rows):
+                    seen.setdefault(row.chunk_id, row.text)
+                return tuple(seen.items())
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError(
+                "SQL could not load active chunk texts for BM25."
+            ) from error
+
     async def document_graph_ids(self, document_id: str) -> tuple[set[str], set[str]]:
         """Return logical graph IDs contributed by the document's active generation."""
         try:

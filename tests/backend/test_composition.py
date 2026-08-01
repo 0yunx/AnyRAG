@@ -169,6 +169,28 @@ def test_settings_accept_local_bge_m3_qdrant_v2_profile() -> None:
     assert settings.hybrid_retrieval.sparse_candidate_top_k == 20
 
 
+def test_settings_default_sparse_backend_is_bge_m3() -> None:
+    settings = load_settings(_environment())
+    assert settings.hybrid_retrieval.sparse_backend == "bge_m3"
+
+
+def test_settings_accept_bm25_backend_with_openai_compatible_embeddings() -> None:
+    settings = load_settings(
+        _environment(
+            HYBRID_SPARSE_ENABLED="true",
+            HYBRID_SPARSE_BACKEND="bm25",
+        )
+    )
+    assert settings.hybrid_retrieval.sparse_enabled
+    assert settings.hybrid_retrieval.sparse_backend == "bm25"
+    assert settings.embedding.backend == "openai_compatible"
+
+
+def test_settings_reject_invalid_sparse_backend() -> None:
+    with pytest.raises(RagConfigurationError, match="HYBRID_SPARSE_BACKEND"):
+        load_settings(_environment(HYBRID_SPARSE_BACKEND="spline"))
+
+
 @pytest.mark.parametrize(
     "overrides, message",
     [

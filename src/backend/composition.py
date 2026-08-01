@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Mapping
+from typing import TYPE_CHECKING, Literal, Mapping, cast
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -69,6 +69,7 @@ class LocalEmbeddingSettings:
 @dataclass(frozen=True)
 class HybridRetrievalSettings:
     sparse_enabled: bool
+    sparse_backend: Literal["bge_m3", "bm25"]
     sparse_candidate_top_k: int
     rrf_k: int
     dense_weight: float
@@ -481,8 +482,14 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             maximum=300,
         ),
     )
+    raw_sparse_backend = environment.get("HYBRID_SPARSE_BACKEND", "bge_m3").strip().casefold()
+    if raw_sparse_backend not in {"bge_m3", "bm25"}:
+        raise RagConfigurationError("HYBRID_SPARSE_BACKEND must be bge_m3 or bm25.")
+    sparse_backend = cast(Literal["bge_m3", "bm25"], raw_sparse_backend)
+
     hybrid_retrieval = HybridRetrievalSettings(
         sparse_enabled=_boolean(environment, "HYBRID_SPARSE_ENABLED"),
+        sparse_backend=sparse_backend,
         sparse_candidate_top_k=_defaulted_int(
             environment,
             name="HYBRID_SPARSE_CANDIDATE_TOP_K",
@@ -513,7 +520,11 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             raise RagConfigurationError("local_bge_m3 requires the Qdrant v2 vector profile.")
     elif vector_profile != "v1":
         raise RagConfigurationError("openai_compatible requires the v1 vector profile.")
-    if hybrid_retrieval.sparse_enabled and embedding_backend != "local_bge_m3":
+    if (
+        hybrid_retrieval.sparse_enabled
+        and hybrid_retrieval.sparse_backend == "bge_m3"
+        and embedding_backend != "local_bge_m3"
+    ):
         raise RagConfigurationError("Learned sparse retrieval requires local_bge_m3.")
     cache_enabled = _boolean(environment, "REDIS_CACHE_ENABLED")
     raw_redis_url = environment.get("REDIS_URL", "").strip()
@@ -875,6 +886,7 @@ def build_graph_dependencies(
     from backend.rerankers.fallback import FallbackReranker, LocalBgeReranker
     from backend.rerankers.local_installer import LocalRerankerManager, SecureLocalRerankerInstaller
     from backend.retrievers.mixed_retriever import MixedRetriever, RetrievalSettings
+    from backend.retrievers.bm25_scorer import AsyncBm25Scorer
     from backend.vector_store.contracts import AsyncVectorStore, VectorCollectionIdentity
     from backend.workflows.context_budget import ContextBudgeter
     from backend.workflows.extraction_runtime import RetryingCachedGraphExtractor
@@ -1041,6 +1053,12 @@ def build_graph_dependencies(
         embedding=embedding,
         keyword_model=OpenAICompatibleKeywordModel(settings.llm, cache=llm_cache),
         embedding_runtime=embedding_runtime,
+        bm25_scorer=(
+            AsyncBm25Scorer(repository)
+            if settings.hybrid_retrieval.sparse_enabled
+            and settings.hybrid_retrieval.sparse_backend == "bm25"
+            else None
+        ),
         settings=RetrievalSettings(
             candidate_top_k=settings.graph.candidate_top_k,
             candidate_cap=settings.graph.candidate_cap,
@@ -1050,6 +1068,7 @@ def build_graph_dependencies(
             graph_aware_enabled=settings.graph.aware_retrieval_enabled,
             related_chunk_selection=settings.graph.related_chunk_selection,
             sparse_enabled=settings.hybrid_retrieval.sparse_enabled,
+            sparse_backend=settings.hybrid_retrieval.sparse_backend,
             sparse_candidate_top_k=settings.hybrid_retrieval.sparse_candidate_top_k,
             rrf_k=settings.hybrid_retrieval.rrf_k,
             dense_weight=settings.hybrid_retrieval.dense_weight,
