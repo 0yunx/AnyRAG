@@ -181,13 +181,22 @@ class DocumentLibrary:
             for path in root.iterdir()
             if path.is_file() and path.suffix.casefold() in supported_extensions
         )
-        return [
-            self._summary(
-                name,
-                records.get(name),
-            )
-            for name in names
-        ]
+        failed_ingestions = await async_repository.failed_ingestion_errors()
+        summaries: list[DocumentSummary] = []
+        for name in names:
+            summary = self._summary(name, records.get(name))
+            # A failed upload-ingestion job surfaces on the newest upload even
+            # when no publication record exists yet, so the user sees "failed"
+            # plus the stable error code instead of a silent "not_indexed".
+            ingestion_error = failed_ingestions.get(name)
+            if (
+                ingestion_error is not None
+                and summary.error_code is None
+                and summary.status in {"not_indexed", "failed"}
+            ):
+                summary = replace(summary, status="failed", error_code=ingestion_error)
+            summaries.append(summary)
+        return summaries
 
     def upload(
         self,
@@ -224,6 +233,25 @@ class DocumentLibrary:
         finally:
             temporary.unlink(missing_ok=True)
         return self._summary(file_name, None)
+
+    async def upload_async(
+        self,
+        *,
+        file_name: str,
+        content: bytes,
+        media_type: str | None = None,
+    ) -> DocumentSummary:
+        """Upload, then queue asynchronous ingestion when the async stack exists."""
+        summary = self.upload(file_name=file_name, content=content, media_type=media_type)
+        async_repository = getattr(self, "_async_repository", None)
+        if async_repository is not None:
+            from uuid import uuid4
+
+            await async_repository.enqueue_ingestion(
+                file_name=file_name,
+                job_id=uuid4().hex,
+            )
+        return summary
 
     def _file_name(self, document_id: str) -> str:
         for summary in self.list():

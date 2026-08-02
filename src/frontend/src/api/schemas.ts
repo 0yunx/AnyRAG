@@ -151,7 +151,14 @@ export const documentSummarySchema = z.object({
   content_hash: z.string().nullable(),
   error_code: z.string().nullable(),
   media_type: z
-    .enum(["text/markdown", "application/pdf", "text/csv"])
+    .enum([
+      "text/markdown",
+      "text/plain",
+      "application/pdf",
+      "text/csv",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ])
     .default("text/markdown"),
   has_warnings: z.boolean().default(false),
 })

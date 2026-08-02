@@ -318,8 +318,11 @@ def test_indexing_composition_builds_only_the_unified_prepare_path(
     assert dependencies.chunking_policy_identity.startswith("markdown-clean-bge-v2:")
     assert [parser.parser_id for parser in dependencies.ingestion_service.registry.parsers] == [
         "markdown",
+        "txt",
         "pymupdf",
         "csv",
+        "openpyxl-xlsx",
+        "python-docx",
     ]
     assert snapshot.prepared_documents[0].document.title == "Guide"
     assert not hasattr(dependencies, "vector_store")
@@ -417,3 +420,122 @@ def test_graph_composition_selects_qdrant_and_closes_shared_client(
     assert [identity.kind for identity in built] == ["chunk", "entity", "relation"]
     asyncio.run(dependencies.close_infrastructure())
     assert client.closed
+
+def test_vision_settings_disabled_by_default_and_validated_when_enabled() -> None:
+    disabled = load_settings(_environment())
+    assert not disabled.vision.enabled
+
+    enabled = load_settings(
+        _environment(
+            VISION_ENABLED="true",
+            VISION_BASE_URL="https://api.x.ai/v1",
+            VISION_API_KEY="test-vision-key",
+            VISION_MODEL="grok-2-vision-1212",
+        )
+    )
+    assert enabled.vision.enabled
+    assert enabled.vision.model == "grok-2-vision-1212"
+    assert enabled.vision.timeout_seconds == 60
+    assert enabled.vision.max_images_per_source == 50
+    assert enabled.vision.max_image_bytes == 4 * 1024 * 1024
+    assert enabled.vision.concurrency == 2
+
+    with pytest.raises(RagConfigurationError, match="VISION_API_KEY"):
+        load_settings(
+            _environment(
+                VISION_ENABLED="true",
+                VISION_BASE_URL="https://api.x.ai/v1",
+                VISION_MODEL="grok-2-vision-1212",
+            )
+        )
+    with pytest.raises(RagConfigurationError, match="VISION_BASE_URL"):
+        load_settings(
+            _environment(
+                VISION_ENABLED="true",
+                VISION_BASE_URL="http://insecure.test/v1",
+                VISION_API_KEY="k",
+                VISION_MODEL="m",
+            )
+        )
+    with pytest.raises(RagConfigurationError, match="VISION_CONCURRENCY"):
+        load_settings(
+            _environment(
+                VISION_ENABLED="true",
+                VISION_BASE_URL="https://api.x.ai/v1",
+                VISION_API_KEY="k",
+                VISION_MODEL="m",
+                VISION_CONCURRENCY="99",
+            )
+        )
+
+def test_indexing_composition_injects_vision_describer_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Tokenizer:
+        model_id = "BAAI/bge-m3"
+        fingerprint = "test-tokenizer"
+
+        def encode(self, text: str) -> TokenizedText:
+            return TokenizedText(
+                tuple(range(len(text))),
+                tuple((index, index + 1) for index in range(len(text))),
+            )
+    settings = load_settings(
+        _environment(
+            VISION_ENABLED="true",
+            VISION_BASE_URL="https://api.x.ai/v1",
+            VISION_API_KEY="test-vision-key",
+            VISION_MODEL="grok-2-vision-1212",
+        )
+    )
+    (tmp_path / "guide.md").write_text("# Guide\nText.\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    monkeypatch.setattr("backend.composition.load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "backend.chunkers.document_chunker.HuggingFaceMarkdownTokenizer.from_file",
+        classmethod(lambda _cls, **_: Tokenizer()),
+    )
+    monkeypatch.setattr(
+        "backend.vision.openai_compatible.OpenAICompatibleVisionDescriber.__init__",
+        lambda self, _settings: None,
+    )
+
+    dependencies = build_indexing_dependencies()
+    parsers = {
+        parser.parser_id: parser for parser in dependencies.ingestion_service.registry.parsers
+    }
+    assert parsers["pymupdf"].image_describer is not None
+    assert parsers["python-docx"].image_describer is not None
+    assert parsers["pymupdf"].parser_version.endswith("-vision-grok-2-vision-1212")
+    assert parsers["python-docx"].parser_version.endswith("-vision-grok-2-vision-1212")
+    assert parsers["markdown"].parser_version == parsers["markdown"].parser_version.split("-vision-")[0]
+
+
+def test_indexing_composition_keeps_offline_parsers_when_vision_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Tokenizer:
+        model_id = "BAAI/bge-m3"
+        fingerprint = "test-tokenizer"
+
+        def encode(self, text: str) -> TokenizedText:
+            return TokenizedText(
+                tuple(range(len(text))),
+                tuple((index, index + 1) for index in range(len(text))),
+            )
+    settings = load_settings(_environment())
+    (tmp_path / "guide.md").write_text("# Guide\nText.\n", encoding="utf-8")
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    monkeypatch.setattr("backend.composition.load_settings", lambda: settings)
+    monkeypatch.setattr(
+        "backend.chunkers.document_chunker.HuggingFaceMarkdownTokenizer.from_file",
+        classmethod(lambda _cls, **_: Tokenizer()),
+    )
+
+    dependencies = build_indexing_dependencies()
+    parsers = {
+        parser.parser_id: parser for parser in dependencies.ingestion_service.registry.parsers
+    }
+    assert parsers["pymupdf"].image_describer is None
+    assert parsers["python-docx"].image_describer is None
+    assert "-vision-" not in parsers["pymupdf"].parser_version

@@ -20,11 +20,24 @@ from backend.core.documents import (
 )
 from backend.loaders.document_source import PDF_POLICY
 from backend.loaders.source_file import derive_document_id
+from backend.vision.contracts import (
+    IMAGE_FAILURE_PLACEHOLDER,
+    IMAGE_TEXT_PREFIX,
+    ImageDescriber,
+)
 
 PDF_PARSER_ID = "pymupdf"
 PDF_PARSER_VERSION = f"pymupdf-{pymupdf.VersionBind}-v1"
 MAX_PDF_PAGES = 500
 MAX_PDF_EXTRACTED_TEXT_BYTES = 20 * 1024 * 1024
+DEFAULT_VISION_BUDGET = 50
+DEFAULT_VISION_MAX_IMAGE_BYTES = 4 * 1024 * 1024
+_IMAGE_MIME_BY_EXT = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "webp": "image/webp",
+}
 
 pymupdf.no_recommend_layout()
 
@@ -169,12 +182,92 @@ def _downgrade_cross_page_tables(
     ]
 
 
+def _page_images(
+    page: pymupdf.Page, document: pymupdf.Document
+) -> tuple[tuple[bytes, str], ...]:
+    """Extract deduplicated vision-describable embedded images from one page."""
+    output: list[tuple[bytes, str]] = []
+    seen: set[int] = set()
+    for info in page.get_images(full=True):
+        xref = int(info[0])
+        if xref in seen:
+            continue
+        seen.add(xref)
+        try:
+            extracted = document.extract_image(xref)
+        except Exception:
+            continue
+        mime = _IMAGE_MIME_BY_EXT.get(str(extracted.get("ext", "")).casefold())
+        image = extracted.get("image")
+        if mime is None or not isinstance(image, bytes) or not image:
+            continue
+        output.append((image, mime))
+    return tuple(output)
+
+
 @dataclass(frozen=True)
 class PdfParser:
+    image_describer: ImageDescriber | None = None
+    vision_budget: int = DEFAULT_VISION_BUDGET
+    vision_max_image_bytes: int = DEFAULT_VISION_MAX_IMAGE_BYTES
+    vision_concurrency: int = 2
     parser_id: str = PDF_PARSER_ID
     parser_version: str = PDF_PARSER_VERSION
     supported_media_types: tuple[str, ...] = (PDF_POLICY.media_type,)
     supported_extensions: tuple[str, ...] = (PDF_POLICY.extension,)
+
+    def _describe_pages(
+        self,
+        page_images: list[tuple[tuple[bytes, str], ...]],
+        source: SourceFile,
+    ) -> tuple[tuple[tuple[str, ...], ...], dict[int, list[str]]]:
+        """Describe embedded images with bounded concurrency; failures degrade.
+
+        Returns per-page vision block texts plus per-page-index diagnostic codes.
+        The describer runs on a small thread pool because the Parser itself
+        already runs inside ``asyncio.to_thread``; ``pool.map`` preserves image
+        order so output stays deterministic.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+
+        assert self.image_describer is not None
+        describer = self.image_describer
+        jobs: list[tuple[int, bytes, str]] = []
+        diagnostics: dict[int, list[str]] = {}
+        used = 0
+        for page_index, images in enumerate(page_images):
+            for image_bytes, mime in images:
+                if used >= self.vision_budget or len(image_bytes) > self.vision_max_image_bytes:
+                    diagnostics.setdefault(page_index, []).append("VISION_IMAGE_SKIPPED")
+                    continue
+                used += 1
+                jobs.append((page_index, image_bytes, mime))
+
+        def _describe(job: tuple[int, bytes, str]) -> str | None:
+            _page_index, image_bytes, mime = job
+            try:
+                text = describer.describe(
+                    image_bytes=image_bytes,
+                    mime_type=mime,
+                    hint=source.file_name,
+                ).strip()
+            except Exception:
+                return None
+            return text or None
+
+        texts: list[list[str]] = [[] for _ in page_images]
+        if jobs:
+            with ThreadPoolExecutor(
+                max_workers=min(self.vision_concurrency, len(jobs))
+            ) as pool:
+                results = list(pool.map(_describe, jobs))
+            for (page_index, _image_bytes, _mime), text in zip(jobs, results):
+                if text is None:
+                    diagnostics.setdefault(page_index, []).append("VISION_DESCRIBE_FAILED")
+                    texts[page_index].append(IMAGE_FAILURE_PLACEHOLDER + "\n")
+                else:
+                    texts[page_index].append(IMAGE_TEXT_PREFIX + text + "\n")
+        return tuple(tuple(page_texts) for page_texts in texts), diagnostics
 
     def parse(self, source: SourceFile) -> tuple[ParsedDocument, ...]:
         if len(source.content) > PDF_POLICY.max_bytes:
@@ -193,13 +286,16 @@ class PdfParser:
                 raise PdfParserError("SOURCE_LIMIT_EXCEEDED", "The PDF page limit was exceeded.")
             title = _safe_title(document.metadata, source.file_name)
             page_results: list[tuple[int, tuple[_PageBlock, ...], bool]] = []
+            page_images: list[tuple[tuple[bytes, str], ...]] = []
             any_image = False
             for page_index in range(document.page_count):
                 page = document.load_page(page_index)
                 parsed_page_blocks = _page_blocks(page)
+                extracted = _page_images(page, document) if self.image_describer else ()
                 has_image = bool(page.get_images(full=True))
                 any_image = any_image or has_image
                 page_results.append((page_index + 1, parsed_page_blocks, has_image))
+                page_images.append(extracted)
             page_results = _downgrade_cross_page_tables(page_results)
         except PdfParserError:
             raise
@@ -208,7 +304,14 @@ class PdfParser:
         finally:
             document.close()
 
-        if not any(blocks for _, blocks, _ in page_results):
+        vision_texts: tuple[tuple[str, ...], ...] = ()
+        vision_diagnostics: dict[int, list[str]] = {}
+        if self.image_describer is not None:
+            vision_texts, vision_diagnostics = self._describe_pages(page_images, source)
+
+        if not any(blocks for _, blocks, _ in page_results) and not any(
+            texts for texts in vision_texts
+        ):
             code = "OCR_REQUIRED" if any_image else "EMPTY_DOCUMENT"
             message = (
                 "The PDF contains only raster content and requires OCR."
@@ -225,8 +328,9 @@ class PdfParser:
         diagnostics: list[ParseDiagnostic] = []
         cursor = 0
         extracted_bytes = 0
-        for page_number, page_blocks, has_image in page_results:
-            if not page_blocks:
+        for page_index, (page_number, page_blocks, has_image) in enumerate(page_results):
+            texts = vision_texts[page_index] if vision_texts else ()
+            if not page_blocks and not texts:
                 diagnostics.append(
                     ParseDiagnostic(
                         code="OCR_SKIPPED_PAGE" if has_image else "EMPTY_PAGE_SKIPPED",
@@ -237,6 +341,16 @@ class PdfParser:
                     )
                 )
                 continue
+            for code in vision_diagnostics.get(page_index, ()):
+                diagnostics.append(
+                    ParseDiagnostic(
+                        code=code,
+                        severity="warning",
+                        source_id=source.source_id,
+                        relative_locator=source.relative_path,
+                        page_number=page_number,
+                    )
+                )
             for parsed in page_blocks:
                 extracted_bytes += len(parsed.text.encode("utf-8"))
                 if extracted_bytes > MAX_PDF_EXTRACTED_TEXT_BYTES:
@@ -263,6 +377,34 @@ class PdfParser:
                             ),
                         ),
                         table_data=parsed.table_data,
+                    )
+                )
+                cursor = end
+            for text in texts:
+                extracted_bytes += len(text.encode("utf-8"))
+                if extracted_bytes > MAX_PDF_EXTRACTED_TEXT_BYTES:
+                    raise PdfParserError(
+                        "SOURCE_LIMIT_EXCEEDED",
+                        "The extracted PDF text limit was exceeded.",
+                    )
+                end = cursor + len(text)
+                output_blocks.append(
+                    TextBlock(
+                        block_id=f"{document_id}:b{len(output_blocks)}",
+                        block_index=len(output_blocks),
+                        kind="prose",
+                        text=text,
+                        heading_path=(),
+                        spans=(
+                            SourceSpan(
+                                source_id=source.source_id,
+                                relative_locator=source.relative_path,
+                                page_number=page_number,
+                                start_offset=cursor,
+                                end_offset=end,
+                                offset_basis="parsed_character",
+                            ),
+                        ),
                     )
                 )
                 cursor = end

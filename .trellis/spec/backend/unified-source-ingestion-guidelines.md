@@ -262,7 +262,9 @@ await search_active_vectors(store=source_store, pointer_domain="source", ...)
 
 Use this contract when changing `.pdf` / `.csv` loading, parsing, generic Block
 chunking, page/row provenance, or parse-warning visibility. These formats reuse
-the same `IngestionService` and source Publisher as Markdown.
+the same `IngestionService` and source Publisher as Markdown. The same contract
+now also covers the `.txt` / `.xlsx` / `.docx` adapters added on 2026-08-02;
+format-specific deltas live in the multimodal scenario below.
 
 ### 2. Signatures
 
@@ -279,7 +281,9 @@ SQL stores diagnostics in `source_generation_diagnostics`, keyed by
 ### 3. Contracts
 
 - One policy table owns extension, canonical media type, byte limit and text
-  encoding: Markdown 2 MiB, PDF 50 MiB, CSV 20 MiB.
+  encoding: Markdown 2 MiB, TXT 2 MiB, PDF 50 MiB, CSV 20 MiB, XLSX 20 MiB,
+  DOCX 50 MiB. XLSX/DOCX validate the ZIP (`PK\x03\x04`) magic; text formats
+  require UTF-8 and normalize CRLF/CR to LF (Markdown and TXT).
 - PDF is local PyMuPDF text extraction only: 500 pages and 20 MiB extracted
   UTF-8 text. Pure raster input raises `OCR_REQUIRED`; mixed input records
   `OCR_SKIPPED_PAGE`; blank input raises `EMPTY_DOCUMENT`.
@@ -332,3 +336,108 @@ the newest source generation regardless of commit state.
 
 Correct: select one Parser through the Registry, emit project-owned Blocks and
 diagnostics, then read diagnostics by the active source-generation pointer.
+
+## Scenario: Multimodal formats, vision channel, and asynchronous upload ingestion
+
+### 1. Scope / Trigger
+
+Use this contract when changing TXT/XLSX/DOCX parsing, PDF/DOCX image
+understanding, the `VISION_*` configuration group, or the upload-driven
+asynchronous ingestion runtime (`ingestion_jobs` + `IngestionCoordinator`).
+
+### 2. Signatures
+
+```python
+class ImageDescriber(Protocol):  # backend.vision.contracts
+    def describe(self, *, image_bytes: bytes, mime_type: str, hint: str) -> str: ...
+
+OpenAICompatibleVisionDescriber(settings: VisionSettings)  # isolated sync client
+PdfParser(image_describer, vision_budget, vision_max_image_bytes, vision_concurrency)
+DocxParser(image_describer, vision_budget)
+XlsxParser.parse(source) -> tuple[ParsedDocument, ...]  # one per non-empty sheet
+TxtParser.parse(source) -> tuple[ParsedDocument, ...]
+
+AsyncGraphRepository.enqueue_ingestion(*, file_name, job_id) -> str
+AsyncGraphRepository.claim_ingestion_jobs(*, limit, claim_token) -> tuple[IngestionJobClaim, ...]
+AsyncGraphRepository.complete_ingestion(*, job_id, claim_token) -> None
+AsyncGraphRepository.fail_ingestion(*, job_id, claim_token, error_code) -> None
+AsyncGraphRepository.requeue_stale_ingestions() -> int
+AsyncGraphRepository.failed_ingestion_errors() -> dict[str, str]
+IngestionCoordinator.start() / aclose() / run_once() -> int
+```
+
+### 3. Contracts
+
+- The vision channel is fully isolated from the main `LLM_*` channel: separate
+  `VISION_*` settings, separate sync OpenAI-compatible client, separate
+  `VisionTemporaryError`/`VisionPermanentError` taxonomy. `VISION_ENABLED=false`
+  (default) keeps PDF/DOCX behavior byte-identical to the offline baseline
+  (`OCR_REQUIRED` / `OCR_SKIPPED_PAGE`).
+- Vision text replaces images as plain prose Blocks (`[图片] ` prefix); image
+  bytes never leave the Parser, never reach storage or vectors. Failures
+  degrade to `[图片理解失败]` + `VISION_DESCRIBE_FAILED`; over-budget or
+  oversized images record `VISION_IMAGE_SKIPPED`. Both codes are allowlisted
+  in `PARSE_DIAGNOSTIC_CODES` and persist as generation diagnostics.
+- Parser identity participates in the Redis parser-cache key, so enabling
+  vision or switching `VISION_MODEL` must change `parser_version`
+  (composition appends `-vision-<model>`); otherwise stale text-only parses
+  would be served from cache.
+- Vision calls run synchronously inside the Parser (the Parser already runs in
+  `asyncio.to_thread`), bounded by a small ThreadPoolExecutor
+  (`VISION_CONCURRENCY`, default 2) and `VISION_MAX_IMAGES_PER_SOURCE`
+  (default 50) / `VISION_MAX_IMAGE_BYTES`.
+- XLSX reads cached cell values only (`data_only=True`), never evaluates
+  formulas. Each non-empty sheet is one logical document
+  (`logical_key=sheet name`, `derive_sheet_document_id`); row-level table
+  Blocks carry one-based physical row provenance like CSV.
+- DOCX Heading styles feed `heading_path`; tables dedupe python-docx merged
+  cell rows and fall back to `text_only` when the grid is ragged.
+- Upload remains synchronous for validation/storage (422 matrix unchanged,
+  HTTP 201), then enqueues one `ingestion_jobs` row. One open
+  (pending/processing) job per `(workspace_id, file_name)` via partial unique
+  index; duplicate uploads of different content still conflict at the file
+  level before enqueue.
+- `IngestionCoordinator` claims with a worker fencing token, prepares in a
+  worker thread, then runs the existing `source_indexer` publication.
+  `start()` requeues interrupted `processing` jobs (crash recovery); idempotency
+  comes from the publication unchanged/lease semantics, not from the queue.
+- `DocumentLibrary.list_async` overlays the newest failed job error onto
+  summaries with no publication record, so ingestion failures surface as
+  `failed` + stable error code instead of silent `not_indexed`.
+- Parser-side failures map to stable job error codes: `DocumentParseError.code`
+  verbatim, plus `UNSUPPORTED_DOCUMENT_TYPE` / `document_not_found` /
+  `source_unavailable` / `ingestion_failed`.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| vision disabled | offline behavior byte-identical; no vision diagnostics |
+| vision describe failure / empty result | placeholder block + `VISION_DESCRIBE_FAILED`; document still `indexed` |
+| over-budget or oversized image | skip + `VISION_IMAGE_SKIPPED` per image |
+| raster-only PDF with vision | transcription blocks commit with page provenance |
+| all-empty XLSX / empty DOCX | `EMPTY_DOCUMENT` parse error |
+| malformed XLSX/DOCX zip | `XLSX_INVALID` / `DOCX_INVALID` |
+| duplicate upload while a job is open | 409 conflict at file level; enqueue is idempotent |
+| worker crash mid-job | `start()` requeues to pending; no duplicate index on recovery |
+
+### 5. Good / Base / Bad Cases
+
+- Good: upload returns 201 immediately; the coordinator converges the document
+  to `indexed` (or `failed` + stable code) without a manual index call.
+- Base: mixed PDF commits text blocks, vision blocks, and ordered page
+  diagnostics in one generation switch.
+- Bad: share the main LLM client/settings with the vision channel, let image
+  bytes reach storage, run vision in default tests, or retry queue jobs with
+  fresh content silently (upload conflict stays 409).
+
+### 6. Tests Required
+
+- Parser unit tests build fixtures in memory (openpyxl/python-docx/PyMuPDF);
+  vision is always an injected fake (success/failure/budget paths).
+- Migration-backed queue tests cover claim fencing, duplicate enqueue,
+  stale recovery, and failure error overlays.
+- Composition tests assert vision wiring and `-vision-<model>` parser versions.
+- Offline full suite, ruff, and mypy stay mandatory; golden Markdown parity
+  must not change.
+

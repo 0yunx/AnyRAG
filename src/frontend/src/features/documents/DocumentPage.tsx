@@ -24,8 +24,12 @@ const filterLabels: Record<DocumentFilter, string> = {
 
 const mediaTypeLabels: Record<DocumentSummary["media_type"], string> = {
   "text/markdown": "MD",
+  "text/plain": "TXT",
   "application/pdf": "PDF",
   "text/csv": "CSV",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "XLSX",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+    "DOCX",
 }
 
 function DocumentTypeIcon({
@@ -203,9 +207,24 @@ export function DocumentPage() {
   const client = useQueryClient()
   const [selected, setSelected] = useState<string | null>(null)
   const [filter, setFilter] = useState<DocumentFilter>("all")
+  // Uploaded documents are ingested asynchronously by the backend; poll until
+  // every uploaded id reaches a terminal state (indexed/failed).
+  const pendingIds = useRef<Set<string>>(new Set())
   const documents = useQuery({
     queryKey: ["documents"],
     queryFn: api.documents,
+    refetchInterval: (query) => {
+      const data = query.state.data?.data
+      if (!data || pendingIds.current.size === 0) return false
+      return data.some(
+        (document) =>
+          pendingIds.current.has(document.document_id) &&
+          document.status !== "indexed" &&
+          document.status !== "failed",
+      )
+        ? 3000
+        : false
+    },
   })
   const detail = useQuery({
     queryKey: ["document", selected],
@@ -213,7 +232,13 @@ export function DocumentPage() {
     enabled: Boolean(selected),
   })
   const refresh = () => client.invalidateQueries({ queryKey: ["documents"] })
-  const upload = useMutation({ mutationFn: api.upload, onSuccess: refresh })
+  const upload = useMutation({
+    mutationFn: api.upload,
+    onSuccess: (result) => {
+      pendingIds.current.add(result.data.document_id)
+      return refresh()
+    },
+  })
   const index = useMutation({ mutationFn: api.index, onSuccess: refresh })
   const remove = useMutation({
     mutationFn: (documentId: string) => api.delete(documentId),
@@ -264,7 +289,7 @@ export function DocumentPage() {
           <FileText aria-hidden="true" />
           <div>
             <h1>文档管理</h1>
-            <span>Markdown、PDF、CSV 与索引状态</span>
+            <span>Markdown、TXT、PDF、CSV、XLSX、DOCX 与索引状态</span>
           </div>
         </div>
         <div className="document-toolbar-actions">
@@ -288,7 +313,7 @@ export function DocumentPage() {
               id="document-upload"
               name="document"
               type="file"
-              accept=".md,.pdf,.csv,text/markdown,application/pdf,text/csv"
+              accept=".md,.txt,.pdf,.csv,.xlsx,.docx,text/markdown,text/plain,application/pdf,text/csv"
               onChange={chooseFile}
             />
           </label>

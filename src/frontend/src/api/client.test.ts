@@ -173,10 +173,49 @@ describe("api client", () => {
     const fetchMock = vi.fn()
     vi.stubGlobal("fetch", fetchMock)
 
-    expect(() => api.upload(new File(["content"], "notes.txt"))).toThrow(
-      "仅支持 Markdown、PDF 和 CSV 文档。",
+    expect(() => api.upload(new File(["content"], "notes.png"))).toThrow(
+      "仅支持 Markdown、TXT、PDF、CSV、XLSX 和 DOCX 文档。",
     )
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("maps new document formats to their canonical media types", async () => {
+    const summary = {
+      document_id: "d1",
+      file_name: "notes.txt",
+      status: "not_indexed",
+      chunk_count: 0,
+      updated_at: null,
+      content_hash: null,
+      error_code: null,
+      media_type: "text/plain",
+      has_warnings: false,
+    }
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response(JSON.stringify(summary), { status: 201 })),
+      )
+    vi.stubGlobal("fetch", fetchMock)
+
+    await api.upload(new File(["content"], "notes.txt"))
+    expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+      "Content-Type": "text/plain",
+    })
+
+    fetchMock.mockClear()
+    await api.upload(new File(["content"], "book.xlsx"))
+    expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+      "Content-Type":
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    })
+
+    fetchMock.mockClear()
+    await api.upload(new File(["content"], "report.docx"))
+    expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({
+      "Content-Type":
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    })
   })
 
   it("validates the OpenAPI document used by the docs preflight", async () => {

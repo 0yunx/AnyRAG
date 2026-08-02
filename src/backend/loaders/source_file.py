@@ -21,6 +21,7 @@ from backend.core.graph import DEFAULT_WORKSPACE_ID
 from backend.loaders import markdown_source
 from backend.loaders.document_source import (
     MARKDOWN_POLICY,
+    TXT_POLICY,
     DocumentReadError,
     policy_for_file_name,
     resolve_document_path,
@@ -63,7 +64,7 @@ def source_file_from_content(
     validate_source_content(policy=policy, content=content)
 
     normalized_content = content
-    if policy is MARKDOWN_POLICY:
+    if policy in (MARKDOWN_POLICY, TXT_POLICY):
         text = content.decode("utf-8")
         normalized_content = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
 

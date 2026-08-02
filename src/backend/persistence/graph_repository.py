@@ -45,6 +45,7 @@ from backend.persistence.models import (
     ExtractionCache as ExtractionCacheRecord,
     GcLease,
     GcJob,
+    IngestionJob,
     ReindexJob,
     ReindexJobItem,
     RelationChunkEvidence,
@@ -369,6 +370,14 @@ class ReindexJobSnapshot:
 
 
 @dataclass(frozen=True)
+class IngestionJobClaim:
+    job_id: str
+    file_name: str
+    attempt_count: int
+    claim_token: str
+
+
+@dataclass(frozen=True)
 class ReindexItemClaim:
     item_id: str
     job_id: str
@@ -572,6 +581,198 @@ class AsyncGraphRepository:
             return
         except SQLAlchemyError as error:
             raise GraphMetadataStoreError("SQL could not initialize the workspace.") from error
+
+    async def enqueue_ingestion(self, *, file_name: str, job_id: str) -> str:
+        """Queue one uploaded source for asynchronous ingestion; idempotent per open job."""
+        if not file_name.strip() or not job_id.strip():
+            raise ValueError("Ingestion job file name and ID must not be blank.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                open_job = await session.scalar(
+                    select(IngestionJob.job_id).where(
+                        IngestionJob.workspace_id == self.workspace_id,
+                        IngestionJob.file_name == file_name,
+                        IngestionJob.status.in_(("pending", "processing")),
+                    )
+                )
+                if open_job is not None:
+                    return str(open_job)
+                session.add(
+                    IngestionJob(
+                        job_id=job_id,
+                        workspace_id=self.workspace_id,
+                        file_name=file_name,
+                        status="pending",
+                        error_code=None,
+                        attempt_count=0,
+                        claim_token=None,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        except IntegrityError:
+            # A concurrent uploader won the open-job unique-index race; treat as queued.
+            return job_id
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not enqueue the ingestion job.") from error
+        return job_id
+
+    async def claim_ingestion_jobs(
+        self, *, limit: int, claim_token: str
+    ) -> tuple[IngestionJobClaim, ...]:
+        """Atomically claim up to ``limit`` pending jobs for one worker token."""
+        if limit < 1 or not claim_token.strip():
+            raise ValueError("Ingestion claim limits and token must be valid.")
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(IngestionJob)
+                            .where(
+                                IngestionJob.workspace_id == self.workspace_id,
+                                IngestionJob.status == "pending",
+                            )
+                            .order_by(IngestionJob.created_at)
+                            .limit(limit)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                claims: list[IngestionJobClaim] = []
+                for row in rows:
+                    # Compute the new attempt count once: the ORM session
+                    # synchronizes the pending row object with the UPDATE
+                    # values, so reading row.attempt_count after execute()
+                    # would already reflect the increment.
+                    new_attempt_count = row.attempt_count + 1
+                    result = await session.execute(
+                        update(IngestionJob)
+                        .where(
+                            IngestionJob.job_id == row.job_id,
+                            IngestionJob.status == "pending",
+                        )
+                        .values(
+                            status="processing",
+                            claim_token=claim_token,
+                            attempt_count=new_attempt_count,
+                            updated_at=now,
+                        )
+                    )
+                    if _rowcount(result) != 1:
+                        continue
+                    claims.append(
+                        IngestionJobClaim(
+                            job_id=row.job_id,
+                            file_name=row.file_name,
+                            attempt_count=new_attempt_count,
+                            claim_token=claim_token,
+                        )
+                    )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not claim ingestion jobs.") from error
+        return tuple(claims)
+
+    async def complete_ingestion(self, *, job_id: str, claim_token: str) -> None:
+        """Mark one claimed job done; a mismatched fencing token is a typed failure."""
+        await self._finalize_ingestion(
+            job_id=job_id, claim_token=claim_token, status="done", error_code=None
+        )
+
+    async def fail_ingestion(self, *, job_id: str, claim_token: str, error_code: str) -> None:
+        """Mark one claimed job failed with a stable error code."""
+        if not error_code.strip():
+            raise ValueError("Ingestion failure error code must not be blank.")
+        await self._finalize_ingestion(
+            job_id=job_id, claim_token=claim_token, status="failed", error_code=error_code
+        )
+
+    async def _finalize_ingestion(
+        self, *, job_id: str, claim_token: str, status: str, error_code: str | None
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(IngestionJob)
+                    .where(
+                        IngestionJob.job_id == job_id,
+                        IngestionJob.workspace_id == self.workspace_id,
+                        IngestionJob.claim_token == claim_token,
+                    )
+                    .values(status=status, error_code=error_code, updated_at=now)
+                )
+                if _rowcount(result) != 1:
+                    raise StaleFencingTokenError(
+                        "The ingestion job fencing token is stale or missing."
+                    )
+        except StaleFencingTokenError:
+            raise
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not finalize the ingestion job.") from error
+
+    async def requeue_stale_ingestions(self) -> int:
+        """Crash recovery: every interrupted processing job becomes pending again."""
+        now = datetime.now(timezone.utc)
+        try:
+            async with self._sessions.begin() as session:
+                result = await session.execute(
+                    update(IngestionJob)
+                    .where(
+                        IngestionJob.workspace_id == self.workspace_id,
+                        IngestionJob.status == "processing",
+                    )
+                    .values(status="pending", claim_token=None, updated_at=now)
+                )
+                return _rowcount(result)
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not recover ingestion jobs.") from error
+
+    async def failed_ingestion_errors(self) -> dict[str, str]:
+        """Latest failed-job error code per uploaded file name in this workspace."""
+        try:
+            async with self._sessions() as session:
+                rows = (
+                    (
+                        await session.execute(
+                            select(IngestionJob.file_name, IngestionJob.error_code)
+                            .where(
+                                IngestionJob.workspace_id == self.workspace_id,
+                                IngestionJob.status == "failed",
+                                IngestionJob.error_code.is_not(None),
+                            )
+                            .order_by(IngestionJob.updated_at.desc())
+                        )
+                    )
+                    .all()
+                )
+                errors: dict[str, str] = {}
+                for file_name, error_code in rows:
+                    if file_name not in errors and error_code is not None:
+                        errors[str(file_name)] = str(error_code)
+                return errors
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read ingestion errors.") from error
+
+    async def latest_ingestion_error(self, *, file_name: str) -> str | None:
+        """Read the newest failed job error code for one uploaded source, if any."""
+        try:
+            async with self._sessions() as session:
+                return await session.scalar(
+                    select(IngestionJob.error_code)
+                    .where(
+                        IngestionJob.workspace_id == self.workspace_id,
+                        IngestionJob.file_name == file_name,
+                        IngestionJob.status == "failed",
+                    )
+                    .order_by(IngestionJob.updated_at.desc())
+                    .limit(1)
+                )
+        except SQLAlchemyError as error:
+            raise GraphMetadataStoreError("SQL could not read the ingestion error.") from error
 
     async def retrieval_cache_version(self) -> int:
         await self.ensure_workspace()

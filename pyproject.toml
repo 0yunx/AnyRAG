@@ -28,6 +28,8 @@ dependencies = [
     "qdrant-client>=1.18.0,<1.19.0",
     "redis>=7.0.0",
     "jieba>=0.42.1",
+    "openpyxl>=3.1.5",
+    "python-docx>=1.2.0",
 ]
 
 [dependency-groups]
@@ -35,6 +37,7 @@ dev = [
     "mypy>=2.3.0",
     "pytest>=9.1.1",
     "ruff>=0.15.21",
+    "types-openpyxl>=3.1.5.20260724",
 ]
 
 [project.optional-dependencies]

@@ -47,6 +47,14 @@ class AppSettings:
 | `LLM_BASE_URL` | OpenAI-compatible chat-completions base URL | absolute HTTPS URL (or explicit local-dev exception) |
 | `LLM_API_KEY` | secret for the LLM endpoint | non-empty; never log/return |
 | `LLM_MODEL` | LLM model identifier | non-empty |
+| `VISION_ENABLED` | enable the isolated vision-LLM ingestion channel | boolean; default `false`; `false` keeps offline text-only PDF/DOCX behavior |
+| `VISION_BASE_URL` | OpenAI-compatible vision endpoint base URL | required when `VISION_ENABLED=true`; absolute HTTPS URL; never shared with `LLM_BASE_URL` |
+| `VISION_API_KEY` | vision endpoint secret | required when `VISION_ENABLED=true`; never log/return |
+| `VISION_MODEL` | vision model identifier (any OpenAI-compatible provider, e.g. Grok) | required when `VISION_ENABLED=true`; non-empty |
+| `VISION_TIMEOUT_SECONDS` | per-image vision call timeout | integer `1..600`; default `60` |
+| `VISION_MAX_IMAGES_PER_SOURCE` | per-document image understanding budget | integer `1..5000`; default `50`; excess images are skipped with `VISION_IMAGE_SKIPPED` diagnostics |
+| `VISION_MAX_IMAGE_BYTES` | per-image byte cap sent to the vision endpoint | integer `65536..33554432`; default `4194304` |
+| `VISION_CONCURRENCY` | concurrent vision calls inside one Parser run | integer `1..16`; default `2` |
 | `COHERE_API_KEY` | secret for Cohere reranking | non-empty; never log/return |
 | `COHERE_RERANK_MODEL` | Cohere model selected by the deployment | non-empty; do not hard-code a paid-only model |
 | `RERANK_CANDIDATE_TOP_K` | vector candidates sent to Cohere before final selection | integer from 1 to 50 |

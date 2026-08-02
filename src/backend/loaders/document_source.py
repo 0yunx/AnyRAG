@@ -50,9 +50,30 @@ class DocumentFormatPolicy:
 
 
 MARKDOWN_POLICY = DocumentFormatPolicy(".md", "text/markdown", 2 * MIB, "utf-8")
+TXT_POLICY = DocumentFormatPolicy(".txt", "text/plain", 2 * MIB, "utf-8")
 PDF_POLICY = DocumentFormatPolicy(".pdf", "application/pdf", 50 * MIB, None)
 CSV_POLICY = DocumentFormatPolicy(".csv", "text/csv", 20 * MIB, "utf-8")
-DOCUMENT_FORMAT_POLICIES = (MARKDOWN_POLICY, PDF_POLICY, CSV_POLICY)
+XLSX_POLICY = DocumentFormatPolicy(
+    ".xlsx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    20 * MIB,
+    None,
+)
+DOCX_POLICY = DocumentFormatPolicy(
+    ".docx",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    50 * MIB,
+    None,
+)
+ZIP_POLICIES = (XLSX_POLICY, DOCX_POLICY)
+DOCUMENT_FORMAT_POLICIES = (
+    MARKDOWN_POLICY,
+    TXT_POLICY,
+    PDF_POLICY,
+    CSV_POLICY,
+    XLSX_POLICY,
+    DOCX_POLICY,
+)
 _POLICY_BY_EXTENSION = {policy.extension: policy for policy in DOCUMENT_FORMAT_POLICIES}
 
 
@@ -64,7 +85,9 @@ def validate_document_name(file_name: str) -> str:
     if supplied.is_absolute() or supplied.drive or file_name in {".", ".."}:
         raise DocumentNameError("A relative document filename is required.")
     if supplied.suffix.casefold() not in _POLICY_BY_EXTENSION:
-        raise UnsupportedDocumentTypeError("Only Markdown, PDF, and CSV documents are supported.")
+        raise UnsupportedDocumentTypeError(
+            "Only Markdown, TXT, PDF, CSV, XLSX, and DOCX documents are supported."
+        )
     return file_name
 
 
@@ -107,6 +130,10 @@ def validate_source_content(
         )
     if policy is PDF_POLICY and not content.startswith(b"%PDF-"):
         raise DocumentContentError("The uploaded file is not a valid PDF document.")
+    if policy in ZIP_POLICIES and not content.startswith(b"PK\x03\x04"):
+        raise DocumentContentError(
+            f"The uploaded file is not a valid {policy.extension[1:].upper()} document."
+        )
     if policy.text_encoding is not None:
         try:
             content.decode(policy.text_encoding)

@@ -234,3 +234,70 @@ def test_pdf_parser_enforces_byte_limit_at_exact_boundary(
     with pytest.raises(PdfParserError) as caught:
         PdfParser().parse(source)
     assert caught.value.code == "SOURCE_LIMIT_EXCEEDED"
+
+
+class _FakeDescriber:
+    def __init__(self, result: str = " scanned page text ") -> None:
+        self.calls: list[tuple[bytes, str]] = []
+        self.result = result
+
+    def describe(self, *, image_bytes: bytes, mime_type: str, hint: str) -> str:
+        self.calls.append((image_bytes, mime_type))
+        return self.result
+
+
+def test_vision_describer_transcribes_raster_page() -> None:
+    source = _source(_pdf("", image_pages=(0,)))
+    describer = _FakeDescriber()
+
+    document = PdfParser(image_describer=describer).parse(source)[0]
+
+    assert [block.text for block in document.blocks] == ["[图片] scanned page text\n"]
+    assert document.blocks[0].spans[0].page_number == 1
+    assert document.diagnostics == ()
+    assert len(describer.calls) == 1
+    assert describer.calls[0][1] == "image/png"
+
+
+def test_vision_describer_failure_degrades_to_placeholder_and_diagnostic() -> None:
+    class _Failing:
+        def describe(self, *, image_bytes: bytes, mime_type: str, hint: str) -> str:
+            raise RuntimeError("down")
+
+    source = _source(_pdf("", image_pages=(0,)))
+    document = PdfParser(image_describer=_Failing()).parse(source)[0]
+
+    assert [block.text for block in document.blocks] == ["[图片理解失败]\n"]
+    assert [item.code for item in document.diagnostics] == ["VISION_DESCRIBE_FAILED"]
+    assert document.diagnostics[0].page_number == 1
+
+
+def test_vision_budget_skips_extra_images_with_diagnostic() -> None:
+    source = _source(_pdf("body text", image_pages=(0,)))
+    describer = _FakeDescriber()
+
+    document = PdfParser(image_describer=describer, vision_budget=0).parse(source)[0]
+
+    assert [block.text for block in document.blocks] == ["body text\n"]
+    assert [item.code for item in document.diagnostics] == ["VISION_IMAGE_SKIPPED"]
+    assert describer.calls == []
+
+
+def test_vision_keeps_text_blocks_and_appends_image_text_after() -> None:
+    source = _source(_pdf("body text", image_pages=(0,)))
+    describer = _FakeDescriber("chart")
+
+    document = PdfParser(image_describer=describer).parse(source)[0]
+
+    assert [block.text for block in document.blocks] == ["body text\n", "[图片] chart\n"]
+    assert all(block.spans[0].page_number == 1 for block in document.blocks)
+
+
+def test_without_describer_raster_behavior_is_unchanged() -> None:
+    raster_only = _source(_pdf("", image_pages=(0,)))
+    with pytest.raises(PdfParserError) as captured:
+        PdfParser().parse(raster_only)
+    assert captured.value.code == "OCR_REQUIRED"
+
+    mixed = PdfParser().parse(_source(_pdf("", "text", image_pages=(0,))))[0]
+    assert [item.code for item in mixed.diagnostics] == ["OCR_SKIPPED_PAGE"]

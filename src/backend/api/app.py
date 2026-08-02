@@ -878,6 +878,7 @@ async def _build_workspace_runtime(
 ) -> WorkspaceRuntime:
     """Build and own one immutable workspace service graph."""
     from backend.composition import AppSettings, build_chat_dependencies
+    from backend.workflows.ingestion_runtime import IngestionCoordinator
     from backend.workflows.reindex_runtime import ReindexCoordinator
 
     if not isinstance(settings, AppSettings):
@@ -887,6 +888,7 @@ async def _build_workspace_runtime(
     graph_repository = dependencies.graph.repository
     local_reranker_service = dependencies.graph.local_reranker
     reindex_service: ReindexCoordinator | None = None
+    ingestion_service: IngestionCoordinator | None = None
     vector_profile_repository: VectorProfileMigrationRepository | None = None
     vector_profile_service: VectorProfileMigrationService | None = None
     recovery_task: asyncio.Task[None] | None = None
@@ -895,6 +897,8 @@ async def _build_workspace_runtime(
         if recovery_task is not None:
             recovery_task.cancel()
             await asyncio.gather(recovery_task, return_exceptions=True)
+        if ingestion_service is not None:
+            await ingestion_service.aclose()
         if reindex_service is not None:
             await reindex_service.aclose()
         if vector_profile_repository is not None:
@@ -936,6 +940,11 @@ async def _build_workspace_runtime(
         reindex_service = ReindexCoordinator(
             repository=graph_repository,
             documents=document_library,
+        )
+        ingestion_service = IngestionCoordinator(
+            repository=graph_repository,
+            ingestion_service=dependencies.indexing.ingestion_service,
+            source_indexer=dependencies.graph.index_document,
         )
         expected_vector_profile = "|".join(
             (
@@ -1017,6 +1026,7 @@ async def _build_workspace_runtime(
                 policy_identity_for=dependencies.indexing.ingestion_service.policy_identity_for,
             )
         await reindex_service.start()
+        await ingestion_service.start()
         cutover_complete = migration_job is None and settings.storage.vector_profile == "v1"
 
         async def unified_read_path_ready() -> bool:
@@ -1855,6 +1865,13 @@ def create_app(
                 "content": {
                     "application/pdf": {"schema": {"type": "string", "format": "binary"}},
                     "text/csv": {"schema": {"type": "string", "format": "binary"}},
+                    "text/plain": {"schema": {"type": "string", "format": "binary"}},
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                        "schema": {"type": "string", "format": "binary"}
+                    },
                 }
             }
         },
@@ -1866,13 +1883,20 @@ def create_app(
         content_type: Annotated[str, Header(alias="Content-Type")],
     ) -> dict[str, object]:
         await _require_read_path_ready(services)
-        return asdict(
-            _required_service(services.documents).upload(
+        document_service = _required_service(services.documents)
+        if getattr(document_service, "_async_repository", None) is not None:
+            summary = await document_service.upload_async(
                 file_name=unquote(file_name),
                 content=body,
                 media_type=content_type,
             )
-        )
+        else:
+            summary = document_service.upload(
+                file_name=unquote(file_name),
+                content=body,
+                media_type=content_type,
+            )
+        return asdict(summary)
 
     @app.get("/api/documents/{document_id}", response_model=DocumentDetailResponse)
     async def document_detail(

@@ -700,7 +700,7 @@ def test_document_upload_exposes_stable_type_and_limit_codes(
     unsupported = client.post(
         "/api/documents",
         content=b"plain text",
-        headers={"X-File-Name": "notes.txt", "Content-Type": "text/plain"},
+        headers={"X-File-Name": "notes.png", "Content-Type": "image/png"},
     )
     oversized = client.post(
         "/api/documents",
@@ -712,7 +712,7 @@ def test_document_upload_exposes_stable_type_and_limit_codes(
     assert unsupported.json()["error"]["code"] == "UNSUPPORTED_DOCUMENT_TYPE"
     assert oversized.status_code == 422
     assert oversized.json()["error"]["code"] == "SOURCE_LIMIT_EXCEEDED"
-    assert not (tmp_path / "notes.txt").exists()
+    assert not (tmp_path / "notes.png").exists()
     assert not (tmp_path / "large.md").exists()
 
 

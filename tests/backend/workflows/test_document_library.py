@@ -147,3 +147,58 @@ def test_detail_exposes_chunk_policy_structure_and_raw_offsets(
     assert str(detail.chunks[0]["chunking_policy_version"]).startswith(
         "markdown-clean-bge-v2:"
     )
+
+class _FakeAsyncRepository:
+    def __init__(self) -> None:
+        self.enqueued: list[str] = []
+        self.errors: dict[str, str] = {}
+
+    async def enqueue_ingestion(self, *, file_name: str, job_id: str) -> str:
+        self.enqueued.append(file_name)
+        return job_id
+
+    async def failed_ingestion_errors(self) -> dict[str, str]:
+        return dict(self.errors)
+
+    async def list_documents(self) -> list[object]:
+        return []
+
+
+def test_upload_async_enqueues_ingestion_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from backend.workflows.document_library import DocumentLibrary
+
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    async_repository = _FakeAsyncRepository()
+    library = DocumentLibrary(async_repository=async_repository)  # type: ignore[arg-type]
+
+    summary = asyncio.run(
+        library.upload_async(
+            file_name="guide.md", content=b"# Guide", media_type="text/markdown"
+        )
+    )
+
+    assert (tmp_path / "guide.md").exists()
+    assert async_repository.enqueued == ["guide.md"]
+    assert summary.status == "not_indexed"
+
+
+def test_list_async_surfaces_failed_ingestion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(markdown_source, "MVP_DOCUMENT_DIRECTORY", tmp_path)
+    (tmp_path / "bad.csv").write_text("a,b\n", encoding="utf-8")
+    async_repository = _FakeAsyncRepository()
+    async_repository.errors["bad.csv"] = "CSV_INVALID"
+    library = DocumentLibrary(async_repository=async_repository)  # type: ignore[arg-type]
+
+    summaries = asyncio.run(library.list_async())
+
+    assert len(summaries) == 1
+    assert summaries[0].status == "failed"
+    assert summaries[0].error_code == "CSV_INVALID"

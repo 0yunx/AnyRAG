@@ -123,6 +123,20 @@ class LlmSettings:
 
 
 @dataclass(frozen=True)
+class VisionSettings:
+    """Isolated vision-LLM channel for multimodal ingestion (never mixes with LLM_*)."""
+
+    enabled: bool
+    api_key: str = field(repr=False, default="")
+    base_url: str = ""
+    model: str = ""
+    timeout_seconds: int = 60
+    max_images_per_source: int = 50
+    max_image_bytes: int = 4 * 1024 * 1024
+    concurrency: int = 2
+
+
+@dataclass(frozen=True)
 class RerankSettings:
     """Cohere reranking configuration retained only at the composition boundary."""
 
@@ -187,6 +201,7 @@ class AppSettings:
     storage: StorageSettings
     cache: CacheSettings
     llm: LlmSettings
+    vision: VisionSettings
     rerank: RerankSettings
     invocation_log: InvocationLogSettings
     graph: GraphSettings
@@ -583,6 +598,46 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         base_url=_validate_base_url(_required(environment, "LLM_BASE_URL"), name="LLM_BASE_URL"),
         model=_required(environment, "LLM_MODEL"),
     )
+    vision_enabled = _boolean(environment, "VISION_ENABLED")
+    if vision_enabled:
+        vision = VisionSettings(
+            enabled=True,
+            api_key=_required(environment, "VISION_API_KEY"),
+            base_url=_validate_base_url(
+                _required(environment, "VISION_BASE_URL"), name="VISION_BASE_URL"
+            ),
+            model=_required(environment, "VISION_MODEL"),
+            timeout_seconds=_defaulted_int(
+                environment,
+                name="VISION_TIMEOUT_SECONDS",
+                default=60,
+                minimum=1,
+                maximum=600,
+            ),
+            max_images_per_source=_defaulted_int(
+                environment,
+                name="VISION_MAX_IMAGES_PER_SOURCE",
+                default=50,
+                minimum=1,
+                maximum=5000,
+            ),
+            max_image_bytes=_defaulted_int(
+                environment,
+                name="VISION_MAX_IMAGE_BYTES",
+                default=4 * 1024 * 1024,
+                minimum=64 * 1024,
+                maximum=32 * 1024 * 1024,
+            ),
+            concurrency=_defaulted_int(
+                environment,
+                name="VISION_CONCURRENCY",
+                default=2,
+                minimum=1,
+                maximum=16,
+            ),
+        )
+    else:
+        vision = VisionSettings(enabled=False)
     rerank = RerankSettings(
         api_key=_required(environment, "COHERE_API_KEY"),
         model=_required(environment, "COHERE_RERANK_MODEL"),
@@ -722,6 +777,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
         storage=storage,
         cache=cache,
         llm=llm,
+        vision=vision,
         rerank=rerank,
         invocation_log=InvocationLogSettings(Path(invocation_log_value)),
         graph=graph,
@@ -766,9 +822,12 @@ def build_indexing_dependencies(settings: AppSettings | None = None) -> Indexing
     from backend.loaders import markdown_source
     from backend.loaders.source_file import SourceFileLoader
     from backend.parsers.csv_parser import CsvParser
+    from backend.parsers.docx_parser import DocxParser
     from backend.parsers.markdown_parser import MarkdownParser
     from backend.parsers.pdf_parser import PdfParser
     from backend.parsers.registry import ParserRegistry
+    from backend.parsers.txt_parser import TxtParser
+    from backend.parsers.xlsx_parser import XlsxParser
     from backend.workflows.source_ingestion import IngestionService
 
     settings = settings or load_settings()
@@ -783,6 +842,12 @@ def build_indexing_dependencies(settings: AppSettings | None = None) -> Indexing
         document_root = (
             document_root / sha256(settings.graph.workspace_id.encode("utf-8")).hexdigest()[:16]
         )
+    vision_describer = None
+    if settings.vision.enabled:
+        from backend.vision import openai_compatible as vision_openai
+
+        vision_describer = vision_openai.OpenAICompatibleVisionDescriber(settings.vision)
+    vision_suffix = f"-vision-{settings.vision.model}" if vision_describer is not None else ""
     parser_cache = None
     if settings.cache.enabled:
         from backend.cache.parser_cache import ParserResultCache
@@ -804,7 +869,26 @@ def build_indexing_dependencies(settings: AppSettings | None = None) -> Indexing
             workspace_id=settings.graph.workspace_id,
             root=document_root,
         ),
-        registry=ParserRegistry((MarkdownParser(), PdfParser(), CsvParser())),
+        registry=ParserRegistry(
+            (
+                MarkdownParser(),
+                TxtParser(),
+                PdfParser(
+                    image_describer=vision_describer,
+                    vision_budget=settings.vision.max_images_per_source,
+                    vision_max_image_bytes=settings.vision.max_image_bytes,
+                    vision_concurrency=settings.vision.concurrency,
+                    parser_version=PdfParser().parser_version + vision_suffix,
+                ),
+                CsvParser(),
+                XlsxParser(),
+                DocxParser(
+                    image_describer=vision_describer,
+                    vision_budget=settings.vision.max_images_per_source,
+                    parser_version=DocxParser().parser_version + vision_suffix,
+                ),
+            )
+        ),
         chunker=document_chunker,
         parser_cache=parser_cache,
     )

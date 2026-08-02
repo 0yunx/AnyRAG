@@ -125,6 +125,9 @@ class _FakeAsyncSourceRepository:
     async def get_source_summary(self, _source_id: str) -> None:
         return None
 
+    async def failed_ingestion_errors(self) -> dict[str, str]:
+        return {}
+
 
 class _RecordingSourceIndexer:
     def __init__(self, *, fail: bool = False) -> None:

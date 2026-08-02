@@ -7,7 +7,8 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
     src/backend/
     ├── api/           FastAPI app, routers, API schemas
     ├── loaders/       Locate/open source documents
-    ├── parsers/       Format parsing; MVP starts with Markdown
+    ├── parsers/       Format parsing (Markdown/TXT/PDF/CSV/XLSX/DOCX)
+    ├── vision/        Isolated vision-LLM channel contracts and adapters
     ├── preprocess/    Pure text cleanup
     ├── chunkers/      Document-to-chunk transforms
     ├── embeddings/    Provider-neutral interface and adapters
@@ -30,6 +31,9 @@ The application belongs in src/backend; main.py is a temporary scaffold and must
   completed `MarkdownChunk` contract.
 - embeddings owns the OpenAI-compatible provider protocol and the BGE-M3
   adapter; do not add a vendor-specific SiliconFlow module.
+- vision owns the isolated OpenAI-compatible image-understanding channel
+  (`VISION_*` settings); it never shares clients or settings with the main
+  LLM channel in extractors.
 - Only `vector_store/` imports ChromaDB or Qdrant. Retrievers depend on the
   project port, not client objects. Only `cache/` imports Redis; parsers and
   retrievers consume project cache wrappers.

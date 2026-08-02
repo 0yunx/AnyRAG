@@ -85,11 +85,18 @@ def test_unsafe_filename_is_rejected_before_reading(document_root: Path) -> None
 
 
 def test_non_markdown_and_missing_file_map_to_typed_errors(document_root: Path) -> None:
-    _write(document_root, "guide.txt", "text")
+    _write(document_root, "guide.doc", "text")
     with pytest.raises(UnsupportedDocumentTypeError):
-        load_source_file(file_name="guide.txt")
+        load_source_file(file_name="guide.doc")
     with pytest.raises(DocumentNotFoundError):
         load_source_file(file_name="missing.md")
+
+
+def test_txt_source_loads_with_newline_normalization(document_root: Path) -> None:
+    _write(document_root, "guide.txt", b"a\r\nb\rc\n")
+    source = load_source_file(file_name="guide.txt", root=document_root)
+    assert source.media_type == "text/plain"
+    assert source.content == b"a\nb\nc\n"
 
 
 def test_invalid_utf8_is_detected_at_load_time(document_root: Path) -> None:

@@ -27,8 +27,11 @@ const errorSchema = z.object({
 
 const uploadMediaTypes: Record<string, string> = {
   md: "text/markdown",
+  txt: "text/plain",
   pdf: "application/pdf",
   csv: "text/csv",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
 export class ApiError extends Error {
@@ -213,7 +216,7 @@ export const api = {
     const mediaType = uploadMediaTypes[extension]
     if (!mediaType) {
       throw new ApiError(
-        "仅支持 Markdown、PDF 和 CSV 文档。",
+        "仅支持 Markdown、TXT、PDF、CSV、XLSX 和 DOCX 文档。",
         "unsupported_document_type",
         422,
       )

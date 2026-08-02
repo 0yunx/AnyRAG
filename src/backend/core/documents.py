@@ -29,7 +29,14 @@ TableState = Literal["structured", "text_only"]
 OffsetBasis = Literal["raw_character", "parsed_character"]
 DiagnosticSeverity = Literal["warning"]
 
-PARSE_DIAGNOSTIC_CODES = frozenset({"OCR_SKIPPED_PAGE", "EMPTY_PAGE_SKIPPED"})
+PARSE_DIAGNOSTIC_CODES = frozenset(
+    {
+        "OCR_SKIPPED_PAGE",
+        "EMPTY_PAGE_SKIPPED",
+        "VISION_DESCRIBE_FAILED",
+        "VISION_IMAGE_SKIPPED",
+    }
+)
 
 
 def _is_safe_relative_locator(value: str) -> bool:
