@@ -12,6 +12,7 @@ from alembic import context  # noqa: E402
 from sqlalchemy import engine_from_config, pool  # noqa: E402
 
 from backend.persistence.models import Base  # noqa: E402
+from backend.persistence import conversation_models  # noqa: E402,F401
 
 config = context.config
 if config.config_file_name is not None:

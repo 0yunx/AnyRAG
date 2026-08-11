@@ -61,6 +61,8 @@ export const ragResponseSchema = z.object({
   degraded: z.boolean().default(false),
   retrieval: retrievalDiagnosticSchema.nullish(),
   reranker: rerankerDiagnosticSchema.nullish(),
+  session_id: z.string().nullable().optional(),
+  turn_id: z.string().nullable().optional(),
 })
 
 export const vectorRecallSchema = z.object({
@@ -290,6 +292,41 @@ export const vectorProfileMigrationSchema = z.object({
   reindex: reindexJobSchema.nullable(),
 })
 
+
+export const conversationTurnSchema = z.object({
+  turn_id: z.string(),
+  turn_no: z.number().int().positive(),
+  question: z.string(),
+  mode: z.string(),
+  retrieval_mode: z.string(),
+  top_k: z.number().int().positive(),
+  status: z.string(),
+  answer: z.string(),
+  sources_json: z.string(),
+  error: z.string().nullable(),
+  request_id: z.string().nullable(),
+  created_at: z.string(),
+})
+
+export const conversationDetailSchema = z.object({
+  session_id: z.string(),
+  workspace_id: z.string(),
+  title: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  turns: z.array(conversationTurnSchema).default([]),
+})
+
+export const conversationSummarySchema = z.object({
+  session_id: z.string(),
+  workspace_id: z.string(),
+  title: z.string(),
+  turn_count: z.number().int().nonnegative(),
+  last_question: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+})
+
 export type RagResponse = z.infer<typeof ragResponseSchema>
 export type RagRetrieveResponse = z.infer<typeof ragRetrieveResponseSchema>
 export type RetrievalMode = z.infer<typeof retrievalModeSchema>
@@ -303,3 +340,6 @@ export type ReindexJob = z.infer<typeof reindexJobSchema>
 export type VectorProfileMigration = z.infer<typeof vectorProfileMigrationSchema>
 export type AuthSession = z.infer<typeof authSessionSchema>
 export type AuthConfig = z.infer<typeof authConfigSchema>
+export type ConversationTurn = z.infer<typeof conversationTurnSchema>
+export type ConversationDetail = z.infer<typeof conversationDetailSchema>
+export type ConversationSummary = z.infer<typeof conversationSummarySchema>

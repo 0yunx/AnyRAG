@@ -5,7 +5,21 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { api } from "../../api/client"
 import { RetrievalPage } from "./RetrievalPage"
 
-const answerResponse: Awaited<ReturnType<typeof api.ask>> = {
+const createConversationResponse: Awaited<ReturnType<typeof api.createConversation>> = {
+  requestId: "request-1",
+  data: {
+    session_id: "session-1",
+    workspace_id: "default",
+    title: "索引如何工作",
+    created_at: "2026-08-12T00:00:00+00:00",
+    updated_at: "2026-08-12T00:00:00+00:00",
+    turns: [],
+  },
+}
+
+const answerResponse: Awaited<ReturnType<typeof api.ask>> & {
+  sessionId: string | null
+} = {
   requestId: "request-1",
   data: {
     status: "answered",
@@ -30,7 +44,10 @@ const answerResponse: Awaited<ReturnType<typeof api.ask>> = {
       reasons: [],
     },
     reranker: { status: "remote", degraded: false, reason: null },
+    session_id: "session-1",
+    turn_id: "turn-1",
   },
+  sessionId: "session-1",
 }
 
 function renderPage() {
@@ -50,18 +67,16 @@ afterEach(() => {
 })
 
 describe("RetrievalPage", () => {
-  it("shows the empty conversation and disabled SQL history placeholder", () => {
+  it("shows the empty conversation and an enabled history button", () => {
     renderPage()
 
     expect(screen.getByText("请输入查询内容开始检索")).toBeVisible()
-    expect(screen.getByRole("button", { name: "历史记录" })).toBeDisabled()
-    expect(
-      screen.getByRole("button", { name: "历史记录" }),
-    ).toHaveAccessibleDescription("后端 SQL 对话记录尚未接入")
+    expect(screen.getByRole("button", { name: "历史记录" })).toBeEnabled()
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled()
   })
 
   it("does not submit while an input method composition is active", async () => {
+    vi.spyOn(api, "createConversation").mockResolvedValue(createConversationResponse)
     const ask = vi.spyOn(api, "ask").mockResolvedValue(answerResponse)
     const user = userEvent.setup()
     renderPage()
@@ -79,6 +94,7 @@ describe("RetrievalPage", () => {
   })
 
   it("sends captured settings and renders real answer diagnostics", async () => {
+    vi.spyOn(api, "createConversation").mockResolvedValue(createConversationResponse)
     vi.spyOn(api, "ask").mockResolvedValue(answerResponse)
     vi.spyOn(api, "trace").mockResolvedValue({
       requestId: "request-1",
@@ -112,6 +128,7 @@ describe("RetrievalPage", () => {
       "索引如何工作？",
       7,
       "relation",
+      "session-1",
     )
     expect(await screen.findByText(answerResponse.data.answer)).toBeVisible()
     expect(screen.getByText("guide.md", { exact: false })).toBeVisible()
@@ -122,6 +139,7 @@ describe("RetrievalPage", () => {
   })
 
   it("does not infer an effective route when the response omits diagnostics", async () => {
+    vi.spyOn(api, "createConversation").mockResolvedValue(createConversationResponse)
     vi.spyOn(api, "ask").mockResolvedValue({
       ...answerResponse,
       data: { ...answerResponse.data, retrieval: null },
@@ -139,6 +157,7 @@ describe("RetrievalPage", () => {
   })
 
   it("keeps the question beside an inline error and retries captured settings", async () => {
+    vi.spyOn(api, "createConversation").mockResolvedValue(createConversationResponse)
     vi.spyOn(api, "ask")
       .mockRejectedValueOnce(new Error("服务暂时不可用"))
       .mockResolvedValueOnce(answerResponse)
@@ -153,11 +172,12 @@ describe("RetrievalPage", () => {
     await user.click(screen.getByRole("button", { name: "重试" }))
 
     expect(await screen.findByText(answerResponse.data.answer)).toBeVisible()
-    expect(api.ask).toHaveBeenNthCalledWith(1, "rag", "为什么失败？", 5, "mix")
-    expect(api.ask).toHaveBeenNthCalledWith(2, "rag", "为什么失败？", 5, "mix")
+    expect(api.ask).toHaveBeenNthCalledWith(1, "rag", "为什么失败？", 5, "mix", "session-1")
+    expect(api.ask).toHaveBeenNthCalledWith(2, "rag", "为什么失败？", 5, "mix", "session-1")
   })
 
-  it("clears only in-memory turns without persisting conversation history", async () => {
+  it("clears in-memory turns but persists the active conversation session", async () => {
+    vi.spyOn(api, "createConversation").mockResolvedValue(createConversationResponse)
     vi.spyOn(api, "ask").mockResolvedValue(answerResponse)
     const storageWrite = vi.spyOn(Storage.prototype, "setItem")
     const user = userEvent.setup()
@@ -166,12 +186,15 @@ describe("RetrievalPage", () => {
     await user.type(screen.getByLabelText("查询内容"), "索引如何工作？")
     await user.click(screen.getByRole("button", { name: "发送" }))
     expect(await screen.findByText(answerResponse.data.answer)).toBeVisible()
+    expect(storageWrite).toHaveBeenCalledWith(
+      "anyrag.activeConversationSessionId",
+      "session-1",
+    )
 
     await user.click(screen.getByRole("button", { name: "清空当前对话" }))
     expect(
       screen.queryByText(answerResponse.data.answer),
     ).not.toBeInTheDocument()
     expect(screen.getByText("请输入查询内容开始检索")).toBeVisible()
-    expect(storageWrite).not.toHaveBeenCalled()
   })
 })

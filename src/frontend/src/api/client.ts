@@ -13,6 +13,8 @@ import {
   vectorProfileMigrationSchema,
   authConfigSchema,
   loginResponseSchema,
+  conversationDetailSchema,
+  conversationSummarySchema,
 } from "./schemas"
 import type { RetrievalMode } from "./schemas"
 import {
@@ -174,20 +176,46 @@ export const api = {
     question: string,
     similarityTopK: number,
     retrievalMode: RetrievalMode = "mix",
+    sessionId?: string,
   ) {
+    const body: Record<string, unknown> = {
+      question,
+      similarity_top_k: similarityTopK,
+      retrieval_mode: retrievalMode,
+    }
+    if (sessionId) body.session_id = sessionId
     return request(
       `/api/${mode === "rag" ? "rag/ask" : "agent/chat"}`,
       ragResponseSchema,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          question,
-          similarity_top_k: similarityTopK,
-          retrieval_mode: retrievalMode,
-        }),
+        body: JSON.stringify(body),
       },
     )
+  },
+  createConversation(title = "New conversation") {
+    return request("/api/conversations", conversationDetailSchema, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    })
+  },
+  conversations(limit = 20) {
+    return request(
+      `/api/conversations?limit=${limit}`,
+      z.array(conversationSummarySchema),
+    )
+  },
+  conversation(id: string) {
+    return request(`/api/conversations/${encodeURIComponent(id)}`, conversationDetailSchema)
+  },
+  async deleteConversation(id: string) {
+    const response = await fetchApi(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    })
+    if (!response.ok)
+      throw new ApiError("删除未能完成。", "delete_failed", response.status)
   },
   retrieve(
     question: string,

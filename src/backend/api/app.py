@@ -6,6 +6,8 @@ import logging
 import re
 import secrets
 import asyncio
+import json
+from datetime import datetime
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from collections.abc import Awaitable, Callable, Mapping
@@ -13,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, AsyncIterator, Literal, Protocol, c
 from urllib.parse import unquote
 from uuid import uuid4
 
-from fastapi import Body, Depends, FastAPI, Header, Request
+from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool, field_validator
@@ -57,6 +59,7 @@ from backend.loaders.markdown_source import (
     DocumentNotFoundError,
 )
 from backend.persistence.repository import DocumentBusyError, MetadataStoreError
+from backend.persistence.conversation_repository import ConversationRepository
 from backend.persistence.graph_repository import (
     DocumentLeaseConflictError,
     GraphMetadataStoreError,
@@ -160,6 +163,7 @@ class AppServices:
     documents: DocumentLibrary | None = None
     traces: TraceReader | None = None
     health: HealthService | None = None
+    conversations: ConversationRepository | None = None
     admin_token: str | None = None
     recover_graph: Callable[[], Awaitable[int]] | None = None
     collect_graph: Callable[[], Awaitable[GcRunResult]] | None = None
@@ -210,6 +214,7 @@ class AskRagRequest(BaseModel):
     question: str = Field(min_length=1, max_length=4_000)
     similarity_top_k: int = Field(default=5, ge=1, le=50)
     retrieval_mode: Literal["direct", "entity", "relation", "mix"] = "mix"
+    session_id: str | None = Field(default=None, max_length=255)
 
     @field_validator("question")
     @classmethod
@@ -393,6 +398,8 @@ class RagResponse(BaseModel):
     retrieval: RetrievalDiagnosticResponse | None = None
     reranker: RerankerDiagnosticResponse | None = None
     graph_context: GraphContextResponse | None = None
+    session_id: str | None = None
+    turn_id: str | None = None
 
 
 class VectorRecallResponse(BaseModel):
@@ -504,6 +511,43 @@ class DocumentDetailResponse(BaseModel):
     summary: DocumentSummaryResponse
     chunks: list[DocumentChunkResponse]
     diagnostics: list[ParseDiagnosticResponse]
+
+class ConversationTurnResponse(BaseModel):
+    turn_id: str
+    turn_no: int = Field(ge=1)
+    question: str
+    mode: str
+    retrieval_mode: str
+    top_k: int = Field(ge=1)
+    status: str
+    answer: str
+    sources_json: str
+    error: str | None = None
+    request_id: str | None = None
+    created_at: datetime
+
+
+class ConversationDetailResponse(BaseModel):
+    session_id: str
+    workspace_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    turns: list[ConversationTurnResponse]
+
+
+class ConversationSummaryResponse(BaseModel):
+    session_id: str
+    workspace_id: str
+    title: str
+    turn_count: int = Field(ge=0)
+    last_question: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CreateConversationRequest(BaseModel):
+    title: str = Field(default="New conversation", max_length=128)
 
 
 def _required_service[T](service: T | None) -> T:
@@ -678,6 +722,66 @@ def _retrieve_response(
             rrf_sparse_weight=services.rrf_sparse_weight,
         ),
     )
+
+
+def _serialize_answer_sources(answer: RagAnswer) -> str:
+    """Serialize the grounded sources snapshot for offline replay.
+
+    Only the safe, already-projected citation fields are stored; the raw
+    retrieval diagnostics remain in the trace log. This keeps the turn
+    record a compact, self-contained replay view.
+    """
+    sources_payload = [
+        {
+            "document_id": source.document_id,
+            "chunk_id": source.chunk_id,
+            "source_path": source.source_path,
+            "score": source.score,
+            "excerpt": source.text,
+            "retrieval_paths": list(source.retrieval_paths),
+            "matched_logical_ids": list(source.matched_logical_ids),
+            "route_scores": dict(source.route_scores or {}),
+        }
+        for source in answer.sources
+    ]
+    return json.dumps(sources_payload, ensure_ascii=False)
+
+
+async def _persist_conversation_turn(
+    *,
+    services: AppServices,
+    request_body: AskRagRequest,
+    answer: RagAnswer,
+    mode: Literal["rag", "agent"],
+    request_id: str,
+) -> tuple[str, str] | None:
+    """Append a turn when the caller supplied a session_id.
+
+    Returns ``(session_id, turn_id)`` when persisted, or ``None`` when
+    conversation history is disabled or no session was referenced. Failures
+    are logged and swallowed so a persistence error never breaks the answer.
+    """
+    repository = services.conversations
+    session_id = request_body.session_id
+    if repository is None or not session_id:
+        return None
+    try:
+        turn = await repository.add_turn(
+            session_id=session_id,
+            question=request_body.question,
+            mode=mode,
+            retrieval_mode=request_body.retrieval_mode,
+            top_k=request_body.similarity_top_k,
+            status=answer.status,
+            answer=answer.answer,
+            sources_json=_serialize_answer_sources(answer),
+            request_id=request_id,
+        )
+    except Exception as error:  # noqa: BLE001 - persistence must not break answers
+        _logger.warning("conversation turn persist failed: cause=%s", type(error).__name__)
+        return None
+    return (session_id, turn.turn_id)
+
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
@@ -903,6 +1007,7 @@ async def _build_workspace_runtime(
             await reindex_service.aclose()
         if vector_profile_repository is not None:
             await vector_profile_repository.close()
+        await conversation_repository.close()
         await dependencies.graph.close_infrastructure()
         await graph_repository.close()
         await local_reranker_service.aclose()
@@ -936,6 +1041,10 @@ async def _build_workspace_runtime(
             source_indexer=dependencies.graph.index_document,
             async_repository=graph_repository,
             workspace_id=graph_repository.workspace_id,
+        )
+        conversation_repository = ConversationRepository(
+            settings.storage.sqlite_database_url,
+            workspace_id=settings.graph.workspace_id,
         )
         reindex_service = ReindexCoordinator(
             repository=graph_repository,
@@ -1088,6 +1197,7 @@ async def _build_workspace_runtime(
             vector_profile_target=(
                 expected_vector_profile if vector_profile_service is not None else None
             ),
+            conversations=conversation_repository,
             documents=document_library,
             traces=TraceReader(settings.invocation_log.directory),
             health=HealthService(
@@ -1814,17 +1924,27 @@ def create_app(
             similarity_top_k=request_body.similarity_top_k,
             services=services,
         )
-        return _response(
-            await services.answer_rag.answer(
-                question=request_body.question,
-                options=QueryOptions(
-                    similarity_top_k=request_body.similarity_top_k,
-                    retrieval_mode=request_body.retrieval_mode,
-                    candidate_top_k=services.effective_candidate_top_k,
-                ),
-                context=InvocationContext(request.state.request_id, "/rag/ask"),
-            )
+        answer = await services.answer_rag.answer(
+            question=request_body.question,
+            options=QueryOptions(
+                similarity_top_k=request_body.similarity_top_k,
+                retrieval_mode=request_body.retrieval_mode,
+                candidate_top_k=services.effective_candidate_top_k,
+            ),
+            context=InvocationContext(request.state.request_id, "/rag/ask"),
         )
+        response = _response(answer)
+        persisted = await _persist_conversation_turn(
+            services=services,
+            request_body=request_body,
+            answer=answer,
+            mode="rag",
+            request_id=request.state.request_id,
+        )
+        if persisted is not None:
+            response.session_id = persisted[0]
+            response.turn_id = persisted[1]
+        return response
 
     @app.post("/api/agent/chat", response_model=RagResponse)
     @app.post("/agent/chat", response_model=RagResponse)
@@ -1838,17 +1958,27 @@ def create_app(
             similarity_top_k=request_body.similarity_top_k,
             services=services,
         )
-        return _response(
-            await services.chat_agent.answer(
-                question=request_body.question,
-                options=QueryOptions(
-                    similarity_top_k=request_body.similarity_top_k,
-                    retrieval_mode=request_body.retrieval_mode,
-                    candidate_top_k=services.effective_candidate_top_k,
-                ),
-                context=InvocationContext(request.state.request_id, "/agent/chat"),
-            )
+        answer = await services.chat_agent.answer(
+            question=request_body.question,
+            options=QueryOptions(
+                similarity_top_k=request_body.similarity_top_k,
+                retrieval_mode=request_body.retrieval_mode,
+                candidate_top_k=services.effective_candidate_top_k,
+            ),
+            context=InvocationContext(request.state.request_id, "/agent/chat"),
         )
+        response = _response(answer)
+        persisted = await _persist_conversation_turn(
+            services=services,
+            request_body=request_body,
+            answer=answer,
+            mode="agent",
+            request_id=request.state.request_id,
+        )
+        if persisted is not None:
+            response.session_id = persisted[0]
+            response.turn_id = persisted[1]
+        return response
 
     @app.get("/api/documents", response_model=list[DocumentSummaryResponse])
     async def list_documents(
@@ -1953,4 +2083,89 @@ def create_app(
             return _error("trace_not_found", "The requested trace does not exist.", 404)
         return detail
 
+
+    @app.post("/api/conversations", response_model=ConversationDetailResponse, status_code=201)
+    async def create_conversation(
+        request: Request,
+        services: Annotated[AppServices, Depends(get_services)],
+        request_body: CreateConversationRequest | None = None,
+    ) -> ConversationDetailResponse:
+        repository = _required_service(services.conversations)
+        title = request_body.title if request_body is not None else "New conversation"
+        session = await repository.create_session(title=title)
+        return ConversationDetailResponse(
+            session_id=session.session_id,
+            workspace_id=session.workspace_id,
+            title=session.title,
+            created_at=session.created_at,
+            updated_at=session.updated_at,
+            turns=[],
+        )
+
+    @app.get("/api/conversations", response_model=list[ConversationSummaryResponse])
+    async def list_conversations(
+        services: Annotated[AppServices, Depends(get_services)],
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> list[ConversationSummaryResponse]:
+        repository = _required_service(services.conversations)
+        summaries = await repository.list_sessions(limit=limit)
+        return [
+            ConversationSummaryResponse(
+                session_id=item.session_id,
+                workspace_id=item.workspace_id,
+                title=item.title,
+                turn_count=item.turn_count,
+                last_question=item.last_question,
+                created_at=item.created_at,
+                updated_at=item.updated_at,
+            )
+            for item in summaries
+        ]
+
+    @app.get("/api/conversations/{session_id}", response_model=ConversationDetailResponse)
+    async def conversation_detail(
+        session_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
+    ) -> ConversationDetailResponse | JSONResponse:
+        repository = _required_service(services.conversations)
+        detail = await repository.get_session(session_id)
+        if detail is None:
+            return _error("conversation_not_found", "The requested conversation does not exist.", 404)
+        return ConversationDetailResponse(
+            session_id=detail.session_id,
+            workspace_id=detail.workspace_id,
+            title=detail.title,
+            created_at=detail.created_at,
+            updated_at=detail.updated_at,
+            turns=[
+                ConversationTurnResponse(
+                    turn_id=turn.turn_id,
+                    turn_no=turn.turn_no,
+                    question=turn.question,
+                    mode=turn.mode,
+                    retrieval_mode=turn.retrieval_mode,
+                    top_k=turn.top_k,
+                    status=turn.status,
+                    answer=turn.answer,
+                    sources_json=turn.sources_json,
+                    error=turn.error,
+                    request_id=turn.request_id,
+                    created_at=turn.created_at,
+                )
+                for turn in detail.turns
+            ],
+        )
+
+    @app.delete("/api/conversations/{session_id}", status_code=204)
+    async def delete_conversation(
+        session_id: str,
+        services: Annotated[AppServices, Depends(get_services)],
+    ) -> Response:
+        repository = _required_service(services.conversations)
+        await repository.delete_session(session_id)
+        return Response(status_code=204)
+
     return app
+
+
+

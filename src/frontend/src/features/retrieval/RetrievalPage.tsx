@@ -16,9 +16,14 @@ import {
   Sparkles,
   TriangleAlert,
 } from "lucide-react"
-import { FormEvent, useRef, useState } from "react"
+import { FormEvent, useEffect, useRef, useState } from "react"
 import { api } from "../../api/client"
-import type { RagResponse, RetrievalMode } from "../../api/schemas"
+import type {
+  ConversationSummary,
+  ConversationTurn as ConversationTurnRecord,
+  RagResponse,
+  RetrievalMode,
+} from "../../api/schemas"
 
 type QueryMode = "rag" | "agent"
 
@@ -231,27 +236,102 @@ export function RetrievalPage() {
   const [topK, setTopK] = useState(5)
   const [turns, setTurns] = useState<ConversationTurn[]>([])
   const [settingsOpen, setSettingsOpen] = useState(true)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(
+    () => localStorage.getItem("anyrag.activeConversationSessionId"),
+  )
+  const [historyOpen, setHistoryOpen] = useState(false)
   const validTopK = Number.isInteger(topK) && topK >= 1 && topK <= 50
+
+  const conversationHistory = useQuery({
+    queryKey: ["conversations"],
+    queryFn: () => api.conversations(),
+    enabled: historyOpen,
+  })
+
+  useEffect(() => {
+    if (activeSessionId) {
+      api
+        .conversation(activeSessionId)
+        .then(({ data }) => {
+          setTurns(
+            data.turns.map((turn) => ({
+              id: `restored-${turn.turn_id}`,
+              question: turn.question,
+              request: {
+                mode: (turn.mode === "agent" ? "agent" : "rag") as QueryMode,
+                retrievalMode: turn.retrieval_mode as RetrievalMode,
+                topK: turn.top_k,
+              },
+              state: "success" as const,
+              response: {
+                data: {
+                  status: turn.status === "answered" ? "answered" : "no_match",
+                  answer: turn.answer,
+                  sources: JSON.parse(turn.sources_json || "[]"),
+                  degraded: false,
+                  retrieval: null,
+                  reranker: null,
+                  session_id: activeSessionId,
+                  turn_id: turn.turn_id,
+                },
+                requestId: turn.request_id,
+              },
+            })),
+          )
+        })
+        .catch(() => {
+          // Stale or deleted session: clear it so the next send starts fresh.
+          localStorage.removeItem("anyrag.activeConversationSessionId")
+          setActiveSessionId(null)
+        })
+    }
+    // Run only on mount / when session id first becomes available.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSessionId])
   const ask = useMutation({
-    mutationFn: ({
+    mutationFn: async ({
       question: submittedQuestion,
       request,
+      sessionId,
     }: {
       id: string
       question: string
       request: TurnRequest
-    }) =>
-      api.ask(
-        request.mode,
-        submittedQuestion,
-        request.topK,
-        request.retrievalMode,
-      ),
+      sessionId?: string | null
+    }) => {
+      let sessionIdToUse = sessionId ?? null
+      if (!sessionIdToUse) {
+        const created = await api.createConversation(submittedQuestion.slice(0, 40))
+        sessionIdToUse = created.data.session_id
+      }
+      return {
+        ...(await api.ask(
+          request.mode,
+          submittedQuestion,
+          request.topK,
+          request.retrievalMode,
+          sessionIdToUse ?? undefined,
+        )),
+        sessionId: sessionIdToUse,
+      }
+    },
     onSuccess: (response, variables) => {
+      if (response.sessionId && response.sessionId !== activeSessionId) {
+        localStorage.setItem(
+          "anyrag.activeConversationSessionId",
+          response.sessionId,
+        )
+        setActiveSessionId(response.sessionId)
+      }
       setTurns((current) =>
         current.map((turn) =>
           turn.id === variables.id
-            ? { ...turn, state: "success", response, error: undefined }
+            ? {
+                ...turn,
+                state: "success",
+                response,
+                error: undefined,
+              }
             : turn,
         ),
       )
@@ -281,7 +361,12 @@ export function RetrievalPage() {
           : item,
       ),
     )
-    ask.mutate({ id: turn.id, question: turn.question, request: turn.request })
+    ask.mutate({
+      id: turn.id,
+      question: turn.question,
+      request: turn.request,
+      sessionId: activeSessionId,
+    })
   }
 
   function submit(event: FormEvent) {
@@ -297,7 +382,12 @@ export function RetrievalPage() {
     }
     setTurns((current) => [...current, turn])
     setQuestion("")
-    ask.mutate({ id: turn.id, question: turn.question, request: turn.request })
+    ask.mutate({
+      id: turn.id,
+      question: turn.question,
+      request: turn.request,
+      sessionId: activeSessionId,
+    })
   }
 
   return (
@@ -333,18 +423,15 @@ export function RetrievalPage() {
             <span>清空</span>
           </button>
           <button
-            aria-describedby="retrieval-history-note"
             aria-label="历史记录"
             className="retrieval-tool-button"
-            disabled
+            aria-pressed={historyOpen}
             type="button"
+            onClick={() => setHistoryOpen((current) => !current)}
           >
             <History aria-hidden="true" />
             <span>历史</span>
           </button>
-          <span className="sr-only" id="retrieval-history-note">
-            后端 SQL 对话记录尚未接入
-          </span>
           <label className="sr-only" htmlFor="retrieval-query">
             查询内容
           </label>
@@ -378,6 +465,59 @@ export function RetrievalPage() {
           </button>
         </form>
       </div>
+
+      <aside
+        className={`retrieval-history-panel ${historyOpen ? "open" : "collapsed"}`}
+        aria-label="会话历史"
+        aria-hidden={!historyOpen}
+      >
+        <header>
+          <div>
+            <History aria-hidden="true" />
+            <strong>会话历史</strong>
+          </div>
+          <button
+            aria-label="关闭历史面板"
+            type="button"
+            onClick={() => setHistoryOpen(false)}
+          >
+            <ChevronDown aria-hidden="true" />
+          </button>
+        </header>
+        <div className="retrieval-history-body">
+          {conversationHistory.isLoading ? (
+            <span>正在加载会话列表</span>
+          ) : conversationHistory.error ? (
+            <span>会话列表暂时不可用</span>
+          ) : conversationHistory.data?.data.length ? (
+            conversationHistory.data.data.map((session) => (
+              <button
+                key={session.session_id}
+                className={`retrieval-history-item ${
+                  session.session_id === activeSessionId ? "active" : ""
+                }`}
+                type="button"
+                onClick={() => {
+                  setHistoryOpen(false)
+                  localStorage.setItem(
+                    "anyrag.activeConversationSessionId",
+                    session.session_id,
+                  )
+                  setActiveSessionId(session.session_id)
+                }}
+              >
+                <strong>{session.title || "未命名会话"}</strong>
+                <span>{session.last_question ?? "尚无提问"}</span>
+                <small>
+                  {session.turn_count} 轮 · {session.updated_at}
+                </small>
+              </button>
+            ))
+          ) : (
+            <span>暂无历史会话</span>
+          )}
+        </div>
+      </aside>
 
       <aside
         className={`retrieval-settings ${settingsOpen ? "open" : "collapsed"}`}
@@ -458,7 +598,7 @@ export function RetrievalPage() {
           </label>
 
           <p className="retrieval-settings-note">
-            当前后端尚未接入多轮上下文和 SQL 对话历史，每次发送都是独立请求。
+            每次发送都会记录到当前会话；切换页面后历史记录可恢复。
           </p>
         </div>
       </aside>
