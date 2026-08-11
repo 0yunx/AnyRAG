@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/agent-context-guidelines.md", "reason": "Executable contract for the new agents/context package: KV-cache-aware layout, three-layer compaction, archive chain, circuit breaker, and the validation/error matrix every test pins to."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Quality gate referenced when building the network-free pytest suite; defines test/review expectations the 46 tests must satisfy."}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "Confirms the src/backend/agents/context/ package placement and test mirror under tests/backend/agents/context/."}
+{"file": ".trellis/tasks/08-08-context-compression/design.md", "reason": "Design doc the implementation pins to: token budget, breaker phases, LangGraph node wiring, and compaction node idempotency contracts."}
+{"file": ".trellis/tasks/08-08-context-compression/prd.md", "reason": "PRD acceptance criteria checked before finish: incremental ledger, hash chain, L2a/L2b/l3 routing, breaker cycle, respondable degraded path, ruff/mypy/pytest all pass."}

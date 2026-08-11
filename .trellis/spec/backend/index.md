@@ -22,6 +22,7 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 | [Markdown ingestion](./markdown-ingestion-guidelines.md) | Fixed-directory MVP source-to-index contract |
 | [Unified source ingestion](./unified-source-ingestion-guidelines.md) | Format-neutral Parser, provenance, source generations, vector manifests, and active visibility |
 | [Quality](./quality-guidelines.md) | Tests and review |
+| [Agent context compression](./agent-context-guidelines.md) | KV-cache-aware layout, three-layer compaction, archive chain, circuit breaker |
 
 ## Pre-Development Checklist
 
@@ -44,6 +45,8 @@ The backend is Python 3.13+ with FastAPI. LlamaIndex orchestrates RAG, LangChain
 - Read `docs/application-configuration-design.md` before changing `.env` keys,
   provider endpoints, model names, or persistence locations.
 - Read quality guidance before tests or review.
+- Read `agent-context-guidelines.md` before changing agent message history,
+  retrieval injection, memory, or summarization/compaction.
 
 ## Quality Check
 
