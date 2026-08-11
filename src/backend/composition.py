@@ -419,7 +419,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
             name="LOCAL_EMBEDDING_MAX_CONCURRENCY",
             default=1,
             minimum=1,
-            maximum=1,
+            maximum=8,
         ),
         queue_capacity=_defaulted_int(
             environment,
