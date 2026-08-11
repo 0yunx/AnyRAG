@@ -1,1 +1,5 @@
-{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/unified-source-ingestion-guidelines.md", "reason": "Verification spec: Parser/diagnostic/publish contracts re-checked against the new TXT/XLSX/DOCX parsers and vision transcribe flow."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Quality gate: pytest (offline, fakes injected for vision), ruff, mypy, frontend vitest/tsc must all pass — AC8."}
+{"file": ".trellis/spec/backend/api-guidelines.md", "reason": "Re-check 201 enqueue semantics and the 422 validation matrix (AC5): illegal media type, oversize, bad magic — no disk write, no enqueue."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Re-check failure taxonomy: VISION_DESCRIBE_FAILED / VISION_IMAGE_SKIPPED degrade with has_warnings=true (AC4); crash recovery re-queues processing (AC6)."}
+{"file": ".trellis/tasks/08-02-multimodal-doc-ingestion/prd.md", "reason": "Acceptance Criteria AC1-AC8 checklist used to sign off the task; all boxes checked."}

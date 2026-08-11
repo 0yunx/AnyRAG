@@ -1,1 +1,9 @@
-{"_example": "Fill with {\"file\": \"<path>\", \"reason\": \"<why>\"}. Put spec/research files only — no code paths. Run `python .trellis/scripts/get_context.py --mode packages` to list available specs. Delete this line once real entries are added."}
+{"file": ".trellis/spec/backend/unified-source-ingestion-guidelines.md", "reason": "Core contract for new parsers, parse diagnostics, source generations, and active visibility — the ingestion pipeline this task extends. Updated in 54e5f7c to cover TXT/XLSX/DOCX and vision transcribe flow."}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "Confirms placement of new parsers/, vision/, workflows/ingestion_runtime.py, and migration layout. Updated in 54e5f7c."}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "Migration discipline for the new ingestion_jobs table (20260802_ingestion_jobs.py) with required downgrade path."}
+{"file": ".trellis/spec/backend/api-guidelines.md", "reason": "Route/DTO/error-mapping contract for POST /api/documents: 201 on enqueue, 422 validation matrix unchanged, OpenAPI media-type additions."}
+{"file": ".trellis/spec/backend/error-handling.md", "reason": "Error taxonomy for parse failures, vision degrade-to-placeholder, and ingestion job failure codes."}
+{"file": ".trellis/spec/backend/embedding-storage-guidelines.md", "reason": "Publish coordination: source_indexer handoff after parse/chunk, vector manifests, and active generation pointer."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Test gate: all vision calls must inject fakes, offline by default, ruff/mypy/vitest/tsc must pass."}
+{"file": ".trellis/tasks/08-02-multimodal-doc-ingestion/design.md", "reason": "Design doc the implementation pins to: format policies, vision channel isolation, ingestion_jobs queue, crash recovery, rollback points."}
+{"file": ".trellis/tasks/08-02-multimodal-doc-ingestion/prd.md", "reason": "PRD acceptance criteria AC1-AC8 (all checked) verified before finish: auto-converge ingestion, per-sheet XLSX, vision PDF/DOCX, degrade+diagnostics, 422 sync validation, crash recovery, parity, offline."}
