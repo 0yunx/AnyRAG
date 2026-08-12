@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/backend/api-guidelines.md", "reason": "Re-check route contracts and DTO shapes for /api/conversations and the session_id field on ask/chat."}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "Re-check migration upgrade/downgrade and cascade-delete semantics."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Quality gate: pytest (offline mocked), ruff, mypy, vitest, tsc all pass - AC6."}
+{"file": ".trellis/tasks/08-12-conversation-history/prd.md", "reason": "Acceptance Criteria AC1-AC7 checklist used to sign off the task."}
+

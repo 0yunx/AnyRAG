@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "Migration discipline: alembic upgrade/downgrade pattern, table naming, index conventions for the new conversation_sessions and conversation_turns tables."}
+{"file": ".trellis/spec/backend/api-guidelines.md", "reason": "Route/DTO/error-mapping contract for new /api/conversations routes and the session_id addition to AskRagRequest/AgentChatRequest."}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "Confirms placement of new persistence/conversation_models.py, conversation_repository.py, and test mirror."}
+{"file": ".trellis/spec/backend/quality-guidelines.md", "reason": "Test gate: pytest offline with mocked answer_rag, ruff, mypy, frontend vitest/tsc must all pass."}
+{"file": ".trellis/tasks/08-12-conversation-history/design.md", "reason": "Design doc the implementation pins to: table schemas, repository methods, API routes, frontend hydrate flow, rollback points."}
+{"file": ".trellis/tasks/08-12-conversation-history/prd.md", "reason": "PRD acceptance criteria AC1-AC7 verified before finish: turn persisted, page-switch recovery, history button, list API, backward compat, full test suite, alembic."}
+
