@@ -1655,3 +1655,36 @@ Reviewed the BGE-M3/BM25 sparse backend switch diff, then drove Phase 3.4 commit
 ### Next Steps
 
 - None - task complete
+
+
+## Session 24: 对话历史持久化：会话与轮次存储
+
+**Date**: 2026-08-12
+**Task**: 对话历史持久化：会话与轮次存储
+**Branch**: `master`
+
+### Summary
+
+实现对话历史持久化：新增 conversation_sessions/conversation_turns 两张表（alembic 迁移 20260812），ConversationRepository 提供会话 CRUD 与轮次追加/级联删除，新增 POST/GET/DELETE /api/conversations 路由并在 /api/rag/ask、/api/agent/chat 增加 session_id 可选参数（向后兼容），前端 RetrievalPage 从 API hydrate 历史轮次、启用历史按钮、localStorage 持久 active session。配套 pytest（API+repository+models）、ruff、mypy、vitest/tsc 全绿。同会话归档 08-02 多模态入库与 08-08 上下文压缩两个遗留 completed 任务。
+
+### Main Changes
+
+- Detailed change bullets were not supplied; see the summary above.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `0fed975` | (see git log) |
+
+### Testing
+
+- Validation was not recorded for this session.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete

@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 23
-- **Last Active**: 2026-08-02
+- **Total Sessions**: 24
+- **Last Active**: 2026-08-12
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~1657 | Active |
+| `journal-1.md` | ~1690 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 24 | 2026-08-12 | 对话历史持久化：会话与轮次存储 | `0fed975` | `master` |
 | 23 | 2026-08-02 | BM25 sparse relevance backend switch | `9085ceb` | `master` |
 | 22 | 2026-07-29 | Workspace auth and BGE-M3 hybrid retrieval | `3552443` | `master` |
 | 21 | 2026-07-26 | Qdrant and Redis storage infrastructure | `1a92ff3` | `master` |
