@@ -427,10 +427,20 @@ class WorkerStatusSnapshot:
 
 
 def async_database_url(database_url: str) -> str:
+    """Map a sync SQLAlchemy URL to its async driver equivalent.
+
+    SQLite URLs target aiosqlite; PostgreSQL URLs target psycopg3 async.
+    URLs that already carry an async driver are returned untouched so callers
+    may pass explicitly-versioned URLs.
+    """
     if database_url.startswith("sqlite+aiosqlite:///"):
         return database_url
     if database_url.startswith("sqlite:///"):
         return database_url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
+    if database_url.startswith("postgresql+psycopg_async://"):
+        return database_url
+    if database_url.startswith(("postgresql://", "postgresql+psycopg://")):
+        return "postgresql+psycopg_async://" + database_url.split("://", 1)[1]
     return database_url
 
 

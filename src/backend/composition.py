@@ -277,6 +277,20 @@ def _validate_service_url(
     return value
 
 
+def _validate_database_url(database_url: str) -> None:
+    """Accept SQLite and PostgreSQL SQLAlchemy URLs used for metadata persistence.
+
+    SQLite remains the default local store; PostgreSQL enables multi-process
+    enterprise deployments that SQLite cannot serve safely.
+    """
+    allowed = ("sqlite:///", "postgresql://", "postgresql+psycopg://")
+    if not database_url.startswith(allowed):
+        raise RagConfigurationError(
+            "SQLITE_DATABASE_URL must use the sqlite:///, postgresql://, or "
+            "postgresql+psycopg:// scheme."
+        )
+
+
 def _bounded_positive_int(environment: Mapping[str, str], *, name: str, maximum: int) -> int:
     try:
         value = int(_required(environment, name))
@@ -457,8 +471,7 @@ def load_settings(environment: Mapping[str, str] | None = None) -> AppSettings:
     if not str(chroma_path):
         raise RagConfigurationError("CHROMA_PERSIST_DIRECTORY must not be empty.")
     sqlite_database_url = _required(environment, "SQLITE_DATABASE_URL")
-    if not sqlite_database_url.startswith("sqlite:///"):
-        raise RagConfigurationError("SQLITE_DATABASE_URL must use the sqlite:/// scheme.")
+    _validate_database_url(sqlite_database_url)
     raw_vector_backend = environment.get("VECTOR_STORE_BACKEND", "chroma").strip().casefold()
     if raw_vector_backend not in {"chroma", "qdrant"}:
         raise RagConfigurationError("VECTOR_STORE_BACKEND must be chroma or qdrant.")

@@ -69,6 +69,17 @@ def test_settings_accept_mvp_values_without_reading_a_developer_env() -> None:
     assert not settings.auth.configured
 
 
+def test_settings_accept_postgresql_metadata_store_urls() -> None:
+    """Enterprise PostgreSQL deployments keep the same SQLITE_DATABASE_URL key."""
+    plain = load_settings(_environment(SQLITE_DATABASE_URL="postgresql://u:p@db:5432/anyrag"))
+    assert plain.storage.sqlite_database_url == "postgresql://u:p@db:5432/anyrag"
+
+    explicit = load_settings(
+        _environment(SQLITE_DATABASE_URL="postgresql+psycopg://u:p@db:5432/anyrag")
+    )
+    assert explicit.storage.sqlite_database_url == "postgresql+psycopg://u:p@db:5432/anyrag"
+
+
 def test_settings_validate_static_authentication() -> None:
     settings = load_settings(
         _environment(
@@ -104,6 +115,11 @@ def test_workspace_settings_override_scope_and_namespace_logs() -> None:
     assert tenant.invocation_log.directory.parent == Path("data/logs")
     assert tenant.invocation_log.directory != settings.invocation_log.directory
     assert default == settings
+
+
+def test_settings_reject_unsupported_database_scheme() -> None:
+    with pytest.raises(RagConfigurationError, match="SQLITE_DATABASE_URL"):
+        load_settings(_environment(SQLITE_DATABASE_URL="mysql://u:p@host/db"))
 
 
 def test_settings_reject_wrong_model_and_unsafe_base_url() -> None:

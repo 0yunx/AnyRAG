@@ -19,3 +19,4 @@ src/frontend/*.tsbuildinfo
 docs/frontend
 .uv-cache/
 .venv/
+data/
